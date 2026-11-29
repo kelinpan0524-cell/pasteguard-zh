@@ -259,6 +259,93 @@ describe("Codex proxy", () => {
     expect(logData?.maskedContent).not.toContain("postgres://");
   });
 
+  test("remasks known irreversible secrets and PII in Codex function_call.arguments history", async () => {
+    const secret = "sk-proj-codexhistory123456789012345678901234567890123456";
+    const email = "codex-user@example.com";
+    const userText = `Use ${secret} for ${email}`;
+    const emailStart = userText.indexOf(email);
+    // Note: secret is replaced first with [REDACTED_API_KEY_SK], shifting email offset in masked text
+    const maskedText = `Use [REDACTED_API_KEY_SK] for ${email}`;
+    const maskedEmailStart = maskedText.indexOf(email);
+    expect(emailStart).toBeGreaterThan(0);
+
+    mockAnalyzeRequest.mockResolvedValueOnce({
+      hasPII: true,
+      spanEntities: [
+        [
+          {
+            entity_type: "EMAIL_ADDRESS",
+            start: maskedEmailStart,
+            end: maskedEmailStart + email.length,
+            score: 0.99,
+          },
+        ],
+        [],
+      ],
+      allEntities: [
+        {
+          entity_type: "EMAIL_ADDRESS",
+          start: maskedEmailStart,
+          end: maskedEmailStart + email.length,
+          score: 0.99,
+        },
+      ],
+      scanTimeMs: 2,
+    });
+
+    const calls: CapturedRequest[] = [];
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const request = input instanceof Request ? input : new Request(input, init);
+      calls.push({
+        url: request.url,
+        method: request.method,
+        headers: new Headers(request.headers),
+        body: await request.text(),
+      });
+      return Response.json({
+        output: [{ type: "message", content: [{ type: "output_text", text: "ok" }] }],
+      });
+    }) as typeof fetch;
+
+    const res = await app.request("/codex/responses", {
+      method: "POST",
+      body: JSON.stringify({
+        model: "gpt-5.5",
+        input: [
+          {
+            type: "message",
+            role: "user",
+            content: [{ type: "input_text", text: userText }],
+          },
+          {
+            type: "function_call",
+            role: "assistant",
+            id: "fc_secret",
+            call_id: "call_secret",
+            name: "configure_client",
+            arguments: JSON.stringify({ apiKey: secret, contact: email }),
+          },
+        ],
+      }),
+      headers: {
+        Authorization: "Bearer chatgpt-token",
+        "Content-Type": "application/json",
+      },
+    });
+
+    expect(res.status).toBe(200);
+    expect(calls).toHaveLength(1);
+    const forwarded = JSON.parse(calls[0].body) as {
+      input: Array<{ arguments?: string }>;
+    };
+    expect(calls[0].body).not.toContain(secret);
+    expect(calls[0].body).not.toContain(email);
+    expect(JSON.parse(forwarded.input[1].arguments!)).toEqual({
+      apiKey: "[REDACTED_API_KEY_SK]",
+      contact: "[[EMAIL_ADDRESS_1]]",
+    });
+  });
+
   test("blocks sensitive Codex requests in route mode instead of forwarding them", async () => {
     config.mode = "route";
     mockAnalyzeRequest.mockResolvedValueOnce({

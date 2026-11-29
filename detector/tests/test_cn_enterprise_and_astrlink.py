@@ -105,11 +105,17 @@ def test_cn_enterprise_structured_tables_markdown_and_csv_variants():
     bal_2 = _by_type(csv_two_col, detect_cn_enterprise(csv_two_col, strict_all_prices=False))
     assert "18.50" in bal_2[COST_FLOOR]
 
-    # Quoted CSV cell with embedded comma (with and without leading space) before sensitive column
-    csv_quoted = '品名,备注,采购进价\n示例衬套,"加厚,含税",27.80\n示例连杆, "镀锌,含税", 31.40\n'
+    # Quoted CSV cells with embedded commas (spaced or unspaced) and multiline quoted fields
+    csv_quoted = (
+        "品名,备注,采购进价\n"
+        '示例衬套,"加厚,含税",27.80\n'
+        '示例连杆, "镀锌,含税", 31.40\n'
+        '示例垫片,"第一行说明\n第二行,含税",18.50\n'
+    )
     bal_q = _by_type(csv_quoted, detect_cn_enterprise(csv_quoted, strict_all_prices=False))
     assert "27.80" in bal_q[COST_FLOOR]
     assert "31.40" in bal_q[COST_FLOOR]
+    assert "18.50" in bal_q[COST_FLOOR]
 
 
 def test_astrlink_local_dir_sha256_verification(tmp_path: Path):

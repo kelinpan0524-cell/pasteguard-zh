@@ -316,21 +316,17 @@ def _sha256_file(path: Path) -> str:
 
 def _verify_pinned_dir(directory: Path) -> None:
     """Verify every pinned model file exists and matches its SHA-256 digest."""
-    allow_unverified = (
-        os.environ.get("ASTRLINK_ALLOW_UNVERIFIED_LOCAL_MODEL") or ""
-    ).strip() == "1"
     for _, local_name, expected_sha in PINNED_FILES:
         file_path = directory / local_name
         if not file_path.is_file():
             raise ValueError(
                 f"Incomplete AstrLink Guard directory {directory}: missing {local_name}"
             )
-        if not allow_unverified and expected_sha:
-            actual = _sha256_file(file_path)
-            if actual != expected_sha:
-                raise RuntimeError(
-                    f"SHA-256 mismatch for {file_path}: expected {expected_sha}, got {actual}"
-                )
+        actual = _sha256_file(file_path)
+        if actual != expected_sha:
+            raise RuntimeError(
+                f"SHA-256 mismatch for {file_path}: expected {expected_sha}, got {actual}"
+            )
 
 
 def ensure_model_files(model: str) -> Path:
