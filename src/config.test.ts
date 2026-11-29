@@ -12,9 +12,11 @@ import {
   setRuntimeStrictAllPrices,
 } from "./config";
 
+const baselineConfig = getConfig();
+
 afterEach(() => {
   setRuntimeStrictAllPrices(null);
-  setConfigForTest(null);
+  setConfigForTest(baselineConfig);
 });
 
 function writeConfig(contents: string): string {
@@ -793,6 +795,7 @@ masking:
       expect(() => reloadConfig()).toThrow("Invalid configuration");
       expect(getConfig().masking.denylist).toHaveLength(2);
     } finally {
+      setConfigForTest(baselineConfig);
       cleanupConfig(path);
     }
   });

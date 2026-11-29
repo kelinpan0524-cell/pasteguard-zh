@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, mock, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, mock, test } from "bun:test";
 import { Hono } from "hono";
 import type { PIIEntity } from "../pii/detect";
 
@@ -14,7 +14,8 @@ mock.module("../logging/logger", () => ({
 
 // Enable every secret type so the ordering test doesn't depend on the ambient config.
 const realConfig = await import("../config");
-const baseConfig = realConfig.getConfig();
+const origGetConfig = realConfig.getConfig;
+const baseConfig = origGetConfig();
 const testConfig = {
   ...baseConfig,
   server: { ...baseConfig.server },
@@ -44,7 +45,11 @@ const testConfig = {
     ],
   },
 };
-mock.module("../config", () => ({ ...realConfig, getConfig: () => testConfig }));
+let useTestConfig = true;
+mock.module("../config", () => ({
+  ...realConfig,
+  getConfig: () => (useTestConfig ? testConfig : origGetConfig()),
+}));
 
 // Import after mocks are set up
 const { createApiRoutes } = await import("./api");
@@ -55,9 +60,17 @@ const originalMasking = {
   denylist: [...testConfig.masking.denylist],
 };
 
+beforeAll(() => {
+  useTestConfig = true;
+});
+
+afterAll(() => {
+  useTestConfig = false;
+  realConfig.setRuntimeStrictAllPrices(null);
+});
+
 afterEach(() => {
   realConfig.setRuntimeStrictAllPrices(null);
-  realConfig.setConfigForTest(null);
   delete testConfig.server.policy_token;
   delete testConfig.dashboard.auth;
   testConfig.pii_detection.strict_all_prices = false;
