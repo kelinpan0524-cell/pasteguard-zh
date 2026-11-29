@@ -4,7 +4,7 @@
 
 import type { PlaceholderContext } from "../masking/context";
 import type { RequestExtractor } from "../masking/types";
-import { getPIIDetector, type PIIDetectionResult } from "./detect";
+import { type DetectPIIOptions, getPIIDetector, type PIIDetectionResult } from "./detect";
 import { createMaskingContext, maskRequest } from "./mask";
 
 export interface PIIDetectResult {
@@ -25,9 +25,10 @@ export async function detectPII<TRequest, TResponse>(
   extractor: RequestExtractor<TRequest, TResponse>,
   // Required (no default) so a new route can't silently skip the secrets placeholders.
   knownPlaceholders: readonly string[],
+  options?: DetectPIIOptions,
 ): Promise<PIIDetectResult> {
   const detector = getPIIDetector();
-  const detection = await detector.analyzeRequest(request, extractor, knownPlaceholders);
+  const detection = await detector.analyzeRequest(request, extractor, knownPlaceholders, options);
 
   return {
     detection,

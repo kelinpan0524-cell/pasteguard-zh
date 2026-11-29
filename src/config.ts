@@ -83,6 +83,7 @@ const DenylistPatternSchema = z
     pattern: z.string().min(1),
     type: z.string().min(1),
     regex: z.boolean().default(false),
+    case_insensitive: z.boolean().optional(),
   })
   .superRefine((entry, ctx) => {
     validateRegexPattern(entry.pattern, entry.regex, ctx, "Invalid denylist regex pattern");
@@ -91,6 +92,10 @@ const DenylistPatternSchema = z
 const MaskingSchema = z.object({
   show_markers: z.boolean().default(false),
   marker_text: z.string().default("[protected]"),
+  placeholder_mode: z.enum(["sequential", "stable_hash"]).optional(),
+  non_restorable_types: z.array(z.string()).optional(),
+  secrets_irreversible: z.boolean().optional(),
+  mask_tool_descriptions: z.boolean().optional(),
   allowlist: z
     .array(AllowlistPatternSchema)
     .default([])
@@ -133,6 +138,7 @@ const PIIDetectionSchema = z.object({
   detector_timeout: z.coerce.number().int().min(0).default(30),
   phone_regions: PhoneRegionsSchema,
   score_threshold: z.coerce.number().min(0).max(1).default(0.7),
+  strict_all_prices: z.boolean().optional(),
   entities: z
     .array(z.string())
     .default([
@@ -341,10 +347,23 @@ export function loadConfig(configPath?: string): Config {
 
 // Singleton config instance
 let configInstance: Config | null = null;
+let runtimeStrictAllPrices: boolean | null = null;
 
 export function getConfig(): Config {
   if (!configInstance) {
     configInstance = loadConfig();
   }
   return configInstance;
+}
+
+export function setRuntimeStrictAllPrices(value: boolean | null): void {
+  runtimeStrictAllPrices = value;
+}
+
+export function getEffectiveStrictAllPrices(headerValue?: string | null): boolean {
+  const raw = (headerValue ?? "").trim().toLowerCase();
+  if (raw === "1" || raw === "true" || raw === "on") return true;
+  if (raw === "0" || raw === "false" || raw === "off") return false;
+  if (runtimeStrictAllPrices !== null) return runtimeStrictAllPrices;
+  return Boolean(getConfig().pii_detection.strict_all_prices);
 }

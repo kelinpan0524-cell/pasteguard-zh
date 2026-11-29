@@ -2,8 +2,9 @@
  * Secrets masking
  */
 
+import { getConfig } from "../config";
 import { resolveOverlaps } from "../masking/conflict-resolver";
-import { incrementAndGenerate } from "../masking/context";
+import { incrementAndGenerate, type MaskReplaceOptions } from "../masking/context";
 import { generateSecretPlaceholder } from "../masking/placeholders";
 import { createMaskingContext, maskSpans, type PlaceholderContext } from "../masking/service";
 import type { RequestExtractor, TextSpan } from "../masking/types";
@@ -14,28 +15,28 @@ export {
   type PlaceholderContext,
 } from "../masking/service";
 
-/**
- * Result of masking operation
- */
 export interface MaskResult {
   masked: string;
   context: PlaceholderContext;
 }
 
-/**
- * Generates a placeholder for a secret type
- */
+function defaultSecretsReplaceOptions(): MaskReplaceOptions | undefined {
+  try {
+    return getConfig().masking.secrets_irreversible ? { irreversibleAll: true } : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function generatePlaceholder(secretType: string, context: PlaceholderContext): string {
   return incrementAndGenerate(secretType, context, generateSecretPlaceholder);
 }
 
-/**
- * Masks secrets in text, replacing them with placeholders
- */
 export function maskSecrets(
   text: string,
   locations: SecretLocation[],
   context?: PlaceholderContext,
+  options?: MaskReplaceOptions,
 ): MaskResult {
   const spans: TextSpan[] = [{ text, path: "text", messageIndex: 0, partIndex: 0 }];
   const perSpanData = [locations];
@@ -47,6 +48,7 @@ export function maskSecrets(
     generatePlaceholder,
     resolveOverlaps,
     context,
+    options ?? defaultSecretsReplaceOptions(),
   );
 
   return {
@@ -55,23 +57,16 @@ export function maskSecrets(
   };
 }
 
-/**
- * Result of masking a request
- */
 export interface MaskRequestResult<TRequest> {
-  /** The masked request */
   masked: TRequest;
-  /** Masking context for unmasking response */
   context: PlaceholderContext;
 }
 
-/**
- * Masks secrets in a request using an extractor
- */
 export function maskRequest<TRequest, TResponse>(
   request: TRequest,
   detection: MessageSecretsResult,
   extractor: RequestExtractor<TRequest, TResponse>,
+  options?: MaskReplaceOptions,
 ): MaskRequestResult<TRequest> {
   const context = createMaskingContext();
 
@@ -79,10 +74,8 @@ export function maskRequest<TRequest, TResponse>(
     return { masked: request, context };
   }
 
-  // Extract text spans from request
   const spans = extractor.extractTexts(request);
 
-  // Mask the spans
   const { maskedSpans } = maskSpans(
     spans,
     detection.spanLocations,
@@ -90,15 +83,14 @@ export function maskRequest<TRequest, TResponse>(
     generatePlaceholder,
     resolveOverlaps,
     context,
+    options ?? defaultSecretsReplaceOptions(),
   );
 
-  // Filter to only spans that were actually masked (have locations)
   const changedSpans = maskedSpans.filter((_, i) => {
     const locations = detection.spanLocations![i] || [];
     return locations.length > 0;
   });
 
-  // Apply masked text back to request
   const masked = extractor.applyMasked(request, changedSpans);
 
   return { masked, context };

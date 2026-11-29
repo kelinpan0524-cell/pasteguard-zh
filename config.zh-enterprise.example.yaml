@@ -1,0 +1,111 @@
+# PasteGuard-ZH 中文企业三档脱敏配置模板（Apache-2.0，不含任何真实密钥或真实词表）
+# 使用前复制到仓库外私密目录（如 ~/.config/pasteguard-zh/config.yaml，权限 0600）。
+
+mode: mask
+
+server:
+  host: 127.0.0.1
+  port: 3100
+  request_timeout: 600
+
+providers:
+  openai:
+    base_url: ${UPSTREAM_OPENAI_BASE_URL:-https://api.deepseek.com/v1}
+    api_key: ${UPSTREAM_OPENAI_API_KEY}
+  anthropic:
+    base_url: ${UPSTREAM_ANTHROPIC_BASE_URL:-https://api.anthropic.com}
+    api_key: ${UPSTREAM_ANTHROPIC_API_KEY:-}
+  codex:
+    base_url: https://chatgpt.com/backend-api/codex
+
+masking:
+  show_markers: false
+  # 稳定哈希代号（参考 Magpie）：同一实体整场对话保持同一代号，保住云端 Prompt Caching
+  placeholder_mode: stable_hash
+  # 默认口径：仅密钥类永不还原（API Key/密码/私钥/连接串/未锚定密钥）；
+  # 其余敏感项（客户/供应商/公司/店铺/人名/电话/地址/证件/税号/银行卡/成本/底价/薪资等）发往云端前 100% 遮蔽，回包自动还原给有权限本人。
+  # 若某组织希望特定实体也不还原，可按需加入 non_restorable_types（如 COST_FLOOR、SALARY、CN_RESIDENT_ID）。
+  secrets_irreversible: true
+  non_restorable_types:
+    - COMMON_SECRET
+  # 仅对 tools 中的自然语言 description 脱敏并隐藏本机 profile 路径，绝不改写工具名/枚举或 400 炸对话
+  mask_tool_descriptions: true
+  allowlist:
+    - pattern: "HT-[A-Za-z0-9_-]{3,}"
+      regex: true
+    - pattern: "\\bOE-[A-Za-z0-9_-]{3,}\\b"
+      regex: true
+  denylist:
+    # 示例如下（真实客户/供应商/店铺词表请放仓库外私有文件或通过工具生成）：
+    - pattern: "示例客户有限公司"
+      type: CUSTOMER_NAME
+      regex: false
+    - pattern: "(?<![A-Za-z0-9])SYNACME(?![A-Za-z0-9])"
+      type: CUSTOMER_NAME
+      regex: true
+      case_insensitive: true
+    # 2~4 字母纯大写缩写客户码建议保持 case_insensitive: false，避免误伤普通英文词
+    - pattern: "(?<![A-Za-z0-9])ALT(?![A-Za-z0-9])"
+      type: CUSTOMER_NAME
+      regex: true
+      case_insensitive: false
+
+pii_detection:
+  enabled: true
+  detector_url: ${DETECTOR_URL:-http://127.0.0.1:5002}
+  detector_timeout: 30
+  phone_regions:
+    - CN
+    - US
+  score_threshold: 0.7
+  # 三档策略开关：false = 三档均衡（公开售价/毛利率/ACOS 在主体遮净后放行分析）；
+  # true = 严格全价格遮断（亦可通过 POST /api/policy 或请求头 X-PasteGuard-Strict-Prices 热切换）
+  strict_all_prices: false
+  entities:
+    - PERSON
+    - LOCATION
+    - EMAIL_ADDRESS
+    - PHONE_NUMBER
+    - CREDIT_CARD
+    - IBAN_CODE
+    - IP_ADDRESS
+    - VAT_CODE
+    - CN_RESIDENT_ID
+    - CN_USCC
+    - BANK_ACCOUNT
+    - COST_FLOOR
+    - SALARY
+    - COMMON_SECRET
+    - UNLISTED_ORG
+    - STORE_NAME
+    - CN_LANDLINE
+    - CN_ADDRESS
+  scan_roles:
+    - user
+    - tool
+    - function
+    - assistant
+    - system
+    - developer
+
+secrets_detection:
+  enabled: true
+  action: mask
+  max_scan_chars: 200000
+  log_detected_types: true
+  scan_roles:
+    - user
+    - tool
+    - function
+    - assistant
+    - system
+    - developer
+
+logging:
+  driver: sqlite
+  database: ./data/pasteguard.db
+  retention_days: 30
+  log_masked_content: false
+
+dashboard:
+  enabled: false

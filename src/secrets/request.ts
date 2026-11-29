@@ -20,7 +20,11 @@ export interface SecretsProcessResult<TRequest> {
 
 /** Placeholder strings already inserted by secrets masking (so later PII/denylist passes skip them). */
 export function secretPlaceholders<TRequest>(result: SecretsProcessResult<TRequest>): string[] {
-  return result.maskingContext ? Object.keys(result.maskingContext.mapping) : [];
+  if (!result.maskingContext) return [];
+  return [
+    ...Object.keys(result.maskingContext.mapping),
+    ...(result.maskingContext.irreversiblePlaceholders ?? []),
+  ];
 }
 
 /**

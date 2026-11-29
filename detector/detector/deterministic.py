@@ -17,6 +17,7 @@ from stdnum import luhn as _luhn
 from stdnum.cn import ric as _cn_ric
 from stdnum.eu import vat as _eu_vat
 
+from .cn_enterprise import detect_cn_enterprise
 from .entities import (
     CN_RESIDENT_ID,
     CREDIT_CARD,
@@ -24,6 +25,8 @@ from .entities import (
     IBAN_CODE,
     IP_ADDRESS,
     PHONE_NUMBER,
+    STRICT_PRICE,
+    STRICT_PROFIT,
     VAT_CODE,
     Span,
     overlaps,
@@ -174,6 +177,8 @@ def detect_deterministic(
     text: str,
     phone_regions: list[str] | None = None,
     entities: list[str] | None = None,
+    *,
+    strict_all_prices: bool = False,
 ) -> list[Span]:
     if not text:
         return []
@@ -186,6 +191,8 @@ def detect_deterministic(
     ordered += _vat(text)
     # Before credit cards: about 1 in 10 valid IDs also passes Luhn.
     ordered += _cn_resident_id(text)
+    # Chinese & enterprise three-tier structured/context detectors (Tier-1/Tier-2 + optional Tier-3)
+    ordered += detect_cn_enterprise(text, entities=entities, strict_all_prices=strict_all_prices)
     ordered += _credit_card(text)
     ordered += _phone(text, phone_regions)
 
@@ -193,6 +200,8 @@ def detect_deterministic(
     # cannot suppress a requested one (e.g. an ID that also passes Luhn).
     if entities:
         allow = set(entities)
+        if strict_all_prices:
+            allow |= {STRICT_PRICE, STRICT_PROFIT}
         ordered = [s for s in ordered if s.entity_type in allow]
 
     accepted: list[Span] = []

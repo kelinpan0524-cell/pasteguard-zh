@@ -1,0 +1,550 @@
+"""AstrLink Guard ONNX semantic backend (Chinese + English, 35MB int8, Apache-2.0).
+
+Uses `QuantumNous/astrlink-guard` (Multilingual-MiniLM-L12-H384 int8 ONNX),
+providing ~6–15ms CPU inference with zero PyTorch dependency and strong
+Chinese/English person, address, phone, email, payment card, and secret recall.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import threading
+import urllib.request
+from functools import lru_cache
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import onnxruntime as ort
+from tokenizers import Tokenizer
+
+from .entities import (
+    COMMON_SECRET,
+    CREDIT_CARD,
+    EMAIL_ADDRESS,
+    IP_ADDRESS,
+    LOCATION,
+    PERSON,
+    PHONE_NUMBER,
+    Span,
+    overlaps,
+)
+
+DEFAULT_MODEL = "QuantumNous/astrlink-guard"
+PINNED_REVISION = "7216b6a3b897ef903d4b1ba367ae6fb95b0fa5e4"
+MODEL_INFERENCE_CACHE_SIZE = 4096
+
+# Pinned file manifest with SHA-256 verification (matches QuantumNous/astrlink-guard v0.1.3)
+PINNED_FILES: tuple[tuple[str, str, str], ...] = (
+    (
+        "int8/model_int8.onnx",
+        "model_int8.onnx",
+        "0a070d3113615e33ba3b84d6bd486f663a377c04c4b056e7381732179f51832a",
+    ),
+    (
+        "int8/model_int8.onnx_data",
+        "model_int8.onnx_data",
+        "0ba34216ceead01e0ae2dfd8e46d52b67e7aee80b04f722d9b758613a91c0067",
+    ),
+    (
+        "int8/tokenizer.json",
+        "tokenizer.json",
+        "0cf3b235ef125658015a6c8026a5fe6f28088bf825101a990ec18a10200feef4",
+    ),
+    (
+        "config.json",
+        "config.json",
+        "",
+    ),
+)
+
+# Map AstrLink Guard BIO entity classes to PasteGuard canonical entity types.
+# Deliberately skip noisy generic `url`, `private_date`, and bare `account`
+# (deterministic rules handle bank accounts & structured IDs accurately).
+_LABEL_MAP: dict[str, str] = {
+    "private_person": PERSON,
+    "private_address": LOCATION,
+    "phone": PHONE_NUMBER,
+    "email": EMAIL_ADDRESS,
+    "payment_card": CREDIT_CARD,
+    "ip_address": IP_ADDRESS,
+    "common_secret": COMMON_SECRET,
+}
+
+_PER_TYPE_FLOOR: dict[str, float] = {
+    PERSON: 0.72,
+    LOCATION: 0.75,
+    PHONE_NUMBER: 0.80,
+    EMAIL_ADDRESS: 0.80,
+    CREDIT_CARD: 0.85,
+    IP_ADDRESS: 0.85,
+    COMMON_SECRET: 0.88,
+}
+
+# Common Chinese/English business & prose words that should never be flagged as PERSON.
+CN_NON_PERSON_WORDS = frozenset(
+    {
+        "毛利",
+        "毛利率",
+        "毛重",
+        "毛坯",
+        "成本",
+        "车间",
+        "白名单",
+        "黑名单",
+        "金额",
+        "金融",
+        "方案",
+        "方法",
+        "方式",
+        "方向",
+        "文件",
+        "文本",
+        "文档",
+        "文字",
+        "文章",
+        "文案",
+        "程序",
+        "程度",
+        "管理",
+        "项目",
+        "产品",
+        "客户",
+        "供应商",
+        "本公司",
+        "单位",
+        "单元",
+        "安全",
+        "安装",
+        "安排",
+        "时间",
+        "时候",
+        "周期",
+        "周末",
+        "周一",
+        "周二",
+        "周三",
+        "周四",
+        "周五",
+        "周六",
+        "周日",
+        "高度",
+        "高效",
+        "高级",
+        "高速",
+        "王国",
+        "王者",
+        "黄河",
+        "黄色",
+        "白色",
+        "蓝色",
+        "红色",
+        "黑色",
+        "马上",
+        "叶子",
+        "石头",
+        "江湖",
+        "余额",
+        "钱包",
+        "雷达",
+        "华为",
+        "苹果",
+        "谷歌",
+        "安卓",
+        "常量",
+        "常用",
+        "常见",
+        "向量",
+        "全部",
+        "全局",
+        "全面",
+        "明天",
+        "明确",
+        "明白",
+        "任何",
+        "任务",
+        "任意",
+        "简单",
+        "简介",
+        "范围",
+        "许多",
+        "许可",
+        "包括",
+        "包含",
+        "关于",
+        "关系",
+        "关闭",
+        "连接",
+        "成功",
+        "成为",
+        "应用",
+        "应该",
+        "司机",
+        "车辆",
+        "路径",
+        "路由",
+        "师傅",
+        "老师",
+        "老板",
+        "小时",
+        "小心",
+        "小组",
+        "关键",
+        "关注",
+        "关联",
+        "成员",
+        "成果",
+        "成绩",
+        "解决",
+        "解析",
+        "解释",
+        "查询",
+        "查看",
+        "查找",
+        "包装",
+        "包名",
+        "时区",
+        "时长",
+        "季度",
+        "严格",
+        "严重",
+        "常规",
+        "常数",
+        "付费",
+        "付款",
+        "商品",
+        "商店",
+        "商业",
+        "申请",
+        "费用",
+        "管道",
+        "你好",
+        "您好",
+        "谢谢",
+        "收到",
+        "确认",
+        "测试",
+        "报告",
+        "报价",
+        "底价",
+        "进价",
+        "单价",
+        "售价",
+        "薪资",
+        "工资",
+        "奖金",
+        "账号",
+        "税号",
+        "地址",
+        "厂址",
+        "电话",
+        "手机",
+        "邮箱",
+        "密码",
+        "密钥",
+        "合同",
+        "订单",
+        "库存",
+        "图纸",
+        "零件",
+        "车型",
+    }
+)
+
+_COMMON_EN_PROSE_WORDS = frozenset(
+    {
+        "hi",
+        "hello",
+        "hey",
+        "yes",
+        "no",
+        "ok",
+        "okay",
+        "thanks",
+        "thank",
+        "please",
+        "generated",
+        "required",
+        "optional",
+        "enabled",
+        "disabled",
+        "password",
+        "secret",
+        "token",
+        "default",
+        "example",
+        "placeholder",
+        "unknown",
+        "redacted",
+        "masked",
+        "true",
+        "false",
+        "null",
+        "none",
+        "string",
+        "number",
+        "boolean",
+        "object",
+        "array",
+    }
+)
+
+_state_lock = threading.Lock()
+_session: ort.InferenceSession | None = None
+_tokenizer: Tokenizer | None = None
+_id2label: dict[int, str] = {}
+_input_names: set[str] = set()
+_loaded_dir: str | None = None
+
+
+def default_cache_dir() -> Path:
+    env_dir = (os.environ.get("ASTRLINK_CACHE_DIR") or "").strip()
+    if env_dir:
+        return Path(env_dir).expanduser()
+    return Path.home() / ".cache" / "pasteguard-zh" / "astrlink-guard"
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def ensure_model_files(model: str) -> Path:
+    """Resolve a local AstrLink Guard directory or download pinned ONNX files to cache."""
+    candidate = Path(model).expanduser()
+    if candidate.is_dir():
+        for _, local_name, _ in PINNED_FILES:
+            if not (candidate / local_name).is_file():
+                raise ValueError(
+                    f"Incomplete AstrLink Guard directory {candidate}: missing {local_name}"
+                )
+        return candidate.resolve()
+
+    if model != DEFAULT_MODEL:
+        raise ValueError(
+            f"Unsupported AstrLink Guard model {model!r}; expected {DEFAULT_MODEL!r} or a local directory"
+        )
+
+    cache_dir = default_cache_dir()
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    hf_base = os.environ.get("HF_ENDPOINT", "https://huggingface.co").rstrip("/")
+    base_url = f"{hf_base}/{DEFAULT_MODEL}/resolve/{PINNED_REVISION}"
+
+    for remote_rel, local_name, expected_sha in PINNED_FILES:
+        dest = cache_dir / local_name
+        if dest.is_file() and dest.stat().st_size > 0:
+            if not expected_sha or _sha256_file(dest) == expected_sha:
+                continue
+        tmp = cache_dir / f".{local_name}.part"
+        url = f"{base_url}/{remote_rel}"
+        req = urllib.request.Request(url, headers={"User-Agent": "pasteguard-zh/1.0"})
+        with urllib.request.urlopen(req, timeout=120) as resp, tmp.open("wb") as out:
+            while True:
+                chunk = resp.read(1 << 20)
+                if not chunk:
+                    break
+                out.write(chunk)
+        if expected_sha:
+            actual = _sha256_file(tmp)
+            if actual != expected_sha:
+                tmp.unlink(missing_ok=True)
+                raise RuntimeError(
+                    f"SHA-256 mismatch for {local_name}: expected {expected_sha}, got {actual}"
+                )
+        tmp.replace(dest)
+
+    return cache_dir.resolve()
+
+
+def load_model(model: str = DEFAULT_MODEL) -> None:
+    global _session, _tokenizer, _id2label, _input_names, _loaded_dir
+    with _state_lock:
+        model_dir = ensure_model_files(model)
+        if _session is not None and _loaded_dir == str(model_dir):
+            return
+        cfg = json.loads((model_dir / "config.json").read_text(encoding="utf-8"))
+        id2label = {int(k): str(v) for k, v in (cfg.get("id2label") or {}).items()}
+        tokenizer = Tokenizer.from_file(str(model_dir / "tokenizer.json"))
+        # Disable built-in truncation so we control sliding-window chunking cleanly.
+        tokenizer.no_truncation()
+        opts = ort.SessionOptions()
+        opts.intra_op_num_threads = max(1, min(4, os.cpu_count() or 2))
+        opts.inter_op_num_threads = 1
+        session = ort.InferenceSession(
+            str(model_dir / "model_int8.onnx"),
+            sess_options=opts,
+            providers=["CPUExecutionProvider"],
+        )
+        _session = session
+        _tokenizer = tokenizer
+        _id2label = id2label
+        _input_names = {inp.name for inp in session.get_inputs()}
+        _loaded_dir = str(model_dir)
+        _infer_window.cache_clear()
+
+
+def _is_valid_entity_text(entity_type: str, raw: str) -> bool:
+    clean = raw.strip()
+    if not clean:
+        return False
+    low = clean.lower()
+    if entity_type == PERSON:
+        if len(clean) < 2:
+            return False
+        if clean in CN_NON_PERSON_WORDS or low in _COMMON_EN_PROSE_WORDS:
+            return False
+        if any(clean.startswith(w) and len(clean) == len(w) for w in CN_NON_PERSON_WORDS):
+            return False
+        if any(ch in clean for ch in ("/", "\\", "{", "}", "[", "]", "=", ":", "@", "`")):
+            return False
+        # Pure digits/symbols are never a person name
+        if not any(ch.isalpha() for ch in clean):
+            return False
+    elif entity_type == LOCATION:
+        if len(clean) < 4:
+            return False
+        if any(ch in clean for ch in ("{", "}", "[", "]", "`")):
+            return False
+    elif entity_type == COMMON_SECRET:
+        if len(clean) < 8 or low in _COMMON_EN_PROSE_WORDS:
+            return False
+        # Must look like a secret/token (not plain lowercase words or CJK prose)
+        if clean.isalpha() and clean.islower():
+            return False
+        if any("\u4e00" <= ch <= "\u9fff" for ch in clean):
+            return False
+    return True
+
+
+def _char_windows(text: str, max_chars: int = 360, overlap: int = 60) -> list[tuple[int, str]]:
+    if len(text) <= max_chars:
+        return [(0, text)]
+    out: list[tuple[int, str]] = []
+    step = max(64, max_chars - overlap)
+    pos = 0
+    n = len(text)
+    while pos < n:
+        end = min(n, pos + max_chars)
+        out.append((pos, text[pos:end]))
+        if end >= n:
+            break
+        pos += step
+    return out
+
+
+@lru_cache(maxsize=MODEL_INFERENCE_CACHE_SIZE)
+def _infer_window(chunk: str) -> tuple[Span, ...]:
+    if _session is None or _tokenizer is None or not chunk.strip():
+        return ()
+
+    enc = _tokenizer.encode(chunk)
+    ids = enc.ids
+    mask = enc.attention_mask
+    type_ids = enc.type_ids
+    offsets = enc.offsets
+
+    # Guard against MiniLM 512-token hard cap (even for dense ASCII/symbol strings)
+    if len(ids) > 510:
+        ids = ids[:510]
+        mask = mask[:510]
+        type_ids = type_ids[:510]
+        offsets = offsets[:510]
+
+    feed: dict[str, Any] = {
+        "input_ids": np.array([ids], dtype=np.int64),
+        "attention_mask": np.array([mask], dtype=np.int64),
+    }
+    if "token_type_ids" in _input_names:
+        feed["token_type_ids"] = np.array([type_ids], dtype=np.int64)
+
+    logits = _session.run(None, feed)[0][0]
+    shifted = logits - logits.max(axis=-1, keepdims=True)
+    exp = np.exp(shifted)
+    probs = exp / exp.sum(axis=-1, keepdims=True)
+    preds = probs.argmax(axis=-1)
+
+    raw_spans: list[Span] = []
+    cur_label: str | None = None
+    cur_start = 0
+    cur_end = 0
+    cur_scores: list[float] = []
+
+    def _flush() -> None:
+        nonlocal cur_label, cur_start, cur_end, cur_scores
+        if cur_label is None:
+            return
+        mapped = _LABEL_MAP.get(cur_label)
+        if mapped is not None and cur_end > cur_start:
+            # Trim surrounding whitespace/punctuation without shrinking past valid bounds
+            s, e = cur_start, cur_end
+            while s < e and chunk[s] in " \t\r\n，。、；：\"'()（）[]【】":
+                s += 1
+            while e > s and chunk[e - 1] in " \t\r\n，。、；：\"'()（）[]【】":
+                e -= 1
+            if e > s:
+                avg_score = sum(cur_scores) / len(cur_scores)
+                if _is_valid_entity_text(mapped, chunk[s:e]):
+                    raw_spans.append(Span(mapped, s, e, float(avg_score)))
+        cur_label = None
+        cur_start = 0
+        cur_end = 0
+        cur_scores = []
+
+    for idx, (pred_id, (st, ed)) in enumerate(zip(preds, offsets, strict=False)):
+        if st == ed:
+            _flush()
+            continue
+        lab = _id2label.get(int(pred_id), "O")
+        sc = float(probs[idx, int(pred_id)])
+        if lab.startswith("B-"):
+            _flush()
+            cur_label = lab[2:]
+            cur_start = int(st)
+            cur_end = int(ed)
+            cur_scores = [sc]
+        elif lab.startswith("I-") and cur_label == lab[2:] and int(st) <= cur_end + 1:
+            cur_end = max(cur_end, int(ed))
+            cur_scores.append(sc)
+        else:
+            _flush()
+    _flush()
+
+    return tuple(raw_spans)
+
+
+def detect_astrlink(text: str, score_threshold: float = 0.0) -> list[Span]:
+    """Run AstrLink Guard across sliding windows and return deduplicated spans."""
+    if not text or not text.strip():
+        return []
+    if _session is None:
+        load_model()
+
+    collected: list[Span] = []
+    for base_offset, window in _char_windows(text):
+        for sp in _infer_window(window):
+            floor = max(_PER_TYPE_FLOOR.get(sp.entity_type, 0.72), score_threshold)
+            if sp.score < floor:
+                continue
+            collected.append(
+                Span(
+                    entity_type=sp.entity_type,
+                    start=base_offset + sp.start,
+                    end=base_offset + sp.end,
+                    score=sp.score,
+                )
+            )
+
+    # Longer span first, then higher score
+    collected.sort(key=lambda s: (-s.length, -s.score, s.start))
+    accepted: list[Span] = []
+    for sp in collected:
+        if any(overlaps(sp, prev) for prev in accepted):
+            continue
+        accepted.append(sp)
+    accepted.sort(key=lambda s: (s.start, s.end))
+    return accepted
