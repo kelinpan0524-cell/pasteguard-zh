@@ -120,7 +120,6 @@ mode: mask
 providers: {}
 server:
   policy_token: !LEAK_TAG super-secret-token-value
-  port: not-a-number
 pii_detection:
   detector_url: http://localhost:5002
 `,
