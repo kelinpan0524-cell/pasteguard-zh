@@ -1,0 +1,67 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="456" viewBox="0 0 1200 456" role="img" aria-labelledby="title desc">
+  <title id="title">直连云端与接入 PasteGuard-ZH 的企业隐私对比</title>
+  <desc id="desc">左侧展示中文企业直连云端大模型时的四类泄密与报错风险；右侧展示 PasteGuard-ZH 用 35MB ONNX、三档中文规则与协议级工具脱敏逐项化解。</desc>
+
+  <rect width="1200" height="456" rx="26" fill="#F5F5F3"/>
+  <rect x="1" y="1" width="1198" height="454" rx="25" fill="none" stroke="#E4E4E7" stroke-width="2"/>
+
+  <!-- Header -->
+  <g transform="translate(52 46)">
+    <text fill="#E61F18" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="16" font-weight="700" letter-spacing="1.4">WHY PASTEGUARD-ZH</text>
+    <text y="34" fill="#1B1B1D" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC',sans-serif" font-size="28" font-weight="700">既要保住云端模型的聪明与缓存，又要守住工厂与企业的底线</text>
+  </g>
+
+  <!-- Left panel: Without PasteGuard-ZH -->
+  <g transform="translate(52 108)">
+    <rect width="500" height="308" rx="18" fill="#FFFFFF" stroke="#D4D4D8" stroke-width="1.5"/>
+    <text x="26" y="38" fill="#71717A" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="16" font-weight="700">WITHOUT PROXY · 直连云端模型</text>
+
+    <g transform="translate(24 58)" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC',sans-serif" font-size="18" font-weight="500">
+      <rect width="452" height="50" rx="10" fill="#FEF2F2"/>
+      <text x="16" y="32" fill="#E61F18" font-weight="700">×</text>
+      <text x="40" y="32" fill="#27272A">客户全称、BOM 成本、税号与银行卡明文出境</text>
+
+      <rect y="60" width="452" height="50" rx="10" fill="#FEF2F2"/>
+      <text x="16" y="92" fill="#E61F18" font-weight="700">×</text>
+      <text x="40" y="92" fill="#27272A">API Key 与数据库密码混进提示词或工具历史</text>
+
+      <rect y="120" width="452" height="50" rx="10" fill="#FEF2F2"/>
+      <text x="16" y="152" fill="#E61F18" font-weight="700">×</text>
+      <text x="40" y="152" fill="#27272A">工具说明含本机路径，粗暴拦截导致 400 报错</text>
+
+      <rect y="180" width="452" height="50" rx="10" fill="#FEF2F2"/>
+      <text x="16" y="212" fill="#E61F18" font-weight="700">×</text>
+      <text x="40" y="212" fill="#27272A">传统 PyTorch 检测占 2GB+ 内存，小机器难部署</text>
+    </g>
+  </g>
+
+  <!-- Center Arrow -->
+  <g transform="translate(572 234)">
+    <circle cx="28" cy="28" r="28" fill="#E61F18"/>
+    <path d="M16 28h22M30 19l9 9-9 9" fill="none" stroke="#FFFFFF" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+
+  <!-- Right panel: With PasteGuard-ZH -->
+  <g transform="translate(648 108)">
+    <rect width="500" height="308" rx="18" fill="#1B1B1D"/>
+    <text x="26" y="38" fill="#FCA5A5" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="16" font-weight="700">WITH PASTEGUARD-ZH · 三档隐私防线</text>
+
+    <g transform="translate(24 58)" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC',sans-serif" font-size="18" font-weight="500">
+      <rect width="452" height="50" rx="10" fill="#27272A"/>
+      <text x="16" y="32" fill="#4ADE80" font-weight="700">✓</text>
+      <text x="40" y="32" fill="#F4F4F5">18 类实体 + 稳定哈希遮蔽，回包流式自动还原</text>
+
+      <rect y="60" width="452" height="50" rx="10" fill="#27272A"/>
+      <text x="16" y="92" fill="#4ADE80" font-weight="700">✓</text>
+      <text x="40" y="92" fill="#F4F4F5">仅密钥类永久 [REDACTED]，绝不写入还原表</text>
+
+      <rect y="120" width="452" height="50" rx="10" fill="#27272A"/>
+      <text x="16" y="152" fill="#4ADE80" font-weight="700">✓</text>
+      <text x="40" y="152" fill="#F4F4F5">仅脱 tools 说明与本机路径，保留工具名与枚举</text>
+
+      <rect y="180" width="452" height="50" rx="10" fill="#27272A"/>
+      <text x="16" y="212" fill="#4ADE80" font-weight="700">✓</text>
+      <text x="40" y="212" fill="#F4F4F5">35MB ONNX 零 PyTorch，CPU 6-15ms 轻快启动</text>
+    </g>
+  </g>
+</svg>

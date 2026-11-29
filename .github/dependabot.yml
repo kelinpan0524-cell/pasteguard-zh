@@ -44,6 +44,8 @@ updates:
           - "patch"
     # Major upgrades of the detector's model stack are made deliberately, not by Dependabot.
     ignore:
+      - dependency-name: "onnxruntime"
+        update-types: ["version-update:semver-major"]
       - dependency-name: "gliner"
         update-types: ["version-update:semver-major"]
       - dependency-name: "huggingface-hub"
