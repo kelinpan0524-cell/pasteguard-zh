@@ -7,10 +7,13 @@ server:
   host: 127.0.0.1
   port: 3100
   request_timeout: 600
+  # POST /api/policy 鉴权令牌（也可通过环境变量 PASTEGUARD_POLICY_TOKEN 或 dashboard.auth 提供；
+  # 若均未配置则默认 fail-closed 拒绝所有策略修改请求）
+  # policy_token: ${PASTEGUARD_POLICY_TOKEN}
 
 providers:
   openai:
-    base_url: ${UPSTREAM_OPENAI_BASE_URL:-https://api.deepseek.com/v1}
+    base_url: ${UPSTREAM_OPENAI_BASE_URL:-https://api.openai.com/v1}
     api_key: ${UPSTREAM_OPENAI_API_KEY}
   anthropic:
     base_url: ${UPSTREAM_ANTHROPIC_BASE_URL:-https://api.anthropic.com}
@@ -22,13 +25,13 @@ masking:
   show_markers: false
   # 稳定哈希代号（参考 Magpie）：同一实体整场对话保持同一代号，保住云端 Prompt Caching
   placeholder_mode: stable_hash
-  # 默认口径：仅密钥类永不还原（API Key/密码/私钥/连接串/未锚定密钥）；
-  # 其余敏感项（客户/供应商/公司/店铺/人名/电话/地址/证件/税号/银行卡/成本/底价/薪资等）发往云端前 100% 遮蔽，回包自动还原给有权限本人。
-  # 若某组织希望特定实体也不还原，可按需加入 non_restorable_types（如 COST_FLOOR、SALARY、CN_RESIDENT_ID）。
+  # 产品红线：仅密钥类永不还原（API Key/密码/私钥/连接串/COMMON_SECRET，替换为 [REDACTED_<TYPE>] 且永不写入还原映射）；
+  # 其余所有敏感项（客户/供应商/公司/店铺/人名/电话/地址/证件/税号/银行卡/成本/底价/薪资/词表项等）发往云端前 100% 遮蔽，回包自动还原给有权限本人。
+  # non_restorable_types 仅允许填写密钥实体类型（COMMON_SECRET 或 SecretEntityTypes），配置非密钥类型会在启动校验阶段被拒绝。
   secrets_irreversible: true
   non_restorable_types:
     - COMMON_SECRET
-  # 仅对 tools 中的自然语言 description 脱敏并隐藏本机 profile 路径，绝不改写工具名/枚举或 400 炸对话
+  # 仅对 tools 协议定义的自然语言 description 走常规密钥+PII/企业规则+词表脱敏，并隐藏本机 profile 路径；绝不改写工具名、参数键、enum/const/default/examples
   mask_tool_descriptions: true
   allowlist:
     - pattern: "SKU-[A-Za-z0-9_-]{3,}"
@@ -59,7 +62,7 @@ pii_detection:
     - US
   score_threshold: 0.7
   # 三档策略开关：false = 三档均衡（公开售价/毛利率/ACOS 在主体遮净后放行分析）；
-  # true = 严格全价格遮断（亦可通过 POST /api/policy 或请求头 X-PasteGuard-Strict-Prices 热切换）
+  # true = 严格全价格遮断（可通过鉴权后的 POST /api/policy 热切换；请求头 X-PasteGuard-Strict-Prices: 1 仅可单次从均衡升级到严格，管理员开启严格后无法被请求头降级）
   strict_all_prices: false
   entities:
     - PERSON

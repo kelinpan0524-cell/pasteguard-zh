@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "pasteguard-detector"
 version = "0.1.0"
 description = "/analyze PII detector with deterministic checks and a semantic backend."
-requires-python = ">=3.11"
+requires-python = ">=3.11,<3.15"
 license = { text = "Apache-2.0" }
 dependencies = [
     "fastapi>=0.110",
@@ -63,6 +63,12 @@ line-length = 100
 
 [tool.ruff.lint]
 select = ["F", "E", "W", "I", "UP", "B", "SIM", "RUF"]
+
+[tool.ruff.lint.per-file-ignores]
+# Chinese-language regexes and test fixtures intentionally use fullwidth Chinese punctuation.
+"detector/astrlink_layer.py" = ["RUF001"]
+"detector/cn_enterprise.py" = ["RUF001"]
+"tests/test_cn_enterprise_and_astrlink.py" = ["RUF001"]
 
 [tool.pyright]
 include = ["detector"]

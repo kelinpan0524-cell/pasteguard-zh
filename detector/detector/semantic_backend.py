@@ -239,7 +239,9 @@ _BACKENDS = {
     ),
     "none": _BackendDefinition(
         default_model="deterministic-only",
-        resolve_model=lambda value, _is_def=False, _src="DETECTOR_MODEL": value.strip() or "deterministic-only",
+        resolve_model=lambda value, _is_def=False, _src="DETECTOR_MODEL": (
+            value.strip() or "deterministic-only"
+        ),
         build=_build_none,
     ),
 }

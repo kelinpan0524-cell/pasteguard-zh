@@ -20,7 +20,7 @@ IP_ADDRESS = "IP_ADDRESS"
 VAT_CODE = "VAT_CODE"
 CN_RESIDENT_ID = "CN_RESIDENT_ID"
 
-# Tier-1 (irreversible enterprise & statutory IDs / financials)
+# Tier-1 (statutory IDs, financials, and unstructured secrets; only COMMON_SECRET is irreversible)
 CN_USCC = "CN_USCC"
 BANK_ACCOUNT = "BANK_ACCOUNT"
 COST_FLOOR = "COST_FLOOR"

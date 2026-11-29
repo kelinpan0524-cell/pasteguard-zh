@@ -9,7 +9,11 @@
  * so no special handling is needed.
  */
 
-import { type PlaceholderContext, restorePlaceholders } from "../../masking/context";
+import {
+  getOutboundRemaskEntries,
+  type PlaceholderContext,
+  restorePlaceholders,
+} from "../../masking/context";
 import type { OpenAIRequest, OpenAIResponse } from "../../providers/openai/types";
 import type { OpenAIContentPart } from "../../utils/content";
 import type { MaskedSpan, RequestExtractor, TextSpan } from "../types";
@@ -84,19 +88,13 @@ interface ReplacementMatch extends KnownValueReplacement {
 function knownValueReplacements(
   contexts: readonly (PlaceholderContext | undefined)[],
 ): KnownValueReplacement[] {
-  const originals = new Set<string>();
   const replacements: KnownValueReplacement[] = [];
 
-  for (const context of contexts) {
-    if (!context) continue;
-    for (const [placeholder, original] of Object.entries(context.mapping)) {
-      if (original.length === 0 || originals.has(original)) continue;
-      originals.add(original);
-      replacements.push({
-        original,
-        serializedPlaceholder: JSON.stringify(placeholder).slice(1, -1),
-      });
-    }
+  for (const [placeholder, original] of getOutboundRemaskEntries(contexts)) {
+    replacements.push({
+      original,
+      serializedPlaceholder: JSON.stringify(placeholder).slice(1, -1),
+    });
   }
 
   return replacements.sort((a, b) => b.original.length - a.original.length);

@@ -139,7 +139,7 @@ def load_model(model_name: str = DEFAULT_MODEL) -> None:
                     f"GLiNER is already loaded with {loaded!r}; cannot load {model_name!r}"
                 )
             return
-        from gliner import GLiNER
+        from gliner import GLiNER  # pyright: ignore[reportMissingImports]
 
         _model = GLiNER.from_pretrained(model_name)
         _loaded_model_name = model_name

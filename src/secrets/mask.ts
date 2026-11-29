@@ -22,9 +22,10 @@ export interface MaskResult {
 
 function defaultSecretsReplaceOptions(): MaskReplaceOptions | undefined {
   try {
-    return getConfig().masking.secrets_irreversible ? { irreversibleAll: true } : undefined;
+    const irreversible = getConfig().masking.secrets_irreversible ?? true;
+    return irreversible ? { irreversibleAll: true } : undefined;
   } catch {
-    return undefined;
+    return { irreversibleAll: true };
   }
 }
 

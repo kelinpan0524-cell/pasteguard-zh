@@ -1,11 +1,12 @@
 """Chinese & Enterprise three-tier deterministic and context-aware detectors.
 
-Three-tier policy implemented natively inside pasteguard-zh:
-- Tier 1 (always irreversible): CN_USCC (18-char tax/credit code), BANK_ACCOUNT,
-  COST_FLOOR (factory BOM cost / purchase price / floor price), SALARY (employee
-  salary / bonus), plus structured Markdown/CSV/TSV Tier-1 columns.
-- Tier 2 (100% reversible): UNLISTED_ORG (Chinese & English company full names),
-  STORE_NAME (e-commerce store names), CN_LANDLINE (area-code phone/fax),
+Three-tier entity extraction implemented natively inside pasteguard-zh
+(masked on outbound requests and restorable on responses; only secrets are irreversible):
+- Tier 1 (statutory IDs & core financial/HR fields): CN_USCC (18-char tax/credit code),
+  BANK_ACCOUNT, COST_FLOOR (factory BOM cost / purchase price / floor price),
+  SALARY (employee salary / bonus), plus structured Markdown/CSV/TSV Tier-1 columns.
+- Tier 2 (parties, stores, addresses, landlines, names): UNLISTED_ORG (Chinese & English
+  company full names), STORE_NAME (e-commerce store names), CN_LANDLINE (area-code phone/fax),
   CN_ADDRESS (Chinese detailed address), and Chinese context-anchored PERSON names.
 - Tier 3 (balanced default — emitted ONLY when `strict_all_prices=True`):
   STRICT_PRICE (public prices / quotes / currency amounts) and STRICT_PROFIT
@@ -37,7 +38,9 @@ from .entities import (
 _USCC_CHARS = "0123456789ABCDEFGHJKLMNPQRTUWXY"
 _USCC_MAP = {ch: i for i, ch in enumerate(_USCC_CHARS)}
 _USCC_WEIGHTS = (1, 3, 9, 27, 19, 26, 16, 17, 20, 29, 25, 13, 8, 24, 10, 30, 28)
-_USCC_RE = re.compile(r"(?<![A-Za-z0-9])([159Y][1239][0-9]{6}[0-9A-HJ-NPQRTUWXY]{10})(?![A-Za-z0-9])")
+_USCC_RE = re.compile(
+    r"(?<![A-Za-z0-9])([159Y][1239][0-9]{6}[0-9A-HJ-NPQRTUWXY]{10})(?![A-Za-z0-9])"
+)
 
 
 def _valid_uscc(code: str) -> bool:
@@ -53,7 +56,7 @@ def _valid_uscc(code: str) -> bool:
     return _USCC_CHARS[check] == code[17]
 
 
-# Context-anchored bank account (12–25 digits; avoids Snowflakes / order IDs)
+# Context-anchored bank account (12-25 digits; avoids Snowflakes / order IDs)
 _BANK_CONTEXT_RE = re.compile(
     r"(?:银行账号|对公账号|收款账号|付款账号|打款账号|开户账号|账户号码|银行卡号|卡号|收款账户|付款账户|对公账户|开户行账号|Bank\s*Account|Account\s*No\.?)"
     r"\s*[:：=]?\s*"
@@ -71,7 +74,7 @@ _NL_CONNECTOR = (
     r")?\s*"
 )
 _AMOUNT_CAPTURE = (
-    r"((?:¥|￥|\$|€|£|(?:USD|RMB|CNY|EUR)\s*)?"
+    r"([+\-－]?\s*(?:¥|￥|\$|€|£|(?:USD|RMB|CNY|EUR)\s*)?[+\-－]?"
     r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?"
     r"(?:\s*(?:万|千)?(?:元|块|美金|美元|人民币|欧元|英镑|USD|RMB|CNY|EUR)(?:/[A-Za-z\u4e00-\u9fff]{1,6})?)?)"
 )
@@ -84,9 +87,7 @@ _COST_FLOOR_RE = re.compile(
     r"(?<!运费)(?<!物流)(?<!头程)(?<!广告)(?<!时间)(?<!沟通)(?<!学习)成本|"
     r"核定底价|保底价|红线价|底线价|最低报价|最低限价|最低价|基准价|出厂价|底价|核价|"
     r"bom\s*cost|factory\s*cost|manufacturing\s*cost|material\s*cost|unit\s*cost|purchase\s*price|purchase\s*cost|floor\s*price|bottom\s*price"
-    r")"
-    + _NL_CONNECTOR
-    + _AMOUNT_CAPTURE,
+    r")" + _NL_CONNECTOR + _AMOUNT_CAPTURE,
     re.IGNORECASE,
 )
 
@@ -94,7 +95,9 @@ _COST_FLOOR_RE = re.compile(
 _SALARY_RE = re.compile(
     r"(?:月薪|年薪|底薪|基本工资|实发工资|应发工资|薪资|工资|绩效奖金|年终奖|奖金|salary|base\s*salary|bonus)"
     + _NL_CONNECTOR
-    + r"((?:¥|￥|\$|€|£|(?:USD|RMB|CNY|EUR)\s*)?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:\s*(?:万|千|k|K)?(?:元|块|人民币|USD|RMB|CNY)?)?)",
+    + r"([+\-－]?\s*(?:¥|￥|\$|€|£|(?:USD|RMB|CNY|EUR)\s*)?[+\-－]?"
+    + r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?"
+    + r"(?:\s*(?:万|千|k|K)?(?:元|块|人民币|USD|RMB|CNY)?)?)",
     re.IGNORECASE,
 )
 
@@ -106,14 +109,15 @@ _STRICT_PRICE_RE = re.compile(
     re.IGNORECASE,
 )
 _STRICT_CURRENCY_RE = re.compile(
-    r"((?:¥|￥|\$|€|£)\s*(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:\s*(?:万|千)?(?:元|美金|美元|人民币|欧元|英镑|USD|RMB|CNY|EUR)(?:/[A-Za-z\u4e00-\u9fff]{1,6})?)?|"
-    r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?\s*(?:万|千)?(?:元|美金|美元|人民币|欧元|英镑|USD|RMB|CNY|EUR)(?:/[A-Za-z\u4e00-\u9fff]{1,6})?)",
+    r"([+\-－]?(?:¥|￥|\$|€|£)\s*[+\-－]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:\s*(?:万|千)?(?:元|美金|美元|人民币|欧元|英镑|USD|RMB|CNY|EUR)(?:/[A-Za-z\u4e00-\u9fff]{1,6})?)?|"
+    r"[+\-－]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?\s*(?:万|千)?(?:元|美金|美元|人民币|欧元|英镑|USD|RMB|CNY|EUR)(?:/[A-Za-z\u4e00-\u9fff]{1,6})?)",
     re.IGNORECASE,
 )
 _STRICT_PROFIT_RE = re.compile(
     r"(?:毛利率|净利率|利润率|净利润|毛利润|毛利额|毛利|利润|净利|营收|营业收入|销售额|广告花费|ACOS|TACOS|ROAS|gross\s*margin|net\s*margin|profit\s*margin|revenue)"
     + _NL_CONNECTOR
-    + r"((?:¥|￥|\$|€|£)?\s*(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:\s*(?:%|个百分点|万|千|元|美元|USD|RMB|CNY))?)",
+    + r"([+\-－]?\s*(?:¥|￥|\$|€|£)?\s*[+\-－]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?"
+    + r"(?:\s*(?:%|个百分点|万|千|元|美元|USD|RMB|CNY))?)",
     re.IGNORECASE,
 )
 
@@ -184,14 +188,8 @@ _CN_ORG_LEAD_STOP = tuple(
 )
 _PUBLIC_ORGS = frozenset(
     {
-        "中国工商银行",
-        "中国建设银行",
-        "中国农业银行",
-        "中国银行",
-        "交通银行",
-        "招商银行",
-        "中国邮政储蓄银行",
         "国家税务总局",
+        "国家市场监督管理总局",
         "中国国际经济贸易仲裁委员会",
     }
 )
@@ -208,8 +206,8 @@ _STORE_NON_NAME = (
     r"and|or|for|with|in|on|at|to|of|is|are|was|were|has|have|had|by|from|the)"
 )
 _STORE_NAMED_RE = re.compile(
-    r"(?:(?:亚马逊|美亚|欧亚|德亚|日亚|英亚|独立站|跨境|电商|淘宝|天猫|京东|拼多多|抖音|速卖通|沃尔玛|eBay|Amazon|Shopify)?"
-    r"(?:店铺名称|店铺名|电商店铺|卖家店铺|站点店铺|亚马逊店铺|网店名称|网店名|店铺|网店))"
+    r"(?:(?:独立站|跨境|电商|线上|海外|平台)?"
+    r"(?:店铺名称|店铺名|电商店铺|卖家店铺|站点店铺|网店名称|网店名|店铺|网店))"
     r"(?:"
     r"\s*(?:[:：=]|叫作|叫做|名叫|称为|名为|叫|为|是)\s*[「『“\"《【]?((?!"
     + _STORE_NON_NAME
@@ -226,7 +224,8 @@ _STORE_NAMED_RE = re.compile(
     re.IGNORECASE,
 )
 _STORE_FLAGSHIP_RE = re.compile(
-    r"([A-Za-z0-9\u4e00-\u9fff][A-Za-z0-9\u4e00-\u9fff_\-&·. ]{1,28}(?:官方旗舰店|旗舰店|专卖店|专营店|自营店|Official\s+Store|Flagship\s+Store))",
+    r"([A-Za-z0-9\u4e00-\u9fff][A-Za-z0-9\u4e00-\u9fff_\-&·. ]{1,28}"
+    r"(?:官方旗舰店|旗舰店|专卖店|专营店|自营店|Official\s+Store|Flagship\s+Store))",
     re.IGNORECASE,
 )
 
@@ -245,10 +244,16 @@ _CN_ADDR_RE = re.compile(
 
 # Tier-2: Magpie-inspired Chinese context-anchored person names (catches nicknames/titles)
 _ZH_SURNAMES = (
-    "王李张刘陈杨黄赵吴周徐孙马朱胡郭何高林罗郑梁谢宋唐许韩冯邓曹彭曾肖萧田董袁潘于蒋蔡余杜叶程苏魏吕丁任沈姚卢姜崔钟谭陆汪范金石廖贾夏韦付傅方白邹孟熊秦邱江尹薛闫段雷侯龙史陶黎贺顾毛郝龚邵万钱严覃武戴莫孔向汤常温康施文牛樊葛邢安齐易乔伍庞颜倪庄聂章鲁岳翟殷詹申欧耿关兰焦俞左柳甘祝包宁尚符舒阮柯纪梅童凌毕单季裴霍涂成苗谷盛曲翁冉骆蓝路游辛靳管柴蒙鲍华喻祁蒲房滕屈饶解牟艾尤阳时穆农司卓古吉缪简车项连芦麦褚娄窦戚岑景党宫费卜冷晏席卫米柏宗瞿桂"
+    "王李张刘陈杨黄赵吴周徐孙马朱胡郭何高林罗郑梁谢宋唐许韩冯邓曹彭曾肖萧田董袁潘于蒋蔡余杜叶程苏"
+    "魏吕丁任沈姚卢姜崔钟谭陆汪范金石廖贾夏韦付傅方白邹孟熊秦邱江尹薛闫段雷侯龙史陶黎贺顾毛郝龚邵"
+    "万钱严覃武戴莫孔向汤常温康施文牛樊葛邢安齐易乔伍庞颜倪庄聂章鲁岳翟殷詹申欧耿关兰焦俞左柳甘祝"
+    "包宁尚符舒阮柯纪梅童凌毕单季裴霍涂成苗谷盛曲翁冉骆蓝路游辛靳管柴蒙鲍华喻祁蒲房滕屈饶解牟艾尤"
+    "阳时穆农司卓古吉缪简车项连芦麦褚娄窦戚岑景党宫费卜冷晏席卫米柏宗瞿桂"
 )
 _ZH_NOT_GIVEN = frozenset(
-    "的了在是和与跟同说他她它我你您们这那个不也都就还把被给到对从向为以等及或并而吗呢吧啊去来有没要会能让请已将再又很更最先后上下里外时年日号发打回写问讲叫找用做看想知道得地着过之其此每各某该所反表认提负总"
+    "的了在是和与跟同说他她它我你您们这那个不也都就还把被给到对从向为以等及或并而吗呢吧啊去来有没要"
+    "会能让请已将再又很更最先后上下里外时年日号发打回写问讲叫找用做看想知道得地着过之其此每各某该所"
+    "反表认提负总"
 )
 _ZH_TITLE_NAME_RE = re.compile(
     rf"(?<![\u4e00-\u9fff])([{_ZH_SURNAMES}](?:[\u4e00-\u9fff]{{0,2}}?))(?:先生|女士|小姐|经理|总监|主管|主任|工程师|总(?![结体计额价数共算部厂库台表账线]))"
@@ -266,9 +271,15 @@ _TIER1_COST_COL_RE = re.compile(
     re.IGNORECASE,
 )
 _TIER1_SALARY_COL_RE = re.compile(r"薪资|月薪|年薪|底薪|工资|奖金|salary|bonus", re.IGNORECASE)
-_TIER1_BANK_COL_RE = re.compile(r"银行账号|对公账号|收款账号|银行卡号|bank[_\s-]?account", re.IGNORECASE)
-_TIER3_PRICE_COL_RE = re.compile(r"单价|售价|报价|公开价|总价|金额|price|amount|fob|cif", re.IGNORECASE)
-_TIER3_PROFIT_COL_RE = re.compile(r"毛利率|净利率|毛利|利润|营收|acos|tacos|roas|margin|profit|revenue", re.IGNORECASE)
+_TIER1_BANK_COL_RE = re.compile(
+    r"银行账号|对公账号|收款账号|银行卡号|bank[_\s-]?account", re.IGNORECASE
+)
+_TIER3_PRICE_COL_RE = re.compile(
+    r"单价|售价|报价|公开价|总价|金额|price|amount|fob|cif", re.IGNORECASE
+)
+_TIER3_PROFIT_COL_RE = re.compile(
+    r"毛利率|净利率|毛利|利润|营收|acos|tacos|roas|margin|profit|revenue", re.IGNORECASE
+)
 
 
 def _clean_cn_org(raw: str) -> tuple[int, str]:
@@ -317,6 +328,48 @@ def _detect_table_cells(text: str, *, strict_all_prices: bool) -> list[Span]:
                 return STRICT_PRICE
         return None
 
+    def _split_csv_row_with_offsets(stripped: str) -> list[tuple[int, int, str]]:
+        """RFC-4180 aware CSV splitter that preserves exact character offsets in `stripped`."""
+        cells: list[tuple[int, int, str]] = []
+        n_len = len(stripped)
+        cur = 0
+        while cur <= n_len:
+            field_start = cur
+            ws = cur
+            while ws < n_len and stripped[ws] in (" ", "\t"):
+                ws += 1
+            if ws < n_len and stripped[ws] == '"':
+                cur = ws + 1
+                while cur < n_len:
+                    if stripped[cur] == '"':
+                        if cur + 1 < n_len and stripped[cur + 1] == '"':
+                            cur += 2
+                            continue
+                        cur += 1
+                        break
+                    cur += 1
+                # Consume any trailing whitespace until comma or EOL
+                while cur < n_len and stripped[cur] != ",":
+                    cur += 1
+                field_end = cur
+            else:
+                comma = stripped.find(",", cur)
+                if comma == -1:
+                    field_end = n_len
+                    cur = n_len
+                else:
+                    field_end = comma
+                    cur = comma
+            cells.append((field_start, field_end, stripped[field_start:field_end]))
+            if cur < n_len and stripped[cur] == ",":
+                cur += 1
+                if cur == n_len:
+                    cells.append((cur, cur, ""))
+                    break
+            else:
+                break
+        return cells
+
     def _split_row_with_offsets(line: str, sep: str) -> list[tuple[int, int, str]]:
         stripped = line.rstrip("\r\n")
         if sep == "|":
@@ -331,6 +384,8 @@ def _detect_table_cells(text: str, *, strict_all_prices: bool) -> list[Span]:
                     continue
                 cells.append((p_start, p_end, part))
             return cells
+        if sep == ",":
+            return _split_csv_row_with_offsets(stripped)
         cells = []
         cur = 0
         for part in stripped.split(sep):
@@ -349,13 +404,22 @@ def _detect_table_cells(text: str, *, strict_all_prices: bool) -> list[Span]:
             sep = "|"
         elif "\t" in raw_hdr:
             sep = "\t"
-        elif raw_hdr.count(",") >= 2:
+        elif "," in raw_hdr:
             sep = ","
         if sep is None:
             i += 1
             continue
 
         hdr_cells = _split_row_with_offsets(lines[i], sep)
+        if len(hdr_cells) < 2:
+            i += 1
+            continue
+        if sep == "," and any(
+            len(txt.strip().strip('"')) > 40 or any(p in txt for p in ("。", "！", "？"))
+            for _, _, txt in hdr_cells
+        ):
+            i += 1
+            continue
         col_types = {idx: _classify_header(txt) for idx, (_, _, txt) in enumerate(hdr_cells)}
         active_cols = {idx: et for idx, et in col_types.items() if et is not None}
         if not active_cols:
@@ -381,13 +445,17 @@ def _detect_table_cells(text: str, *, strict_all_prices: bool) -> list[Span]:
                 if col_idx >= len(row_cells):
                     continue
                 cs, ce, ctxt = row_cells[col_idx]
-                inner = ctxt.strip()
+                inner = ctxt.strip().strip('"').strip()
                 if not inner or inner.startswith("[REDACTED_") or inner.startswith("[["):
                     continue
                 if not re.search(r"\d", inner):
                     continue
-                lead = len(ctxt) - len(ctxt.lstrip())
-                trail = len(ctxt) - len(ctxt.rstrip())
+                lead = 0
+                trail = 0
+                while lead < len(ctxt) and ctxt[lead] in ' \t"':
+                    lead += 1
+                while trail < len(ctxt) - lead and ctxt[len(ctxt) - 1 - trail] in ' \t"':
+                    trail += 1
                 s_abs = base + cs + lead
                 e_abs = base + ce - trail
                 if e_abs > s_abs:
@@ -465,10 +533,11 @@ def detect_cn_enterprise(
             candidate = m.group(1)
             if rx is _ZH_TITLE_NAME_RE:
                 # Include title when surname is single char (e.g. "王总")
-                full = m.group(0)
                 if len(candidate) == 1:
                     ordered.append(Span(PERSON, m.start(0), m.end(0), 1.0))
-                elif candidate not in CN_NON_PERSON_WORDS and not any(ch in _ZH_NOT_GIVEN for ch in candidate[1:]):
+                elif candidate not in CN_NON_PERSON_WORDS and not any(
+                    ch in _ZH_NOT_GIVEN for ch in candidate[1:]
+                ):
                     ordered.append(Span(PERSON, m.start(1), m.end(1), 1.0))
                 continue
             if candidate in CN_NON_PERSON_WORDS:

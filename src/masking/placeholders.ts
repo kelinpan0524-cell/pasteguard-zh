@@ -38,8 +38,8 @@ export function generateStablePlaceholder(type: string, originalValue: string, h
 }
 
 /**
- * Generates a single-bracket irreversible placeholder for Tier-1 entities
- * (BOM cost, floor price, salary, tax ID, resident ID, bank account, secrets).
+ * Generates a single-bracket irreversible placeholder for secret entities
+ * (`COMMON_SECRET` and `SecretEntityTypes`).
  * Never added to restore maps and never unmasked on responses.
  */
 export function generateIrreversiblePlaceholder(type: string): string {

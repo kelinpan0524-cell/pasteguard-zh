@@ -1,4 +1,4 @@
-import { describe, expect, mock, test } from "bun:test";
+import { afterEach, describe, expect, mock, test } from "bun:test";
 import { Hono } from "hono";
 import type { PIIEntity } from "../pii/detect";
 
@@ -17,8 +17,16 @@ const realConfig = await import("../config");
 const baseConfig = realConfig.getConfig();
 const testConfig = {
   ...baseConfig,
+  server: { ...baseConfig.server },
+  dashboard: { ...baseConfig.dashboard },
   // Pin detection on so the detector mock is consumed regardless of config.yaml.
-  pii_detection: { ...baseConfig.pii_detection, enabled: true },
+  pii_detection: { ...baseConfig.pii_detection, enabled: true, strict_all_prices: false },
+  masking: {
+    ...baseConfig.masking,
+    secrets_irreversible: true,
+    non_restorable_types: ["COMMON_SECRET"],
+    mask_tool_descriptions: true,
+  },
   secrets_detection: {
     ...baseConfig.secrets_detection,
     enabled: true,
@@ -40,6 +48,13 @@ mock.module("../config", () => ({ ...realConfig, getConfig: () => testConfig }))
 
 // Import after mocks are set up
 const { createApiRoutes } = await import("./api");
+
+afterEach(() => {
+  realConfig.setRuntimeStrictAllPrices(null);
+  delete testConfig.server.policy_token;
+  delete testConfig.dashboard.auth;
+  testConfig.pii_detection.strict_all_prices = false;
+});
 
 const app = new Hono();
 app.route(
@@ -270,7 +285,7 @@ describe("POST /api/mask", () => {
     expect(mockDetectPII).toHaveBeenCalled();
   });
 
-  test("masks secrets when detected", async () => {
+  test("masks secrets irreversibly by default when detected", async () => {
     // Skip PII detection
     const res = await app.request("/api/mask", {
       method: "POST",
@@ -284,9 +299,11 @@ describe("POST /api/mask", () => {
     expect(res.status).toBe(200);
     const body = (await res.json()) as {
       masked: string;
-      entities: { type: string }[];
+      context: Record<string, string>;
+      entities: { type: string; placeholder: string }[];
     };
-    expect(body.masked).toContain("[[PEM_PRIVATE_KEY_1]]");
+    expect(body.masked).toContain("[REDACTED_PEM_PRIVATE_KEY]");
+    expect(body.context).toEqual({});
     expect(body.entities.some((e) => e.type === "PEM_PRIVATE_KEY")).toBe(true);
   });
 
@@ -310,7 +327,7 @@ describe("POST /api/mask", () => {
     expect(body.counters.EMAIL_ADDRESS).toBe(1);
   });
 
-  test("masks both PII and secrets in single request (default behavior)", async () => {
+  test("masks both PII and secrets in single request (PII restorable, secrets irreversible)", async () => {
     mockDetectPII.mockResolvedValueOnce([
       { entity_type: "EMAIL_ADDRESS", start: 8, end: 24, score: 0.9 },
     ]);
@@ -332,11 +349,11 @@ describe("POST /api/mask", () => {
 
     // Both PII and secrets should be masked
     expect(body.masked).toContain("[[EMAIL_ADDRESS_1]]");
-    expect(body.masked).toContain("[[PEM_PRIVATE_KEY_1]]");
+    expect(body.masked).toContain("[REDACTED_PEM_PRIVATE_KEY]");
 
-    // Context should contain mappings for both
+    // Context contains restorable PII only; secret NEVER enters restore map
     expect(body.context["[[EMAIL_ADDRESS_1]]"]).toBe("john@example.com");
-    expect(body.context["[[PEM_PRIVATE_KEY_1]]"]).toBeDefined();
+    expect(Object.keys(body.context)).toEqual(["[[EMAIL_ADDRESS_1]]"]);
 
     // Entities should include both types
     expect(body.entities.some((e) => e.type === "EMAIL_ADDRESS")).toBe(true);
@@ -374,7 +391,7 @@ describe("POST /api/mask", () => {
       masked: string;
       entities: { type: string }[];
     };
-    expect(body.masked).toContain("[[CONNECTION_STRING_1]]");
+    expect(body.masked).toContain("[REDACTED_CONNECTION_STRING]");
     expect(body.entities.some((e) => e.type === "CONNECTION_STRING")).toBe(true);
     expect(body.masked).not.toContain("[[EMAIL_ADDRESS");
     expect(body.entities.some((e) => e.type === "EMAIL_ADDRESS")).toBe(false);
@@ -382,7 +399,7 @@ describe("POST /api/mask", () => {
 
   test("denylist does not corrupt an existing secret placeholder", async () => {
     const previousDenylist = testConfig.masking.denylist;
-    testConfig.masking.denylist = [{ pattern: "\\d+", type: "NUM", regex: true }];
+    testConfig.masking.denylist = [{ pattern: "REDACTED", type: "WORD", regex: false }];
     mockDetectPII.mockResolvedValueOnce([]);
 
     try {
@@ -400,11 +417,10 @@ describe("POST /api/mask", () => {
         context: Record<string, string>;
         entities: { type: string }[];
       };
-      expect(body.masked).toContain("[[CONNECTION_STRING_1]]");
-      expect(body.masked).not.toContain("[[NUM");
-      expect(body.masked).not.toContain("STRING_[[");
-      expect(body.entities.some((e) => e.type === "NUM")).toBe(false);
-      expect(body.context["[[CONNECTION_STRING_1]]"]).toContain("postgres://");
+      expect(body.masked).toContain("[REDACTED_CONNECTION_STRING]");
+      expect(body.masked).not.toContain("[[WORD");
+      expect(body.entities.some((e) => e.type === "WORD")).toBe(false);
+      expect(body.context).toEqual({});
     } finally {
       testConfig.masking.denylist = previousDenylist;
     }
@@ -413,7 +429,7 @@ describe("POST /api/mask", () => {
   test("masks a detector fragment beside a secret placeholder without corrupting it", async () => {
     const connectionString = "postgres://admin:S3cretPass@db.example.com:5432/appdb";
     mockDetectPII.mockImplementationOnce((text: string) => {
-      expect(text).toBe("hunter2 [[CONNECTION_STRING_1]]");
+      expect(text).toBe("hunter2 [REDACTED_CONNECTION_STRING]");
       return Promise.resolve([
         {
           entity_type: "PERSON",
@@ -436,12 +452,12 @@ describe("POST /api/mask", () => {
       context: Record<string, string>;
       entities: { type: string; placeholder: string }[];
     };
-    expect(body.masked).toBe("[[PERSON_1]][[CONNECTION_STRING_1]]");
+    expect(body.masked).toBe("[[PERSON_1]][REDACTED_CONNECTION_STRING]");
     expect(body.context["[[PERSON_1]]"]).toBe("hunter2 ");
-    expect(body.context["[[CONNECTION_STRING_1]]"]).toBe(connectionString);
+    expect(Object.keys(body.context)).toEqual(["[[PERSON_1]]"]);
     expect(body.entities).toContainEqual({
       type: "CONNECTION_STRING",
-      placeholder: "[[CONNECTION_STRING_1]]",
+      placeholder: "[REDACTED_CONNECTION_STRING]",
     });
     expect(body.entities).toContainEqual({ type: "PERSON", placeholder: "[[PERSON_1]]" });
   });
@@ -521,5 +537,150 @@ describe("POST /api/mask", () => {
     expect(body.masked).toContain("john@example.com");
     expect(body.masked).toContain("-----BEGIN RSA PRIVATE KEY-----");
     expect(body.entities).toHaveLength(0);
+  });
+
+  test("does not allow per-request header or body to downgrade admin strict_all_prices", async () => {
+    realConfig.setRuntimeStrictAllPrices(true);
+    mockDetectPII.mockResolvedValueOnce([]);
+
+    const res = await app.request("/api/mask", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-PasteGuard-Strict-Prices": "0",
+      },
+      body: JSON.stringify({
+        text: "公开售价 29.99美元",
+        strict_all_prices: false,
+      }),
+    });
+
+    expect(res.status).toBe(200);
+    expect(mockDetectPII).toHaveBeenLastCalledWith("公开售价 29.99美元", {
+      strictAllPrices: true,
+    });
+  });
+});
+
+describe("GET/POST /api/policy security", () => {
+  test("fails closed (403) when neither policy_token nor dashboard.auth is configured", async () => {
+    const prevEnv = process.env.PASTEGUARD_POLICY_TOKEN;
+    delete process.env.PASTEGUARD_POLICY_TOKEN;
+    try {
+      const res = await app.request("/api/policy", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ strict_all_prices: true }),
+      });
+      expect(res.status).toBe(403);
+    } finally {
+      if (prevEnv !== undefined) process.env.PASTEGUARD_POLICY_TOKEN = prevEnv;
+    }
+  });
+
+  test("rejects Origin and Sec-Fetch-Site: cross-site even with valid token", async () => {
+    testConfig.server.policy_token = "strong-policy-token";
+
+    const originRes = await app.request("/api/policy", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Origin: "https://attacker.example",
+        Authorization: "Bearer strong-policy-token",
+      },
+      body: JSON.stringify({ strict_all_prices: true }),
+    });
+    expect(originRes.status).toBe(403);
+
+    const crossSiteRes = await app.request("/api/policy", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Sec-Fetch-Site": "cross-site",
+        Authorization: "Bearer strong-policy-token",
+      },
+      body: JSON.stringify({ strict_all_prices: true }),
+    });
+    expect(crossSiteRes.status).toBe(403);
+  });
+
+  test("accepts matching Bearer policy_token and rejects missing/wrong token (401)", async () => {
+    testConfig.server.policy_token = "strong-policy-token";
+
+    const missing = await app.request("/api/policy", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ strict_all_prices: true }),
+    });
+    expect(missing.status).toBe(401);
+
+    const wrong = await app.request("/api/policy", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: "Bearer wrong-token",
+      },
+      body: JSON.stringify({ strict_all_prices: true }),
+    });
+    expect(wrong.status).toBe(401);
+
+    const valid = await app.request("/api/policy", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: "Bearer strong-policy-token",
+      },
+      body: JSON.stringify({ strict_all_prices: true }),
+    });
+    expect(valid.status).toBe(200);
+    expect(await valid.json()).toEqual({
+      strict_all_prices: true,
+      redaction_mode: "strict_all_prices",
+    });
+  });
+
+  test("accepts matching PASTEGUARD_POLICY_TOKEN env var", async () => {
+    const prevEnv = process.env.PASTEGUARD_POLICY_TOKEN;
+    process.env.PASTEGUARD_POLICY_TOKEN = "env-policy-token-xyz";
+    try {
+      const valid = await app.request("/api/policy", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: "Bearer env-policy-token-xyz",
+        },
+        body: JSON.stringify({ strict_all_prices: true }),
+      });
+      expect(valid.status).toBe(200);
+    } finally {
+      if (prevEnv === undefined) delete process.env.PASTEGUARD_POLICY_TOKEN;
+      else process.env.PASTEGUARD_POLICY_TOKEN = prevEnv;
+    }
+  });
+
+  test("accepts matching dashboard.auth Basic Auth and rejects wrong password (401)", async () => {
+    testConfig.dashboard.auth = { username: "admin", password: "dashboard-secret-password" };
+
+    const wrongBasic = `Basic ${Buffer.from("admin:wrong").toString("base64")}`;
+    const denied = await app.request("/api/policy", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: wrongBasic,
+      },
+      body: JSON.stringify({ strict_all_prices: true }),
+    });
+    expect(denied.status).toBe(401);
+
+    const validBasic = `Basic ${Buffer.from("admin:dashboard-secret-password").toString("base64")}`;
+    const ok = await app.request("/api/policy", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: validBasic,
+      },
+      body: JSON.stringify({ strict_all_prices: true }),
+    });
+    expect(ok.status).toBe(200);
   });
 });

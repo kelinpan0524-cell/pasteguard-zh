@@ -247,7 +247,7 @@ describe("Codex proxy", () => {
     const forwarded = JSON.parse(calls[0].body) as {
       input: Array<{ output?: string }>;
     };
-    expect(forwarded.input[1].output).toContain("[[CONNECTION_STRING_1]]");
+    expect(forwarded.input[1].output).toContain("[REDACTED_CONNECTION_STRING]");
     expect(forwarded.input[1].output).not.toContain("postgres://mcp:secret");
 
     const logCalls = mockLogRequest.mock.calls as unknown as Array<
@@ -255,7 +255,7 @@ describe("Codex proxy", () => {
     >;
     const logData = logCalls.at(-1)?.[0];
     expect(logData?.maskedContent).toContain("[mcp result]");
-    expect(logData?.maskedContent).toContain("[[CONNECTION_STRING_1]]");
+    expect(logData?.maskedContent).toContain("[REDACTED_CONNECTION_STRING]");
     expect(logData?.maskedContent).not.toContain("postgres://");
   });
 
@@ -331,14 +331,39 @@ describe("Codex proxy", () => {
     });
   });
 
-  test("unmasks streaming JSON without breaking escaped response text", async () => {
+  test("unmasks streaming JSON without breaking escaped response text and keeps secrets irreversible", async () => {
+    const multilineAddress = 'Line1 "quoted"\nLine2 \\path';
     const secret =
       "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAtest\n-----END RSA PRIVATE KEY-----";
+    const input = `Addr ${multilineAddress} Key ${secret}`;
+    const addrStart = input.indexOf(multilineAddress);
+    mockAnalyzeRequest.mockResolvedValueOnce({
+      hasPII: true,
+      spanEntities: [
+        [
+          {
+            entity_type: "LOCATION",
+            start: addrStart,
+            end: addrStart + multilineAddress.length,
+            score: 0.99,
+          },
+        ],
+      ],
+      allEntities: [
+        {
+          entity_type: "LOCATION",
+          start: addrStart,
+          end: addrStart + multilineAddress.length,
+          score: 0.99,
+        },
+      ],
+      scanTimeMs: 2,
+    });
 
     globalThis.fetch = (async (_input: string | URL | Request, _init?: RequestInit) =>
       Promise.resolve(
         new Response(
-          'data: {"type":"response.output_text.delta","delta":"Key [[PEM_PRIVATE_KEY_1]]"}\n\n',
+          'data: {"type":"response.output_text.delta","delta":"Addr [[LOCATION_1]] Key [REDACTED_PEM_PRIVATE_KEY]"}\n\n',
           {
             status: 200,
             headers: { "Content-Type": "text/event-stream" },
@@ -348,7 +373,7 @@ describe("Codex proxy", () => {
 
     const res = await app.request("/codex/responses", {
       method: "POST",
-      body: JSON.stringify({ model: "gpt-5.5", input: `Key ${secret}` }),
+      body: JSON.stringify({ model: "gpt-5.5", input }),
       headers: {
         Authorization: "Bearer chatgpt-token",
         "Content-Type": "application/json",
@@ -360,7 +385,8 @@ describe("Codex proxy", () => {
     const dataLine = text.split("\n").find((line) => line.startsWith("data: "));
     expect(dataLine).toBeDefined();
     const parsed = JSON.parse(dataLine!.slice(6)) as { delta: string };
-    expect(parsed.delta).toBe(`Key ${secret}`);
+    expect(parsed.delta).toBe(`Addr ${multilineAddress} Key [REDACTED_PEM_PRIVATE_KEY]`);
+    expect(parsed.delta).not.toContain("MIIEowIBAAKCAQEAtest");
   });
 
   test("unmasks streamed function-call arguments without breaking inner JSON", async () => {
@@ -422,17 +448,42 @@ describe("Codex proxy", () => {
     expect(text.trimEnd().endsWith("data: [DONE]")).toBe(true);
   });
 
-  test("adds markers to streamed Codex secrets when show_markers is true", async () => {
+  test("adds markers to streamed Codex restorable entities when show_markers is true while keeping secrets irreversible", async () => {
     config.masking.show_markers = true;
     config.masking.marker_text = "[protected]";
 
+    const email = "john@example.com";
     const secret =
       "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAtest\n-----END RSA PRIVATE KEY-----";
+    const input = `Email ${email} Key ${secret}`;
+    const emailStart = input.indexOf(email);
+    mockAnalyzeRequest.mockResolvedValueOnce({
+      hasPII: true,
+      spanEntities: [
+        [
+          {
+            entity_type: "EMAIL_ADDRESS",
+            start: emailStart,
+            end: emailStart + email.length,
+            score: 0.99,
+          },
+        ],
+      ],
+      allEntities: [
+        {
+          entity_type: "EMAIL_ADDRESS",
+          start: emailStart,
+          end: emailStart + email.length,
+          score: 0.99,
+        },
+      ],
+      scanTimeMs: 2,
+    });
 
     globalThis.fetch = (async (_input: string | URL | Request, _init?: RequestInit) =>
       Promise.resolve(
         new Response(
-          'data: {"type":"response.output_text.delta","delta":"Key [[PEM_PRIVATE_KEY_1]]"}\n\n',
+          'data: {"type":"response.output_text.delta","delta":"Email [[EMAIL_ADDRESS_1]] Key [REDACTED_PEM_PRIVATE_KEY]"}\n\n',
           {
             status: 200,
             headers: { "Content-Type": "text/event-stream" },
@@ -442,7 +493,7 @@ describe("Codex proxy", () => {
 
     const res = await app.request("/codex/responses", {
       method: "POST",
-      body: JSON.stringify({ model: "gpt-5.5", input: `Key ${secret}` }),
+      body: JSON.stringify({ model: "gpt-5.5", input }),
       headers: {
         Authorization: "Bearer chatgpt-token",
         "Content-Type": "application/json",
@@ -454,7 +505,7 @@ describe("Codex proxy", () => {
     const dataLine = text.split("\n").find((line) => line.startsWith("data: "));
     expect(dataLine).toBeDefined();
     const parsed = JSON.parse(dataLine!.slice(6)) as { delta: string };
-    expect(parsed.delta).toBe(`Key [protected]${secret}`);
+    expect(parsed.delta).toBe(`Email [protected]${email} Key [REDACTED_PEM_PRIVATE_KEY]`);
   });
 
   test("logs only an error when a non-streaming Codex response is invalid JSON", async () => {
