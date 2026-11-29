@@ -1230,10 +1230,13 @@
 
       const CODE_SNIPPETS = {
         docker: [
-          "# 1. 复制中文企业模板并适配容器内监听地址（真实配置放仓库外，权限 0600）",
+          "# 1. 复制中文企业模板并适配容器内监听地址（真实配置放仓库外；密钥通过 -e 传入）",
           "cp config.zh-enterprise.example.yaml config.yaml",
           "sed -e 's/^  host: 127\\.0\\.0\\.1/  host: 0.0.0.0/' -e 's/^  port: 3100/  port: 3000/' \\",
-          "  config.yaml > config.docker.yaml && mv config.docker.yaml config.yaml && chmod 600 config.yaml",
+          "  config.yaml > config.docker.yaml && mv config.docker.yaml config.yaml",
+          "mkdir -p data",
+          "# 容器以非 root UID 65532 运行；Linux 宿主机建议授权 UID 65532 并限制其他用户访问：",
+          "#   sudo chown 65532:65532 config.yaml data && chmod 600 config.yaml && chmod 700 data",
           "",
           "# 2. 构建并运行一体化容器（仅向宿主机回环 127.0.0.1:3000 发布端口）",
           "docker build -f docker/Dockerfile -t pasteguard-zh:latest .",
