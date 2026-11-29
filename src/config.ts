@@ -356,7 +356,12 @@ function loadConfigWithPath(configPath?: string): { config: Config; resolvedPath
     );
   }
 
-  const rawConfig = parseYaml(configFile);
+  let rawConfig: unknown;
+  try {
+    rawConfig = parseYaml(configFile, { logLevel: "silent" });
+  } catch {
+    throw new Error("Invalid configuration: YAML syntax error");
+  }
   const configWithEnv = substituteEnvVarsInObject(rawConfig);
 
   const result = ConfigSchema.safeParse(configWithEnv);

@@ -38,29 +38,17 @@ export interface PIIDetectionResult {
 }
 
 export class PIIDetector {
-  private detectorUrl: string;
-  private detectorTimeoutMs: number;
-  private scoreThreshold: number;
-  private entityTypes: string[];
-  private phoneRegions: string[];
-
-  constructor() {
-    const config = getConfig();
-    this.detectorUrl = config.pii_detection.detector_url;
-    this.detectorTimeoutMs = config.pii_detection.detector_timeout * 1000;
-    this.scoreThreshold = config.pii_detection.score_threshold;
-    this.entityTypes = config.pii_detection.entities;
-    this.phoneRegions = config.pii_detection.phone_regions;
-  }
-
   async detectPII(text: string, options?: DetectPIIOptions): Promise<PIIEntity[]> {
-    const analyzeEndpoint = `${this.detectorUrl}/analyze`;
+    const piiConfig = getConfig().pii_detection;
+    const detectorUrl = piiConfig.detector_url;
+    const detectorTimeoutMs = piiConfig.detector_timeout * 1000;
+    const analyzeEndpoint = `${detectorUrl}/analyze`;
 
     const request: AnalyzeRequest = {
       text,
-      phone_regions: this.phoneRegions,
-      entities: this.entityTypes,
-      score_threshold: this.scoreThreshold,
+      phone_regions: piiConfig.phone_regions,
+      entities: piiConfig.entities,
+      score_threshold: piiConfig.score_threshold,
       ...(options?.strictAllPrices !== undefined
         ? { strict_all_prices: Boolean(options.strictAllPrices) }
         : {}),
@@ -73,8 +61,7 @@ export class PIIDetector {
           "Content-Type": "application/json",
         },
         body: JSON.stringify(request),
-        signal:
-          this.detectorTimeoutMs > 0 ? AbortSignal.timeout(this.detectorTimeoutMs) : undefined,
+        signal: detectorTimeoutMs > 0 ? AbortSignal.timeout(detectorTimeoutMs) : undefined,
       });
 
       if (!response.ok) {
@@ -89,7 +76,7 @@ export class PIIDetector {
       if (error instanceof Error) {
         if (error.message.includes("fetch")) {
           throw new Error(
-            `Failed to connect to the PII detector at ${this.detectorUrl}: ${error.message}`,
+            `Failed to connect to the PII detector at ${detectorUrl}: ${error.message}`,
           );
         }
         throw error;
@@ -164,7 +151,8 @@ export class PIIDetector {
 
   async healthCheck(): Promise<boolean> {
     try {
-      const response = await fetch(`${this.detectorUrl}/health`, {
+      const detectorUrl = getConfig().pii_detection.detector_url;
+      const response = await fetch(`${detectorUrl}/health`, {
         method: "GET",
         signal: AbortSignal.timeout(HEALTH_CHECK_TIMEOUT_MS),
       });
