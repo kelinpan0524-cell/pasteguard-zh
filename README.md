@@ -59,7 +59,7 @@ docker run --rm -p 127.0.0.1:3000:3000 -v "$(pwd)/config.example.yaml:/pasteguar
 ---
 
 <p align="center">
-  <img src="./assets/readme/section-arch.svg" width="100%" alt="02 · 三档中文策略与全链路零盲区架构">
+  <img src="./assets/readme/section-arch.svg" width="100%" alt="02 · 三档中文策略与全链路架构">
 </p>
 
 <p align="center">
@@ -99,10 +99,14 @@ PasteGuard-ZH 把「发云端保护」和「回包可读性」分得很清楚：
 镜像内置 Bun 隐私网关（容器内默认 `:3000`）+ Python AstrLink ONNX 检测器（`:5002`）+ 离线验证过的 35MB 模型权重。注意：`config.zh-enterprise.example.yaml` 默认面向本机原生运行（`127.0.0.1:3100`），放入容器时需将容器内监听改为 `0.0.0.0:3000`（与 Dockerfile `EXPOSE 3000` / `HEALTHCHECK` 对齐），同时在宿主机仅发布到 `127.0.0.1:3000`：
 
 ```bash
-# 1. 复制中文企业模板并适配容器内监听地址（真实配置请放仓库外私密目录，权限 0600）
+# 1. 复制中文企业模板并适配容器内监听地址（真实配置放仓库外私密目录；密钥通过 -e 环境变量传入）
 cp config.zh-enterprise.example.yaml config.yaml
 sed -e 's/^  host: 127\.0\.0\.1/  host: 0.0.0.0/' -e 's/^  port: 3100/  port: 3000/' config.yaml > config.docker.yaml \
-  && mv config.docker.yaml config.yaml && chmod 600 config.yaml
+  && mv config.docker.yaml config.yaml
+mkdir -p data
+# 注意：容器以非 root 用户 UID 65532 运行（docker/Dockerfile）。
+# Linux 宿主机建议执行以下权限收紧，使 UID 65532 可读配置、可写 data 且拒绝其他系统用户访问：
+#   sudo chown 65532:65532 config.yaml data && chmod 600 config.yaml && chmod 700 data
 
 # 2. 构建并运行（首次构建自动下载并校验 AstrLink Guard ONNX 模型；仅绑定宿主机回环地址 127.0.0.1）
 docker build -f docker/Dockerfile -t pasteguard-zh:latest .
