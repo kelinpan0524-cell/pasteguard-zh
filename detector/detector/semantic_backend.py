@@ -10,22 +10,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
-from huggingface_hub import hf_hub_download
-from huggingface_hub.errors import (
-    HfHubHTTPError,
-    HFValidationError,
-    LocalEntryNotFoundError,
-    RemoteEntryNotFoundError,
-    RepositoryNotFoundError,
-)
-from huggingface_hub.utils import (
-    validate_repo_id,  # pyright: ignore[reportPrivateImportUsage]
-)
-
-from . import gliner_layer
+from . import astrlink_layer
 from .entities import Span
 
-DEFAULT_BACKEND = "gliner"
+DEFAULT_BACKEND = "astrlink"
 _GLINER_CONFIG = "gliner_config.json"
 _GLINER_WEIGHTS = ("model.safetensors", "pytorch_model.bin")
 
@@ -65,7 +53,47 @@ class _BackendDefinition:
     build: Callable[[str], SemanticBackend]
 
 
+def _build_astrlink(model: str) -> SemanticBackend:
+    return _FunctionBackend(
+        name="astrlink",
+        model=model,
+        _load_model=astrlink_layer.load_model,
+        _detect=astrlink_layer.detect_astrlink,
+    )
+
+
+def _resolve_astrlink_model(
+    configured_value: str,
+    is_default: bool = False,
+    source_name: str = "DETECTOR_MODEL",
+) -> str:
+    value = configured_value.strip()
+    if not value:
+        raise ValueError(f"{source_name} must not be blank")
+    if value == astrlink_layer.DEFAULT_MODEL:
+        return value
+    path = Path(value).expanduser()
+    if path.exists():
+        astrlink_layer.ensure_model_files(str(path))
+        return str(path.resolve())
+    raise ValueError(
+        f"{source_name} {configured_value!r} is neither {astrlink_layer.DEFAULT_MODEL!r} "
+        "nor an existing local AstrLink Guard directory"
+    )
+
+
+def _build_none(model: str) -> SemanticBackend:
+    return _FunctionBackend(
+        name="none",
+        model=model,
+        _load_model=lambda _m: None,
+        _detect=lambda _text, _th: [],
+    )
+
+
 def _build_gliner(model: str) -> SemanticBackend:
+    from . import gliner_layer
+
     return _FunctionBackend(
         name="gliner",
         model=model,
@@ -128,6 +156,14 @@ def _looks_like_local_path(value: str) -> bool:
 
 
 def _validate_remote_gliner_model(model: str, source_name: str) -> None:
+    from huggingface_hub import hf_hub_download
+    from huggingface_hub.errors import (
+        HfHubHTTPError,
+        LocalEntryNotFoundError,
+        RemoteEntryNotFoundError,
+        RepositoryNotFoundError,
+    )
+
     try:
         config_path = Path(hf_hub_download(model, _GLINER_CONFIG))
     except RemoteEntryNotFoundError:
@@ -157,6 +193,11 @@ def _resolve_gliner_model(
     is_default: bool = False,
     source_name: str = "DETECTOR_MODEL",
 ) -> str:
+    from huggingface_hub.errors import HFValidationError
+    from huggingface_hub.utils import (
+        validate_repo_id,  # pyright: ignore[reportPrivateImportUsage]
+    )
+
     value = configured_value.strip()
     if not value:
         raise ValueError(f"{source_name} must not be blank")
@@ -186,11 +227,23 @@ def _resolve_gliner_model(
 
 
 _BACKENDS = {
+    "astrlink": _BackendDefinition(
+        default_model=astrlink_layer.DEFAULT_MODEL,
+        resolve_model=_resolve_astrlink_model,
+        build=_build_astrlink,
+    ),
     "gliner": _BackendDefinition(
-        default_model=gliner_layer.DEFAULT_MODEL,
+        default_model="urchade/gliner_multi_pii-v1",
         resolve_model=_resolve_gliner_model,
         build=_build_gliner,
-    )
+    ),
+    "none": _BackendDefinition(
+        default_model="deterministic-only",
+        resolve_model=lambda value, _is_def=False, _src="DETECTOR_MODEL": (
+            value.strip() or "deterministic-only"
+        ),
+        build=_build_none,
+    ),
 }
 
 

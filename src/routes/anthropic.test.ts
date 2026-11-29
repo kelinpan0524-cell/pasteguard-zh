@@ -184,7 +184,7 @@ describe("POST /anthropic/v1/messages", () => {
     expect(body).not.toContain(secret);
     expect(JSON.parse(body).messages[1].content[0].input).toEqual({
       email,
-      key: "[[API_KEY_SK_1]]",
+      key: "[REDACTED_API_KEY_SK]",
     });
     expect(upstream?.url).toBe("http://local.test/v1/messages");
     expect(upstream?.headers.get("authorization")).toBe("Bearer local-key");
@@ -426,7 +426,7 @@ describe("POST /anthropic/v1/messages", () => {
     expect(response.status).toBe(200);
     expect(config.secrets_detection.scan_roles).not.toContain("assistant");
     expect(upstreamBody?.messages).toEqual([
-      { role: "user", content: "Use key [[API_KEY_SK_1]]" },
+      { role: "user", content: "Use key [REDACTED_API_KEY_SK]" },
       {
         role: "assistant",
         content: [
@@ -436,7 +436,7 @@ describe("POST /anthropic/v1/messages", () => {
             name: "configure_service",
             input: {
               auth: {
-                values: ["[[API_KEY_SK_1]]", { header: "Bearer [[API_KEY_SK_1]]" }],
+                values: ["[REDACTED_API_KEY_SK]", { header: "Bearer [REDACTED_API_KEY_SK]" }],
                 enabled: true,
                 retries: 3,
                 fallback: null,

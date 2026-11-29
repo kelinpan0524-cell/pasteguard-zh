@@ -11,6 +11,7 @@ import type { Span } from "../masking/conflict-resolver";
 import {
   createPlaceholderContext,
   flushBuffer,
+  type MaskReplaceOptions,
   type PlaceholderContext,
   processStreamChunk,
   replaceWithPlaceholders,
@@ -52,6 +53,7 @@ export function maskSpans<T extends Span>(
   generatePlaceholder: (type: string, context: PlaceholderContext) => string,
   resolveConflicts: (items: T[]) => T[],
   context?: PlaceholderContext,
+  options?: MaskReplaceOptions,
 ): MaskSpansResult {
   const ctx = context || createPlaceholderContext();
   const maskedSpans: MaskedSpan[] = [];
@@ -79,6 +81,7 @@ export function maskSpans<T extends Span>(
       getType,
       generatePlaceholder,
       resolveConflicts,
+      options,
     );
 
     maskedSpans.push({

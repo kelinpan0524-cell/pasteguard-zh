@@ -3,13 +3,14 @@ import type { Context } from "hono";
 import { Hono } from "hono";
 import { proxy } from "hono/proxy";
 import { z } from "zod";
-import { getConfig } from "../config";
+import { getConfig, getEffectiveStrictAllPrices } from "../config";
 import { formatMaskedRequestForLog } from "../logging/log-content";
 import { logRequest } from "../logging/logger";
 import type { PlaceholderContext } from "../masking/context";
 import {
   type ResponsesRequest as CodexResponsesRequest,
   type ResponsesResponse as CodexResponsesResponse,
+  remaskResponsesKnownValues,
   responsesExtractor,
 } from "../masking/extractors/responses";
 import { restoreResponse } from "../masking/restorer";
@@ -64,10 +65,13 @@ codexRoutes.post(
     const startTime = Date.now();
     const request = c.req.valid("json") as CodexResponsesRequest;
     const config = getConfig();
+    const strictAllPrices = getEffectiveStrictAllPrices(c.req.header("x-pasteguard-strict-prices"));
 
     let privacy: PrivacyPipelineResult<CodexResponsesRequest>;
     try {
-      privacy = await processPrivacyPipeline(request, config, responsesExtractor);
+      privacy = await processPrivacyPipeline(request, config, responsesExtractor, {
+        strictAllPrices,
+      });
     } catch (error) {
       if (error instanceof PrivacyPipelineDetectionError) {
         console.error("PII detection error:", error.cause ?? error);
@@ -94,8 +98,14 @@ codexRoutes.post(
       return respondRouteModeBlocked(c, request, piiResult, secretsResult, startTime);
     }
 
+    const upstreamRequest = remaskResponsesKnownValues(
+      privacy.request,
+      secretsResult.maskingContext,
+      privacy.piiMaskingContext,
+    );
+
     return sendToCodex(c, request, {
-      request: privacy.request,
+      request: upstreamRequest,
       piiResult,
       piiMaskingContext: privacy.piiMaskingContext,
       secretsResult,

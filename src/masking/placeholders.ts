@@ -1,3 +1,5 @@
+import { createHmac, randomBytes } from "node:crypto";
+
 /**
  * Placeholder constants and utilities
  */
@@ -12,6 +14,37 @@ export const PII_PLACEHOLDER_FORMAT = "[[{TYPE}_{N}]]";
 
 /** Secrets placeholder format: [[TYPE_N]] e.g. [[API_KEY_SK_1]] */
 export const SECRET_PLACEHOLDER_FORMAT = "[[{N}]]";
+
+let processHashSalt: Buffer | null = null;
+
+function getHashSalt(): Buffer {
+  if (processHashSalt) return processHashSalt;
+  const envSalt = (process.env.PASTEGUARD_HASH_SALT || "").trim();
+  processHashSalt = envSalt ? Buffer.from(envSalt, "utf-8") : randomBytes(32);
+  return processHashSalt;
+}
+
+/**
+ * Generates a deterministic keyed-hash placeholder (Magpie-inspired) so the
+ * same sensitive value maps to the same placeholder across turns, preserving
+ * upstream Prompt Caching while never revealing the raw value.
+ */
+export function generateStablePlaceholder(type: string, originalValue: string, hexLen = 6): string {
+  const digest = createHmac("sha256", getHashSalt())
+    .update(`${type}\0${originalValue}`)
+    .digest("hex")
+    .slice(0, hexLen);
+  return `[[${type}_${digest}]]`;
+}
+
+/**
+ * Generates a single-bracket irreversible placeholder for secret entities
+ * (`COMMON_SECRET` and `SecretEntityTypes`).
+ * Never added to restore maps and never unmasked on responses.
+ */
+export function generateIrreversiblePlaceholder(type: string): string {
+  return `[REDACTED_${type}]`;
+}
 
 /**
  * Generates a placeholder string from the format
