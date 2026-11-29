@@ -359,7 +359,7 @@ function loadConfigWithPath(configPath?: string): { config: Config; resolvedPath
   let rawConfig: unknown;
   try {
     const doc = parseDocument(configFile, { logLevel: "silent" });
-    if (doc.errors.length > 0) {
+    if (doc.errors.length > 0 || doc.warnings.some((w) => w.code === "TAG_RESOLVE_FAILED")) {
       throw new Error("Invalid configuration: YAML syntax error");
     }
     rawConfig = doc.toJS();
