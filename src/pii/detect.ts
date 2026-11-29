@@ -30,8 +30,13 @@ function findLiteralMatches(text: string, pattern: string, type: string): PIIEnt
   return matches;
 }
 
-function findRegexMatches(text: string, pattern: string, type: string): PIIEntity[] {
-  const regex = new RegExp(pattern, "g");
+function findRegexMatches(
+  text: string,
+  pattern: string,
+  type: string,
+  caseInsensitive = false,
+): PIIEntity[] {
+  const regex = new RegExp(pattern, caseInsensitive ? "gi" : "g");
   const matches: PIIEntity[] = [];
 
   for (const match of text.matchAll(regex)) {
@@ -110,8 +115,10 @@ export function findDenylistedEntities(
 ): PIIEntity[] {
   if (denylist.length === 0 || !text) return [];
 
-  const matches = denylist.flatMap(({ pattern, type, regex }) =>
-    regex ? findRegexMatches(text, pattern, type) : findLiteralMatches(text, pattern, type),
+  const matches = denylist.flatMap(({ pattern, type, regex, case_insensitive }) =>
+    regex
+      ? findRegexMatches(text, pattern, type, Boolean(case_insensitive))
+      : findLiteralMatches(text, pattern, type),
   );
   return subtractPlaceholderOverlaps(text, matches, knownPlaceholders);
 }
@@ -169,6 +176,11 @@ interface AnalyzeRequest {
   phone_regions?: string[];
   entities?: string[];
   score_threshold?: number;
+  strict_all_prices?: boolean;
+}
+
+export interface DetectPIIOptions {
+  strictAllPrices?: boolean;
 }
 
 export interface PIIDetectionResult {
@@ -194,7 +206,7 @@ export class PIIDetector {
     this.phoneRegions = config.pii_detection.phone_regions;
   }
 
-  async detectPII(text: string): Promise<PIIEntity[]> {
+  async detectPII(text: string, options?: DetectPIIOptions): Promise<PIIEntity[]> {
     const analyzeEndpoint = `${this.detectorUrl}/analyze`;
 
     const request: AnalyzeRequest = {
@@ -202,6 +214,9 @@ export class PIIDetector {
       phone_regions: this.phoneRegions,
       entities: this.entityTypes,
       score_threshold: this.scoreThreshold,
+      ...(options?.strictAllPrices !== undefined
+        ? { strict_all_prices: Boolean(options.strictAllPrices) }
+        : {}),
     };
 
     try {
@@ -243,6 +258,7 @@ export class PIIDetector {
     request: TRequest,
     extractor: RequestExtractor<TRequest, TResponse>,
     knownPlaceholders: readonly string[] = [],
+    options?: DetectPIIOptions,
   ): Promise<PIIDetectionResult> {
     const startTime = Date.now();
     const config = getConfig();
@@ -277,7 +293,9 @@ export class PIIDetector {
       }
 
       const denylistedEntities = findDenylistedEntities(span.text, denylist, knownPlaceholders);
-      const detectedEntities = config.pii_detection.enabled ? await this.detectPII(span.text) : [];
+      const detectedEntities = config.pii_detection.enabled
+        ? await this.detectPII(span.text, options)
+        : [];
       const uncoveredEntities = subtractPlaceholderOverlaps(
         span.text,
         detectedEntities,

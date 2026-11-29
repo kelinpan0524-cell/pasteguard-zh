@@ -37,6 +37,19 @@
   Run it locally or self-host it in your own infrastructure.
 </p>
 
+## PasteGuard-ZH（中文企业增强版）
+
+本仓库基于开源 [sgasser/pasteguard](https://github.com/sgasser/pasteguard)（Apache-2.0）进行中文企业环境增强，保持全部上游协议（OpenAI Chat Completions / OpenAI Responses / Codex / Anthropic Messages / `/api/mask`）兼容，同时新增：
+
+- **轻量中英双语检测器（默认 `AstrLink Guard` 35MB int8 ONNX）**：采用 [QuantumNous/astrlink-guard](https://huggingface.co/QuantumNous/astrlink-guard)（Apache-2.0），无需 PyTorch 与 Docker，CPU 推理约 6~15ms，覆盖中文/英文人名、地址、电话、邮箱、银行卡与无前缀密钥（仍可选 `DETECTOR_BACKEND=gliner` 或 `none`）。
+- **中文企业三档规则**：内置 18 位统一社会信用代码（GB 32100 校验）、18 位身份证（GB 11643 校验）、上下文锚定银行账号、BOM 成本 / 采购进价 / 核定底价、员工薪资、中英文未收录公司全称、电商店铺、中国座机、中文详细地址、中文人名上下文识别（带业务词防误杀），以及 Markdown/CSV/TSV 表格列识别。
+- **可配置不可逆还原与稳定哈希代号**：支持 `secrets_irreversible: true` 与 `non_restorable_types`（默认推荐“仅密钥永不还原，其余敏感项对云端遮蔽并自动还原给授权本人”）；`placeholder_mode: stable_hash` 使用固定哈希代号保住云端 Prompt Caching。
+- **工具定义仅脱说明不炸协议**：`mask_tool_descriptions: true` 仅脱敏 `tools` 内的自然语言 `description` 与本机 `~/.hermes/profiles/<name>/` 路径，绝不改写工具名、参数键、枚举或顶层协议字段（如 `reasoning_effort`）。
+- **严格全价格模式热切换**：支持 `GET/POST /api/policy` 与请求头 `X-PasteGuard-Strict-Prices: 1|0` 在不重启的前提下切换公开售价/经营比率遮断。
+- 参考配置模板见 [`config.zh-enterprise.example.yaml`](config.zh-enterprise.example.yaml)。
+
+---
+
 ## What PasteGuard Protects
 
 PasteGuard is a local-first privacy layer for teams that cannot send raw client data, customer records, logs, credentials, or production details directly to model providers.

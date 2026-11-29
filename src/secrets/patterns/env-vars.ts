@@ -40,7 +40,7 @@ export const envVarsDetector: PatternDetector = {
     // Supports: postgres, postgresql, mysql, mariadb, mongodb, mongodb+srv, redis, amqp, amqps
     if (enabledTypes.has("CONNECTION_STRING")) {
       const connectionPattern =
-        /(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|amqps?):\/\/[^:]+:[^@\s]+@[^\s'"]+/gi;
+        /(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|amqps?):\/\/[^:@\s]*:[^@\s]+@[^\s'"]+/gi;
       detectPattern(text, connectionPattern, "CONNECTION_STRING", matches, locations);
     }
 

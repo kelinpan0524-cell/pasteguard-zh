@@ -2,7 +2,7 @@ import { zValidator } from "@hono/zod-validator";
 import type { Context } from "hono";
 import { Hono } from "hono";
 import { proxy } from "hono/proxy";
-import { getConfig, type MaskingConfig } from "../config";
+import { getConfig, getEffectiveStrictAllPrices, type MaskingConfig } from "../config";
 import { formatMaskedRequestForLog } from "../logging/log-content";
 import { logRequest } from "../logging/logger";
 import type { PlaceholderContext } from "../masking/context";
@@ -57,10 +57,11 @@ openaiRoutes.post(
     const startTime = Date.now();
     const request = c.req.valid("json") as OpenAIRequest;
     const config = getConfig();
+    const strictAllPrices = getEffectiveStrictAllPrices(c.req.header("x-pasteguard-strict-prices"));
 
     let privacy: PrivacyPipelineResult<OpenAIRequest>;
     try {
-      privacy = await processPrivacyPipeline(request, config, openaiExtractor);
+      privacy = await processPrivacyPipeline(request, config, openaiExtractor, { strictAllPrices });
     } catch (error) {
       if (error instanceof PrivacyPipelineDetectionError) {
         console.error("PII detection error:", error.cause ?? error);

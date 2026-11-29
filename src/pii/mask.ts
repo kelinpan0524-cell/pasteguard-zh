@@ -1,5 +1,6 @@
+import { getConfig } from "../config";
 import { resolveConflicts } from "../masking/conflict-resolver";
-import { incrementAndGenerate } from "../masking/context";
+import { incrementAndGenerate, type MaskReplaceOptions } from "../masking/context";
 import {
   generatePlaceholder as generatePlaceholderFromFormat,
   PII_PLACEHOLDER_FORMAT,
@@ -15,6 +16,23 @@ export interface MaskResult {
   context: PlaceholderContext;
 }
 
+function defaultMaskReplaceOptions(): MaskReplaceOptions | undefined {
+  try {
+    const masking = getConfig().masking;
+    const nonRestorable = masking.non_restorable_types ?? [];
+    const placeholderMode = masking.placeholder_mode ?? "sequential";
+    const hasNonRestorable = nonRestorable.length > 0;
+    const isStable = placeholderMode === "stable_hash";
+    if (!hasNonRestorable && !isStable) return undefined;
+    return {
+      nonRestorableTypes: hasNonRestorable ? new Set(nonRestorable) : undefined,
+      placeholderMode,
+    };
+  } catch {
+    return undefined;
+  }
+}
+
 function generatePlaceholder(entityType: string, context: PlaceholderContext): string {
   return incrementAndGenerate(entityType, context, (type, count) =>
     generatePlaceholderFromFormat(PII_PLACEHOLDER_FORMAT, type, count),
@@ -25,6 +43,7 @@ export function mask(
   text: string,
   entities: PIIEntity[],
   context?: PlaceholderContext,
+  options?: MaskReplaceOptions,
 ): MaskResult {
   const spans: TextSpan[] = [{ text, path: "text", messageIndex: 0, partIndex: 0 }];
   const perSpanData = [entities];
@@ -36,6 +55,7 @@ export function mask(
     generatePlaceholder,
     resolveConflicts,
     context,
+    options ?? defaultMaskReplaceOptions(),
   );
 
   return {
@@ -54,12 +74,14 @@ export function maskRequest<TRequest, TResponse>(
   detection: PIIDetectionResult,
   extractor: RequestExtractor<TRequest, TResponse>,
   existingContext?: PlaceholderContext,
+  options?: MaskReplaceOptions,
 ): MaskRequestResult<TRequest> {
   const spans = extractor.extractTexts(request);
   const { maskedSpans, context } = maskSpansWithEntities(
     spans,
     detection.spanEntities,
     existingContext,
+    options ?? defaultMaskReplaceOptions(),
   );
 
   // Filter to only spans that were actually masked
@@ -76,6 +98,7 @@ function maskSpansWithEntities(
   spans: TextSpan[],
   spanEntities: PIIEntity[][],
   existingContext?: PlaceholderContext,
+  options?: MaskReplaceOptions,
 ): MaskSpansResult {
   return maskSpans(
     spans,
@@ -84,5 +107,6 @@ function maskSpansWithEntities(
     generatePlaceholder,
     resolveConflicts,
     existingContext,
+    options,
   );
 }

@@ -12,16 +12,21 @@ dependencies = [
     "fastapi>=0.110",
     "uvicorn>=0.29",
     "pydantic>=2",
-    "gliner>=0.2.30,<0.3",
-    "huggingface-hub>=1,<2",
-    "torch>=2.6",
-    "transformers[sentencepiece]>=5.10.0,<5.23",
+    "onnxruntime>=1.19",
+    "tokenizers>=0.20",
+    "numpy>=1.26",
     "python-stdnum>=1.20",
     "phonenumbers>=8.13",
 ]
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "httpx>=0.27", "ruff>=0.6", "pyright>=1.1"]
+gliner = [
+    "gliner>=0.2.30,<0.3",
+    "huggingface-hub>=1,<2",
+    "torch>=2.6",
+    "transformers[sentencepiece]>=5.10.0,<5.23",
+]
 
 [dependency-groups]
 # Installed only in the Docker image, where supervisord runs the proxy and the detector.

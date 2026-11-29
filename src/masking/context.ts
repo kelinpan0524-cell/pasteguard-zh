@@ -1,10 +1,21 @@
-import { findPartialPlaceholderStart } from "../masking/placeholders";
+import {
+  findPartialPlaceholderStart,
+  generateIrreversiblePlaceholder,
+  generateStablePlaceholder,
+} from "../masking/placeholders";
 import type { Span } from "./conflict-resolver";
 
 export interface PlaceholderContext {
   mapping: Record<string, string>;
   reverseMapping: Record<string, string>;
   counters: Record<string, number>;
+  irreversiblePlaceholders?: string[];
+}
+
+export interface MaskReplaceOptions {
+  nonRestorableTypes?: ReadonlySet<string>;
+  placeholderMode?: "sequential" | "stable_hash";
+  irreversibleAll?: boolean;
 }
 
 export function createPlaceholderContext(): PlaceholderContext {
@@ -12,6 +23,7 @@ export function createPlaceholderContext(): PlaceholderContext {
     mapping: {},
     reverseMapping: {},
     counters: {},
+    irreversiblePlaceholders: [],
   };
 }
 
@@ -52,6 +64,7 @@ export function replaceWithPlaceholders<T extends Span>(
   getType: (item: T) => string,
   generatePlaceholder: (type: string, context: PlaceholderContext) => string,
   resolveConflicts: (items: T[]) => T[],
+  options?: MaskReplaceOptions,
 ): string {
   if (items.length === 0) {
     return text;
@@ -65,14 +78,42 @@ export function replaceWithPlaceholders<T extends Span>(
 
   // Assign placeholders in order of appearance
   const itemPlaceholders = new Map<T, string>();
+  const nonRestorable = options?.nonRestorableTypes;
+  const irreversibleAll = Boolean(options?.irreversibleAll);
+  const stableHash = options?.placeholderMode === "stable_hash";
+
   for (const item of sortedByStart) {
     const originalValue = text.slice(item.start, item.end);
+    const itemType = getType(item);
+
+    // Tier-1 irreversible entity: replace with [REDACTED_<TYPE>], NEVER store in restore map
+    if (irreversibleAll || nonRestorable?.has(itemType)) {
+      const placeholder = generateIrreversiblePlaceholder(itemType);
+      context.counters[itemType] = (context.counters[itemType] || 0) + 1;
+      if (!context.irreversiblePlaceholders) {
+        context.irreversiblePlaceholders = [];
+      }
+      if (!context.irreversiblePlaceholders.includes(placeholder)) {
+        context.irreversiblePlaceholders.push(placeholder);
+      }
+      itemPlaceholders.set(item, placeholder);
+      continue;
+    }
 
     // Check if we already have a placeholder for this exact value
     let placeholder = context.reverseMapping[originalValue];
 
     if (!placeholder) {
-      placeholder = generatePlaceholder(getType(item), context);
+      if (stableHash) {
+        let candidate = generateStablePlaceholder(itemType, originalValue, 6);
+        if (context.mapping[candidate] && context.mapping[candidate] !== originalValue) {
+          candidate = generateStablePlaceholder(itemType, originalValue, 10);
+        }
+        placeholder = candidate;
+        context.counters[itemType] = (context.counters[itemType] || 0) + 1;
+      } else {
+        placeholder = generatePlaceholder(itemType, context);
+      }
       context.mapping[placeholder] = originalValue;
       context.reverseMapping[originalValue] = placeholder;
     }

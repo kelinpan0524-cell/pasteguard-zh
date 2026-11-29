@@ -7,7 +7,12 @@
 
 import { type Context, Hono } from "hono";
 import { z } from "zod";
-import { getConfig, type SecretsDetectionConfig } from "../config";
+import {
+  getConfig,
+  getEffectiveStrictAllPrices,
+  type SecretsDetectionConfig,
+  setRuntimeStrictAllPrices,
+} from "../config";
 import { logRequest, normalizeRequestSource } from "../logging/logger";
 import { createPlaceholderContext, type PlaceholderContext } from "../masking/context";
 import {
@@ -28,6 +33,11 @@ const MaskRequestSchema = z.object({
   text: z.string().refine((text) => text.trim().length > 0, "text is required"),
   startFrom: z.record(z.string(), z.number()).optional(),
   detect: z.array(z.enum(["pii", "secrets"])).optional(),
+  strict_all_prices: z.boolean().optional(),
+});
+
+const PolicyUpdateSchema = z.object({
+  strict_all_prices: z.boolean(),
 });
 
 type MaskRequest = z.infer<typeof MaskRequestSchema>;
@@ -49,22 +59,24 @@ interface MaskResponse {
  * Extracts entities from context by comparing counters before/after masking
  */
 function extractEntities(
-  countersBefore: Record<string, number>,
+  keysBefore: Set<string>,
+  irrevBefore: Set<string>,
   context: PlaceholderContext,
 ): MaskEntity[] {
   const entities: MaskEntity[] = [];
 
-  for (const [type, count] of Object.entries(context.counters)) {
-    const startCount = countersBefore[type] || 0;
-    // Add entities for each new placeholder created
-    for (let i = startCount + 1; i <= count; i++) {
-      // Build placeholder directly using known format (same for PII and secrets)
-      const placeholder = `[[${type}_${i}]]`;
+  for (const placeholder of Object.keys(context.mapping)) {
+    if (keysBefore.has(placeholder)) continue;
+    const match = /^\[\[([A-Z0-9_]+)_[0-9a-f]+\]\]$/i.exec(placeholder);
+    const type = match ? match[1] : "ENTITY";
+    entities.push({ type, placeholder });
+  }
 
-      if (context.mapping[placeholder]) {
-        entities.push({ type, placeholder });
-      }
-    }
+  for (const placeholder of context.irreversiblePlaceholders ?? []) {
+    if (irrevBefore.has(placeholder)) continue;
+    const match = /^\[REDACTED_([A-Z0-9_]+)\]$/i.exec(placeholder);
+    const type = match ? match[1] : "REDACTED";
+    entities.push({ type, placeholder });
   }
 
   return entities;
@@ -138,11 +150,11 @@ async function maskHandler(c: Context, getDetector: DetectorProvider) {
       const secretsResult = detectSecrets(maskedText, secretsConfig);
 
       if (secretsResult.locations && secretsResult.locations.length > 0) {
-        // Capture counters before masking to track new entities
-        const countersBefore = { ...context.counters };
+        const keysBefore = new Set(Object.keys(context.mapping));
+        const irrevBefore = new Set(context.irreversiblePlaceholders ?? []);
         const secretsMaskResult = maskSecrets(maskedText, secretsResult.locations, context);
         maskedText = secretsMaskResult.masked;
-        allEntities.push(...extractEntities(countersBefore, secretsMaskResult.context));
+        allEntities.push(...extractEntities(keysBefore, irrevBefore, secretsMaskResult.context));
 
         // Collect unique secret types for logging
         for (const match of secretsResult.matches) {
@@ -188,14 +200,22 @@ async function maskHandler(c: Context, getDetector: DetectorProvider) {
     try {
       const piiStartTime = Date.now();
       const detector = getDetector();
-      const piiEntities = config.pii_detection.enabled ? await detector.detectPII(maskedText) : [];
+      const strictAllPrices =
+        request.strict_all_prices !== undefined
+          ? Boolean(request.strict_all_prices)
+          : getEffectiveStrictAllPrices(c.req.header("x-pasteguard-strict-prices"));
+      const piiEntities = config.pii_detection.enabled
+        ? strictAllPrices
+          ? await detector.detectPII(maskedText, { strictAllPrices: true })
+          : await detector.detectPII(maskedText)
+        : [];
       scanTimeMs = Date.now() - piiStartTime;
 
-      const uncoveredEntities = subtractPlaceholderOverlaps(
-        maskedText,
-        piiEntities,
-        Object.keys(context.mapping),
-      );
+      const knownPhs = [
+        ...Object.keys(context.mapping),
+        ...(context.irreversiblePlaceholders ?? []),
+      ];
+      const uncoveredEntities = subtractPlaceholderOverlaps(maskedText, piiEntities, knownPhs);
       const filteredEntities = filterAllowlistedEntities(
         maskedText,
         uncoveredEntities,
@@ -203,14 +223,14 @@ async function maskHandler(c: Context, getDetector: DetectorProvider) {
       );
       const entitiesToMask = mergeDenylistEntities(
         filteredEntities,
-        findDenylistedEntities(maskedText, config.masking.denylist, Object.keys(context.mapping)),
+        findDenylistedEntities(maskedText, config.masking.denylist, knownPhs),
       );
 
-      // Capture counters before masking to track new entities
-      const countersBefore = { ...context.counters };
+      const keysBefore = new Set(Object.keys(context.mapping));
+      const irrevBefore = new Set(context.irreversiblePlaceholders ?? []);
       const piiResult = maskPII(maskedText, entitiesToMask, context);
       maskedText = piiResult.masked;
-      allEntities.push(...extractEntities(countersBefore, piiResult.context));
+      allEntities.push(...extractEntities(keysBefore, irrevBefore, piiResult.context));
 
       // Collect unique entity types for logging
       for (const entity of entitiesToMask) {
@@ -280,6 +300,28 @@ async function maskHandler(c: Context, getDetector: DetectorProvider) {
 export function createApiRoutes(getDetector: DetectorProvider = getPIIDetector): Hono {
   const routes = new Hono();
   routes.post("/mask", (c) => maskHandler(c, getDetector));
+  routes.get("/policy", (c) => {
+    const strictAllPrices = getEffectiveStrictAllPrices();
+    return c.json({
+      strict_all_prices: strictAllPrices,
+      redaction_mode: strictAllPrices ? "strict_all_prices" : "three_tier_balanced",
+    });
+  });
+  routes.post("/policy", async (c) => {
+    const body = await c.req.json().catch(() => null);
+    const parsed = PolicyUpdateSchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json(
+        { error: { message: "Invalid policy payload", type: "validation_error" } },
+        400,
+      );
+    }
+    setRuntimeStrictAllPrices(parsed.data.strict_all_prices);
+    return c.json({
+      strict_all_prices: parsed.data.strict_all_prices,
+      redaction_mode: parsed.data.strict_all_prices ? "strict_all_prices" : "three_tier_balanced",
+    });
+  });
   return routes;
 }
 
