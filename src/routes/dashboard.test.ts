@@ -149,6 +149,7 @@ describe("GET /dashboard", () => {
       "mode-badge": makeEl(),
       "live-dot": makeEl(),
       "live-text": makeEl({ "data-i18n": "live" }),
+      "stats-error": makeEl(),
       "stats-grid": makeEl(),
       "charts-grid": makeEl(),
       "total-requests": makeEl(),
@@ -167,6 +168,7 @@ describe("GET /dashboard", () => {
     const i18nNodes = [ids["live-text"]];
 
     let failMode = false;
+    let failStatsOnly = false;
     const sandbox = {
       window: {} as Record<string, unknown>,
       document: {
@@ -185,7 +187,7 @@ describe("GET /dashboard", () => {
         },
       },
       fetch: async (url: string) => {
-        if (failMode) {
+        if (failMode || (failStatsOnly && url.includes("/stats"))) {
           return { ok: false, status: 503, json: async () => ({ error: "offline" }) };
         }
         if (url.includes("/stats")) {
@@ -264,10 +266,36 @@ describe("GET /dashboard", () => {
     expect(ids["entity-chart"].innerHTML).toContain("COST_FLOOR");
     expect(ids["lang-toggle"].textContent).toBe("中文");
 
-    // 503 failure marks Live -> Offline and renders explicit error row
+    // 503 failure marks Live -> Offline and renders explicit error row + stats banner, then recovers
     failMode = true;
     await (sandbox as unknown as { fetchLogs: () => Promise<void> }).fetchLogs();
     expect(ids["live-text"].textContent).toBe("Offline");
+    expect(ids["live-dot"].className).toContain("bg-error");
+    expect(ids["live-dot"].className).not.toContain("animate-pulse-dot");
     expect(ids["logs-body"].innerHTML).toContain("Failed to load logs (HTTP 503)");
+
+    failMode = false;
+    await (sandbox as unknown as { fetchLogs: () => Promise<void> }).fetchLogs();
+    expect(ids["live-text"].textContent).toBe("Live");
+    expect(ids["live-dot"].className).toContain("animate-pulse-dot");
+
+    // Stats-only 503 renders dedicated stats error banner, keeps logs clean, updates on toggle, and clears on recovery
+    failStatsOnly = true;
+    await (sandbox as unknown as { fetchStats: () => Promise<void> }).fetchStats();
+    await (sandbox as unknown as { fetchLogs: () => Promise<void> }).fetchLogs();
+    expect(ids["live-text"].textContent).toBe("Offline");
+    expect(ids["stats-error"].className).not.toContain("hidden");
+    expect(ids["stats-error"].textContent).toBe("Failed to load stats (HTTP 503)");
+    expect(ids["logs-body"].innerHTML).not.toContain("HTTP 503");
+
+    (sandbox.window.toggleLang as () => void)();
+    expect(ids["stats-error"].textContent).toBe("统计指标加载失败，等待重试（HTTP 503)");
+
+    failStatsOnly = false;
+    await (sandbox as unknown as { fetchStats: () => Promise<void> }).fetchStats();
+    expect(ids["stats-error"].className).toBe("hidden");
+    expect(ids["stats-error"].textContent).toBe("");
+    expect(ids["live-text"].textContent).toBe("实时监控");
+    expect(ids["live-dot"].className).toContain("animate-pulse-dot");
   });
 });
