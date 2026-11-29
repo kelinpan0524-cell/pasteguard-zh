@@ -5,6 +5,9 @@ import { createRestoreFormatter } from "./restore-policy";
 const defaultConfig: MaskingConfig = {
   show_markers: false,
   marker_text: "[protected]",
+  non_restorable_types: ["COMMON_SECRET"],
+  secrets_irreversible: true,
+  mask_tool_descriptions: true,
   allowlist: [],
   denylist: [],
 };

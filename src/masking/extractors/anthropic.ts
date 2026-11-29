@@ -10,7 +10,11 @@
  * System spans use messageIndex -1 to distinguish from message spans.
  */
 
-import { type PlaceholderContext, restorePlaceholders } from "../../masking/context";
+import {
+  getOutboundRemaskEntries,
+  type PlaceholderContext,
+  restorePlaceholders,
+} from "../../masking/context";
 import type {
   AnthropicRequest,
   AnthropicResponse,
@@ -53,14 +57,10 @@ export function unmaskAnthropicToolInput(
 
 function remaskAnthropicToolInput(
   value: unknown,
-  contexts: Array<PlaceholderContext | undefined>,
+  replacements: Array<[placeholder: string, original: string]>,
 ): unknown {
   if (typeof value === "string") {
     let result = value;
-    const replacements = contexts
-      .flatMap((context) => (context ? Object.entries(context.mapping) : []))
-      .sort(([, left], [, right]) => right.length - left.length);
-
     for (const [placeholder, original] of replacements) {
       if (original) result = result.split(original).join(placeholder);
     }
@@ -70,20 +70,21 @@ function remaskAnthropicToolInput(
 
   if (typeof value === "number" && Number.isFinite(value)) {
     const original = String(value);
-    for (const context of contexts) {
-      for (const [placeholder, knownValue] of Object.entries(context?.mapping ?? {})) {
-        if (knownValue === original) return placeholder;
-      }
+    for (const [placeholder, knownValue] of replacements) {
+      if (knownValue === original) return placeholder;
     }
   }
 
   if (Array.isArray(value)) {
-    return value.map((item) => remaskAnthropicToolInput(item, contexts));
+    return value.map((item) => remaskAnthropicToolInput(item, replacements));
   }
 
   if (value !== null && typeof value === "object") {
     return Object.fromEntries(
-      Object.entries(value).map(([key, item]) => [key, remaskAnthropicToolInput(item, contexts)]),
+      Object.entries(value).map(([key, item]) => [
+        key,
+        remaskAnthropicToolInput(item, replacements),
+      ]),
     );
   }
 
@@ -95,8 +96,10 @@ export function remaskAnthropicToolUseHistory(
   piiContext: PlaceholderContext | undefined,
   secretsContext?: PlaceholderContext,
 ): AnthropicRequest {
-  const contexts = [piiContext, secretsContext];
-  if (!contexts.some((context) => context && Object.keys(context.mapping).length > 0)) {
+  const replacements = getOutboundRemaskEntries([piiContext, secretsContext]).sort(
+    ([, left], [, right]) => right.length - left.length,
+  );
+  if (replacements.length === 0) {
     return request;
   }
 
@@ -111,7 +114,10 @@ export function remaskAnthropicToolUseHistory(
           block.type === "tool_use"
             ? {
                 ...block,
-                input: remaskAnthropicToolInput(block.input, contexts) as Record<string, unknown>,
+                input: remaskAnthropicToolInput(block.input, replacements) as Record<
+                  string,
+                  unknown
+                >,
               }
             : block,
         ),

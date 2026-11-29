@@ -1,175 +1,22 @@
-import { type AllowlistPattern, type DenylistPattern, getConfig } from "../config";
+import { getConfig } from "../config";
 import { HEALTH_CHECK_TIMEOUT_MS } from "../constants/timeouts";
-import { overlaps, resolveConflicts } from "../masking/conflict-resolver";
 import type { RequestExtractor } from "../masking/types";
+import {
+  filterAllowlistedEntities,
+  findDenylistedEntities,
+  mergeDenylistEntities,
+  type PIIEntity,
+  subtractPlaceholderOverlaps,
+} from "./filters";
 
-export interface PIIEntity {
-  entity_type: string;
-  start: number;
-  end: number;
-  score: number;
-}
-
-// Denylist matches are exact (operator-configured), so they carry full confidence.
-const DENYLIST_MATCH_SCORE = 1;
-
-function findLiteralMatches(text: string, pattern: string, type: string): PIIEntity[] {
-  const matches: PIIEntity[] = [];
-  let index = text.indexOf(pattern);
-
-  while (index !== -1) {
-    matches.push({
-      entity_type: type,
-      start: index,
-      end: index + pattern.length,
-      score: DENYLIST_MATCH_SCORE,
-    });
-    index = text.indexOf(pattern, index + pattern.length);
-  }
-
-  return matches;
-}
-
-function findRegexMatches(
-  text: string,
-  pattern: string,
-  type: string,
-  caseInsensitive = false,
-): PIIEntity[] {
-  const regex = new RegExp(pattern, caseInsensitive ? "gi" : "g");
-  const matches: PIIEntity[] = [];
-
-  for (const match of text.matchAll(regex)) {
-    if (match.index === undefined || match[0].length === 0) continue;
-    matches.push({
-      entity_type: type,
-      start: match.index,
-      end: match.index + match[0].length,
-      score: DENYLIST_MATCH_SCORE,
-    });
-  }
-
-  return matches;
-}
-
-function placeholderSpans(
-  text: string,
-  placeholders: readonly string[],
-): Array<{ start: number; end: number }> {
-  const spans: Array<{ start: number; end: number }> = [];
-  for (const placeholder of placeholders) {
-    let index = text.indexOf(placeholder);
-    while (index !== -1) {
-      spans.push({ start: index, end: index + placeholder.length });
-      index = text.indexOf(placeholder, index + placeholder.length);
-    }
-  }
-  return spans.sort((a, b) => a.start - b.start || a.end - b.end);
-}
-
-/**
- * Remove placeholder-covered intervals from detector entities.
- *
- * Entity offsets stay relative to the original text. A partial overlap can
- * therefore produce both a left and a right fragment with the original type
- * and score.
- */
-export function subtractPlaceholderOverlaps(
-  text: string,
-  entities: PIIEntity[],
-  knownPlaceholders: readonly string[],
-): PIIEntity[] {
-  if (entities.length === 0 || knownPlaceholders.length === 0) return entities;
-
-  const placeholders = placeholderSpans(text, knownPlaceholders);
-  if (placeholders.length === 0) return entities;
-
-  return entities.flatMap((entity) => {
-    let fragments = [entity];
-
-    for (const placeholder of placeholders) {
-      fragments = fragments.flatMap((fragment) => {
-        if (!overlaps(fragment, placeholder)) return [fragment];
-
-        const uncovered: PIIEntity[] = [];
-        if (fragment.start < placeholder.start) {
-          uncovered.push({ ...fragment, end: placeholder.start });
-        }
-        if (placeholder.end < fragment.end) {
-          uncovered.push({ ...fragment, start: placeholder.end });
-        }
-        return uncovered;
-      });
-
-      if (fragments.length === 0) break;
-    }
-
-    return fragments;
-  });
-}
-
-export function findDenylistedEntities(
-  text: string,
-  denylist: DenylistPattern[],
-  knownPlaceholders: readonly string[] = [],
-): PIIEntity[] {
-  if (denylist.length === 0 || !text) return [];
-
-  const matches = denylist.flatMap(({ pattern, type, regex, case_insensitive }) =>
-    regex
-      ? findRegexMatches(text, pattern, type, Boolean(case_insensitive))
-      : findLiteralMatches(text, pattern, type),
-  );
-  return subtractPlaceholderOverlaps(text, matches, knownPlaceholders);
-}
-
-// Additive merge: a denylist match extends coverage but never shrinks an overlapping detector span; overlaps become their union and the detector type wins.
-export function mergeDenylistEntities(detected: PIIEntity[], denylisted: PIIEntity[]): PIIEntity[] {
-  if (denylisted.length === 0) return detected;
-
-  const resolvedDetector = resolveConflicts(detected);
-  const tagged = [
-    ...resolvedDetector.map((e) => ({ e, forced: false })),
-    ...denylisted.map((e) => ({ e, forced: true })),
-  ].sort((a, b) => a.e.start - b.e.start);
-
-  const result: { e: PIIEntity; forced: boolean }[] = [];
-  for (const item of tagged) {
-    const last = result[result.length - 1];
-    if (last && overlaps(item.e, last.e)) {
-      last.e = {
-        entity_type: last.forced && !item.forced ? item.e.entity_type : last.e.entity_type,
-        start: last.e.start,
-        end: Math.max(last.e.end, item.e.end),
-        score: Math.max(last.e.score, item.e.score),
-      };
-      last.forced = last.forced && item.forced;
-    } else {
-      result.push({ e: { ...item.e }, forced: item.forced });
-    }
-  }
-
-  return result.map((r) => r.e);
-}
-
-export function filterAllowlistedEntities(
-  text: string,
-  entities: PIIEntity[],
-  allowlist: AllowlistPattern[],
-): PIIEntity[] {
-  if (allowlist.length === 0) return entities;
-
-  return entities.filter((entity) => {
-    const detectedText = text.slice(entity.start, entity.end);
-    return !allowlist.some(({ pattern, regex }) => {
-      if (regex) {
-        // Anchor to the whole entity so a partial match can't un-mask a larger detected span.
-        return new RegExp(`^(?:${pattern})$`).test(detectedText);
-      }
-      return pattern.includes(detectedText) || detectedText.includes(pattern);
-    });
-  });
-}
+export {
+  filterAllowlistedEntities,
+  findDenylistedEntities,
+  mergeDenylistEntities,
+  type PIIEntity,
+  subtractPlaceholderOverlaps,
+  subtractProtectedSpans,
+} from "./filters";
 
 interface AnalyzeRequest {
   text: string;

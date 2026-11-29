@@ -89,13 +89,41 @@ const DenylistPatternSchema = z
     validateRegexPattern(entry.pattern, entry.regex, ctx, "Invalid denylist regex pattern");
   });
 
+// All supported secret entity types
+export const SecretEntityTypes = [
+  "OPENSSH_PRIVATE_KEY",
+  "PEM_PRIVATE_KEY",
+  "API_KEY_SK",
+  "API_KEY_AWS",
+  "API_KEY_GITHUB",
+  "JWT_TOKEN",
+  "BEARER_TOKEN",
+  "ENV_PASSWORD",
+  "ENV_SECRET",
+  "CONNECTION_STRING",
+] as const;
+
+// Only secret entity types are permitted to be irreversible (never added to restore map).
+export const IrreversibleSecretEntityTypes = ["COMMON_SECRET", ...SecretEntityTypes] as const;
+
+const ALLOWED_NON_RESTORABLE_TYPES: ReadonlySet<string> = new Set(IrreversibleSecretEntityTypes);
+
+export function isAllowedNonRestorableType(entityType: string): boolean {
+  return ALLOWED_NON_RESTORABLE_TYPES.has(entityType);
+}
+
 const MaskingSchema = z.object({
   show_markers: z.boolean().default(false),
   marker_text: z.string().default("[protected]"),
   placeholder_mode: z.enum(["sequential", "stable_hash"]).optional(),
-  non_restorable_types: z.array(z.string()).optional(),
-  secrets_irreversible: z.boolean().optional(),
-  mask_tool_descriptions: z.boolean().optional(),
+  non_restorable_types: z
+    .array(z.string())
+    .refine((types) => types.every((t) => ALLOWED_NON_RESTORABLE_TYPES.has(t)), {
+      message: `non_restorable_types may only contain secret entity types (${IrreversibleSecretEntityTypes.join(", ")})`,
+    })
+    .default(["COMMON_SECRET"]),
+  secrets_irreversible: z.boolean().default(true),
+  mask_tool_descriptions: z.boolean().default(true),
   allowlist: z
     .array(AllowlistPatternSchema)
     .default([])
@@ -151,6 +179,15 @@ const PIIDetectionSchema = z.object({
       "IP_ADDRESS",
       "VAT_CODE",
       "CN_RESIDENT_ID",
+      "CN_USCC",
+      "BANK_ACCOUNT",
+      "COST_FLOOR",
+      "SALARY",
+      "COMMON_SECRET",
+      "UNLISTED_ORG",
+      "STORE_NAME",
+      "CN_LANDLINE",
+      "CN_ADDRESS",
     ]),
   scan_roles: scanRolesField,
 });
@@ -159,6 +196,7 @@ const ServerSchema = z.object({
   port: z.coerce.number().int().min(1).max(65535).default(3000),
   host: z.string().default("0.0.0.0"),
   request_timeout: z.coerce.number().int().min(0).default(600),
+  policy_token: z.string().optional(),
 });
 
 const LoggingSchema = z
@@ -183,20 +221,6 @@ const DashboardSchema = z.object({
   enabled: z.boolean().default(false),
   auth: DashboardAuthSchema.optional(),
 });
-
-// All supported secret entity types
-const SecretEntityTypes = [
-  "OPENSSH_PRIVATE_KEY",
-  "PEM_PRIVATE_KEY",
-  "API_KEY_SK",
-  "API_KEY_AWS",
-  "API_KEY_GITHUB",
-  "JWT_TOKEN",
-  "BEARER_TOKEN",
-  "ENV_PASSWORD",
-  "ENV_SECRET",
-  "CONNECTION_STRING",
-] as const;
 
 const SecretsDetectionSchema = z.object({
   enabled: z.boolean().default(true),
@@ -360,10 +384,23 @@ export function setRuntimeStrictAllPrices(value: boolean | null): void {
   runtimeStrictAllPrices = value;
 }
 
-export function getEffectiveStrictAllPrices(headerValue?: string | null): boolean {
+export function getEffectivePolicyToken(config: Config = getConfig()): string | undefined {
+  const configured = config.server.policy_token?.trim();
+  if (configured) return configured;
+  const envToken = process.env.PASTEGUARD_POLICY_TOKEN?.trim();
+  return envToken || undefined;
+}
+
+export function getEffectiveStrictAllPrices(
+  headerValue?: string | null,
+  config: Config = getConfig(),
+): boolean {
+  const baseStrict =
+    runtimeStrictAllPrices !== null
+      ? runtimeStrictAllPrices
+      : Boolean(config.pii_detection.strict_all_prices);
+  // Per-request header may only escalate false -> true, NEVER downgrade an admin/config strict policy.
+  if (baseStrict) return true;
   const raw = (headerValue ?? "").trim().toLowerCase();
-  if (raw === "1" || raw === "true" || raw === "on") return true;
-  if (raw === "0" || raw === "false" || raw === "off") return false;
-  if (runtimeStrictAllPrices !== null) return runtimeStrictAllPrices;
-  return Boolean(getConfig().pii_detection.strict_all_prices);
+  return raw === "1" || raw === "true" || raw === "on";
 }

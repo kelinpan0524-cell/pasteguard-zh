@@ -10,7 +10,11 @@ import {
 } from "../config";
 import { formatMaskedRequestForLog } from "../logging/log-content";
 import { logRequest } from "../logging/logger";
-import type { PlaceholderContext } from "../masking/context";
+import {
+  getOutboundRemaskEntries,
+  hasMaskedValues,
+  type PlaceholderContext,
+} from "../masking/context";
 import {
   isResponsesFunctionCallArguments,
   type ResponsesRequest,
@@ -119,7 +123,9 @@ async function handleResponsesRequest(c: Context, request: ResponsesRequest) {
 
   const piiContext = contextWithMappings(privacy.piiMaskingContext);
   const secretsContext = contextWithMappings(secretsResult.maskingContext);
-  const hasSensitiveData = Boolean(piiContext || secretsContext);
+  const hasSensitiveData = Boolean(
+    hasMaskedValues(privacy.piiMaskingContext) || hasMaskedValues(secretsResult.maskingContext),
+  );
 
   if (hasSensitiveData && statefulOption(request)) {
     return respondStatefulRequestBlocked(
@@ -132,7 +138,11 @@ async function handleResponsesRequest(c: Context, request: ResponsesRequest) {
     );
   }
 
-  let upstreamRequest = remaskKnownValues(privacy.request, secretsContext, piiContext);
+  let upstreamRequest = remaskKnownValues(
+    privacy.request,
+    secretsResult.maskingContext,
+    privacy.piiMaskingContext,
+  );
   if (hasSensitiveData && request.store === undefined) {
     upstreamRequest = { ...upstreamRequest, store: false };
   }
@@ -253,11 +263,8 @@ function remaskKnownValues(
   ...contexts: Array<PlaceholderContext | undefined>
 ): ResponsesRequest {
   const replacements = new Map<string, string>();
-  for (const context of contexts) {
-    if (!context) continue;
-    for (const [placeholder, original] of Object.entries(context.mapping)) {
-      if (original && !replacements.has(original)) replacements.set(original, placeholder);
-    }
+  for (const [placeholder, original] of getOutboundRemaskEntries(contexts)) {
+    if (original && !replacements.has(original)) replacements.set(original, placeholder);
   }
   if (replacements.size === 0) return request;
 

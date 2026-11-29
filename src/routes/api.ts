@@ -5,10 +5,12 @@
  * independently of the OpenAI/Anthropic proxy routes.
  */
 
+import { createHash, timingSafeEqual } from "node:crypto";
 import { type Context, Hono } from "hono";
 import { z } from "zod";
 import {
   getConfig,
+  getEffectivePolicyToken,
   getEffectiveStrictAllPrices,
   type SecretsDetectionConfig,
   setRuntimeStrictAllPrices,
@@ -200,10 +202,10 @@ async function maskHandler(c: Context, getDetector: DetectorProvider) {
     try {
       const piiStartTime = Date.now();
       const detector = getDetector();
+      // Never allow per-request body or header to downgrade an admin/config strict_all_prices policy
       const strictAllPrices =
-        request.strict_all_prices !== undefined
-          ? Boolean(request.strict_all_prices)
-          : getEffectiveStrictAllPrices(c.req.header("x-pasteguard-strict-prices"));
+        getEffectiveStrictAllPrices(c.req.header("x-pasteguard-strict-prices"), config) ||
+        Boolean(request.strict_all_prices);
       const piiEntities = config.pii_detection.enabled
         ? strictAllPrices
           ? await detector.detectPII(maskedText, { strictAllPrices: true })
@@ -297,17 +299,122 @@ async function maskHandler(c: Context, getDetector: DetectorProvider) {
   return c.json(response);
 }
 
+function timingSafeStringEqual(a: string, b: string): boolean {
+  const digestA = createHash("sha256").update(a, "utf-8").digest();
+  const digestB = createHash("sha256").update(b, "utf-8").digest();
+  return timingSafeEqual(digestA, digestB);
+}
+
+function isBrowserCrossSiteRequest(c: Context): boolean {
+  const secFetchSite = c.req.header("sec-fetch-site")?.trim().toLowerCase();
+  return Boolean(c.req.header("origin") || secFetchSite === "cross-site");
+}
+
+function authorizePolicyMutation(c: Context): Response | null {
+  if (isBrowserCrossSiteRequest(c)) {
+    return c.json(
+      {
+        error: {
+          message: "Browser requests to /api/policy are not allowed",
+          type: "forbidden",
+        },
+      },
+      403,
+    );
+  }
+
+  const config = getConfig();
+  const policyToken = getEffectivePolicyToken(config);
+  const dashboardAuth = config.dashboard.auth;
+  const hasDashboardAuth = Boolean(
+    dashboardAuth && dashboardAuth.username.length > 0 && dashboardAuth.password.length > 0,
+  );
+
+  // Fail-closed: refuse policy mutation unless an explicit credential is configured.
+  if (!policyToken && !hasDashboardAuth) {
+    return c.json(
+      {
+        error: {
+          message:
+            "Policy updates are disabled: configure server.policy_token (or PASTEGUARD_POLICY_TOKEN) or dashboard.auth",
+          type: "forbidden",
+        },
+      },
+      403,
+    );
+  }
+
+  const authHeader = c.req.header("authorization")?.trim() ?? "";
+  let authorized = false;
+
+  if (policyToken) {
+    const bearerMatch = /^Bearer\s+(.+)$/i.exec(authHeader);
+    if (bearerMatch && timingSafeStringEqual(bearerMatch[1].trim(), policyToken)) {
+      authorized = true;
+    }
+  }
+
+  if (!authorized && hasDashboardAuth && dashboardAuth) {
+    const basicMatch = /^Basic\s+(.+)$/i.exec(authHeader);
+    if (basicMatch) {
+      const decoded = Buffer.from(basicMatch[1].trim(), "base64").toString("utf-8");
+      const sep = decoded.indexOf(":");
+      if (sep !== -1) {
+        const username = decoded.slice(0, sep);
+        const password = decoded.slice(sep + 1);
+        const userMatch = timingSafeStringEqual(username, dashboardAuth.username);
+        const passMatch = timingSafeStringEqual(password, dashboardAuth.password);
+        if (userMatch && passMatch) {
+          authorized = true;
+        }
+      }
+    }
+  }
+
+  if (!authorized) {
+    const scheme = policyToken
+      ? 'Bearer realm="PasteGuard Policy"'
+      : 'Basic realm="PasteGuard Policy"';
+    c.header("WWW-Authenticate", scheme);
+    return c.json(
+      {
+        error: {
+          message: "Unauthorized policy update",
+          type: "authentication_error",
+        },
+      },
+      401,
+    );
+  }
+
+  return null;
+}
+
 export function createApiRoutes(getDetector: DetectorProvider = getPIIDetector): Hono {
   const routes = new Hono();
   routes.post("/mask", (c) => maskHandler(c, getDetector));
   routes.get("/policy", (c) => {
-    const strictAllPrices = getEffectiveStrictAllPrices();
+    if (isBrowserCrossSiteRequest(c)) {
+      return c.json(
+        {
+          error: {
+            message: "Browser requests to /api/policy are not allowed",
+            type: "forbidden",
+          },
+        },
+        403,
+      );
+    }
+    const strictAllPrices = getEffectiveStrictAllPrices(null, getConfig());
     return c.json({
       strict_all_prices: strictAllPrices,
       redaction_mode: strictAllPrices ? "strict_all_prices" : "three_tier_balanced",
     });
   });
   routes.post("/policy", async (c) => {
+    const denied = authorizePolicyMutation(c);
+    if (denied) return denied;
+
     const body = await c.req.json().catch(() => null);
     const parsed = PolicyUpdateSchema.safeParse(body);
     if (!parsed.success) {

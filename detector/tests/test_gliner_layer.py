@@ -59,7 +59,8 @@ def test_per_label_floors_present_and_ordered():
 
 
 def test_gliner_loads_selected_model_once(monkeypatch):
-    from gliner import GLiNER
+    gliner_mod = pytest.importorskip("gliner")
+    GLiNER = gliner_mod.GLiNER
 
     loaded_model = object()
     from_pretrained = Mock(return_value=loaded_model)

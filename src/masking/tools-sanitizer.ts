@@ -1,140 +1,415 @@
 /**
- * Magpie-inspired description-only sanitizer for outbound `tools` definitions.
+ * Protocol-aware description-only sanitizer for outbound `tools` definitions.
  *
- * Masks secrets, local Hermes profile directory paths, and denylist terms ONLY
- * inside `"description"` string fields of `request.tools`, leaving tool names,
- * parameter keys, types, enums, and protocol structure completely intact so
- * agent tool-calling never breaks with HTTP 400.
+ * Walks ONLY protocol-defined tool description locations (`tool.description`,
+ * `tool.function.description`, and JSON Schema `parameters`/`input_schema`
+ * keywords: `description`, `properties.*`, object `additionalProperties`,
+ * `items`, `prefixItems`, `anyOf`/`oneOf`/`allOf`, `$defs`/`definitions`).
+ * Never descends into `enum`, `const`, `default`, or `examples`.
+ *
+ * Runs every description string through the regular secrets + PII/CN-enterprise
+ * + allowlist/denylist masking pipeline sharing the request's `piiMaskingContext`:
+ * - Secrets -> `[REDACTED_<TYPE>]` (irreversible, never in restore map)
+ * - PII, CN enterprise entities, and denylist terms -> masked into the SAME
+ *   `piiMaskingContext` (restorable on response)
+ * - Exact registered tool names (`tools[].name` / `tools[].function.name`) are
+ *   protected from false masking; arbitrary `snake_case` tokens in prose are NOT.
  */
 
-import type { DenylistPattern, SecretsDetectionConfig } from "../config";
-import { findDenylistedEntities } from "../pii/detect";
+import type { AllowlistPattern, DenylistPattern, SecretsDetectionConfig } from "../config";
+import {
+  filterAllowlistedEntities,
+  findDenylistedEntities,
+  mergeDenylistEntities,
+  type PIIEntity,
+  subtractPlaceholderOverlaps,
+  subtractProtectedSpans,
+} from "../pii/filters";
+import { mask as maskPII } from "../pii/mask";
 import { detectSecrets } from "../secrets/detect";
-import { resolveConflicts } from "./conflict-resolver";
-import { generateIrreversiblePlaceholder } from "./placeholders";
+import { maskSecrets } from "../secrets/mask";
+import type { SecretEntityType } from "../secrets/patterns/types";
+import {
+  createPlaceholderContext,
+  type MaskReplaceOptions,
+  type PlaceholderContext,
+} from "./context";
 
 const HERMES_PROFILE_PATH_RE =
-  /(?:~|(?:\.\.)|(?:\/[A-Za-z0-9._-]+){1,4})?\/\.hermes\/profiles\/[A-Za-z0-9._-]{1,64}\//g;
+  /(?:~|(?:\.\.)|(?:\/[A-Za-z0-9._-]+){1,16})?\/\.hermes\/profiles\/[A-Za-z0-9_-](?:[A-Za-z0-9._-]{0,62}[A-Za-z0-9_-])?(\/)?/g;
 
-const TOOL_IDENT_RE = /[a-z][a-z0-9]*(?:__?[a-z0-9]+)+/g;
+const MAX_SCHEMA_DEPTH = 64;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+export function maskHermesProfilePaths(text: string): string {
+  if (!text.includes("/.hermes/profiles/")) return text;
+  return text.replace(
+    HERMES_PROFILE_PATH_RE,
+    (_match, slash: string | undefined) => `~/.hermes/profiles/[PROFILE]${slash ?? ""}`,
+  );
+}
 
 function collectToolNames(tools: unknown[]): string[] {
   const names = new Set<string>();
   for (const item of tools) {
-    if (!item || typeof item !== "object") continue;
-    const rec = item as Record<string, unknown>;
-    if (typeof rec.name === "string" && rec.name) {
-      names.add(rec.name);
+    if (!isRecord(item)) continue;
+    if (typeof item.name === "string" && item.name) {
+      names.add(item.name);
     }
-    const fn = rec.function;
-    if (fn && typeof fn === "object" && typeof (fn as Record<string, unknown>).name === "string") {
-      names.add((fn as Record<string, unknown>).name as string);
+    if (isRecord(item.function) && typeof item.function.name === "string" && item.function.name) {
+      names.add(item.function.name);
     }
   }
   return [...names];
 }
 
-function sanitizeDescription(
+function findProtectedToolNameSpans(
   text: string,
-  denylist: DenylistPattern[],
-  secretsConfig: SecretsDetectionConfig,
-  protectedTokens: readonly string[],
-): string {
+  toolNames: readonly string[],
+): Array<{ start: number; end: number }> {
+  if (!text || toolNames.length === 0) return [];
+
+  const spans: Array<{ start: number; end: number }> = [];
+  for (const name of toolNames) {
+    if (!name || !text.includes(name)) continue;
+    const regex = new RegExp(`(?<![A-Za-z0-9_-])${escapeRegExp(name)}(?![A-Za-z0-9_-])`, "g");
+    for (const match of text.matchAll(regex)) {
+      if (match.index === undefined) continue;
+      spans.push({ start: match.index, end: match.index + match[0].length });
+    }
+  }
+
+  return spans.sort((a, b) => a.start - b.start || a.end - b.end);
+}
+
+export interface ToolSanitizerOptions {
+  allowlist?: AllowlistPattern[];
+  denylist: DenylistPattern[];
+  secretsConfig: SecretsDetectionConfig;
+  piiContext?: PlaceholderContext;
+  secretsContext?: PlaceholderContext;
+  detectPII?: (text: string) => Promise<PIIEntity[]>;
+  piiMaskOptions?: MaskReplaceOptions;
+  secretsMaskOptions?: MaskReplaceOptions;
+}
+
+export interface ToolSanitizeResult<T> {
+  request: T;
+  changed: boolean;
+  piiContext: PlaceholderContext;
+  secretsContext: PlaceholderContext;
+  piiEntities: PIIEntity[];
+  secretTypes: SecretEntityType[];
+}
+
+interface SanitizeState {
+  allowlist: AllowlistPattern[];
+  denylist: DenylistPattern[];
+  secretsConfig: SecretsDetectionConfig;
+  piiContext: PlaceholderContext;
+  secretsContext: PlaceholderContext;
+  detectPII?: (text: string) => Promise<PIIEntity[]>;
+  piiMaskOptions?: MaskReplaceOptions;
+  secretsMaskOptions?: MaskReplaceOptions;
+  protectedToolNames: string[];
+  piiEntities: PIIEntity[];
+  secretTypes: Set<SecretEntityType>;
+}
+
+async function sanitizeDescription(text: string, state: SanitizeState): Promise<string> {
   if (!text) return text;
 
-  // 1. Mask local Hermes profile paths (~/.hermes/profiles/<name>/ -> ~/.hermes/profiles/[PROFILE]/)
-  let out = text.includes("/.hermes/profiles/")
-    ? text.replace(HERMES_PROFILE_PATH_RE, "~/.hermes/profiles/[PROFILE]/")
-    : text;
+  // 1. Mask local Hermes profile paths (with or without trailing slash)
+  let out = maskHermesProfilePaths(text);
 
-  // 2. Mask secrets irreversibly inside tool descriptions
-  if (secretsConfig.enabled) {
-    const sec = detectSecrets(out, { ...secretsConfig, action: "mask" });
+  // 2. Run regular secrets detection & masking (irreversible by default -> [REDACTED_<TYPE>])
+  if (state.secretsConfig.enabled) {
+    const sec = detectSecrets(out, { ...state.secretsConfig, action: "mask" });
     if (sec.locations && sec.locations.length > 0) {
-      const sorted = [...sec.locations].sort((a, b) => b.start - a.start);
-      for (const loc of sorted) {
-        out =
-          out.slice(0, loc.start) + generateIrreversiblePlaceholder(loc.type) + out.slice(loc.end);
+      const maskedSec = maskSecrets(
+        out,
+        sec.locations,
+        state.secretsContext,
+        state.secretsMaskOptions,
+      );
+      out = maskedSec.masked;
+      for (const match of sec.matches) {
+        state.secretTypes.add(match.type);
       }
     }
   }
 
-  // 3. Mask denylist matches inside descriptions while preserving snake_case tool identifiers
-  if (denylist.length > 0) {
-    const toolIdents = new Set<string>(protectedTokens);
-    for (const m of out.matchAll(TOOL_IDENT_RE)) {
-      if (m[0]) toolIdents.add(m[0]);
-    }
-    const hits = findDenylistedEntities(out, denylist, [...toolIdents]);
-    if (hits.length > 0) {
-      const resolved = resolveConflicts(hits).sort((a, b) => b.start - a.start);
-      for (const hit of resolved) {
-        out =
-          out.slice(0, hit.start) +
-          generateIrreversiblePlaceholder(hit.entity_type) +
-          out.slice(hit.end);
-      }
-    }
+  // 3. Run regular PII / CN-enterprise / denylist detection & masking using the SAME piiContext
+  const knownPlaceholders = [
+    ...Object.keys(state.secretsContext.mapping),
+    ...(state.secretsContext.irreversiblePlaceholders ?? []),
+    ...Object.keys(state.piiContext.mapping),
+    ...(state.piiContext.irreversiblePlaceholders ?? []),
+    "~/.hermes/profiles/[PROFILE]",
+    "[PROFILE]",
+  ];
+  const toolNameSpans = findProtectedToolNameSpans(out, state.protectedToolNames);
+
+  const detectedPII = state.detectPII ? await state.detectPII(out) : [];
+  const uncoveredPII = subtractProtectedSpans(
+    subtractPlaceholderOverlaps(out, detectedPII, knownPlaceholders),
+    toolNameSpans,
+  );
+  const filteredPII = filterAllowlistedEntities(out, uncoveredPII, state.allowlist);
+
+  const denylisted = subtractProtectedSpans(
+    findDenylistedEntities(out, state.denylist, knownPlaceholders),
+    toolNameSpans,
+  );
+
+  const entitiesToMask = mergeDenylistEntities(filteredPII, denylisted);
+  if (entitiesToMask.length > 0) {
+    const maskedPII = maskPII(out, entitiesToMask, state.piiContext, state.piiMaskOptions);
+    out = maskedPII.masked;
+    state.piiEntities.push(...entitiesToMask);
   }
 
   return out;
 }
 
-export function sanitizeOutboundToolDescriptions<T extends Record<string, unknown>>(
-  request: T,
-  options: {
-    denylist: DenylistPattern[];
-    secretsConfig: SecretsDetectionConfig;
-  },
-): T {
-  const rawTools = request.tools;
-  if (!Array.isArray(rawTools) || rawTools.length === 0) {
-    return request;
+async function sanitizeSchemaArray(
+  items: unknown[],
+  state: SanitizeState,
+  depth: number,
+): Promise<{ value: unknown[]; changed: boolean }> {
+  let changed = false;
+  const next = await Promise.all(
+    items.map(async (item) => {
+      if (!isRecord(item)) return item;
+      const res = await sanitizeJsonSchema(item, state, depth + 1);
+      if (res.changed) changed = true;
+      return res.value;
+    }),
+  );
+  return { value: changed ? next : items, changed };
+}
+
+async function sanitizeSchemaMap(
+  record: Record<string, unknown>,
+  state: SanitizeState,
+  depth: number,
+): Promise<{ value: Record<string, unknown>; changed: boolean }> {
+  let changed = false;
+  const next: Record<string, unknown> = { ...record };
+  for (const [key, val] of Object.entries(record)) {
+    if (!isRecord(val)) continue;
+    const res = await sanitizeJsonSchema(val, state, depth + 1);
+    if (res.changed) {
+      changed = true;
+      next[key] = res.value;
+    }
+  }
+  return { value: changed ? next : record, changed };
+}
+
+/**
+ * Walks ONLY protocol-defined JSON Schema locations where natural-language
+ * `description` strings live. Never descends into `enum`, `const`, `default`,
+ * or `examples`.
+ */
+async function sanitizeJsonSchema(
+  schema: Record<string, unknown>,
+  state: SanitizeState,
+  depth = 0,
+): Promise<{ value: Record<string, unknown>; changed: boolean }> {
+  if (depth > MAX_SCHEMA_DEPTH) {
+    return { value: schema, changed: false };
   }
 
-  const protectedNames = collectToolNames(rawTools);
   let changed = false;
+  const next: Record<string, unknown> = { ...schema };
 
-  const walk = (node: unknown): unknown => {
-    if (Array.isArray(node)) {
-      let arrChanged = false;
-      const next = node.map((item) => {
-        const w = walk(item);
-        if (w !== item) arrChanged = true;
-        return w;
-      });
-      if (arrChanged) changed = true;
-      return arrChanged ? next : node;
+  if (typeof schema.description === "string") {
+    const cleaned = await sanitizeDescription(schema.description, state);
+    if (cleaned !== schema.description) {
+      next.description = cleaned;
+      changed = true;
+    }
+  }
+
+  if (isRecord(schema.properties)) {
+    const res = await sanitizeSchemaMap(schema.properties, state, depth);
+    if (res.changed) {
+      next.properties = res.value;
+      changed = true;
+    }
+  }
+
+  if (isRecord(schema.additionalProperties)) {
+    const res = await sanitizeJsonSchema(schema.additionalProperties, state, depth + 1);
+    if (res.changed) {
+      next.additionalProperties = res.value;
+      changed = true;
+    }
+  }
+
+  if (isRecord(schema.items)) {
+    const res = await sanitizeJsonSchema(schema.items, state, depth + 1);
+    if (res.changed) {
+      next.items = res.value;
+      changed = true;
+    }
+  } else if (Array.isArray(schema.items)) {
+    const res = await sanitizeSchemaArray(schema.items, state, depth);
+    if (res.changed) {
+      next.items = res.value;
+      changed = true;
+    }
+  }
+
+  if (Array.isArray(schema.prefixItems)) {
+    const res = await sanitizeSchemaArray(schema.prefixItems, state, depth);
+    if (res.changed) {
+      next.prefixItems = res.value;
+      changed = true;
+    }
+  }
+
+  for (const combiner of ["anyOf", "oneOf", "allOf"] as const) {
+    const branches = schema[combiner];
+    if (Array.isArray(branches)) {
+      const res = await sanitizeSchemaArray(branches, state, depth);
+      if (res.changed) {
+        next[combiner] = res.value;
+        changed = true;
+      }
+    }
+  }
+
+  for (const defsKey of ["$defs", "definitions"] as const) {
+    const defs = schema[defsKey];
+    if (isRecord(defs)) {
+      const res = await sanitizeSchemaMap(defs, state, depth);
+      if (res.changed) {
+        next[defsKey] = res.value;
+        changed = true;
+      }
+    }
+  }
+
+  return { value: changed ? next : schema, changed };
+}
+
+async function sanitizeToolEntry(
+  tool: unknown,
+  state: SanitizeState,
+): Promise<{ value: unknown; changed: boolean }> {
+  if (!isRecord(tool)) return { value: tool, changed: false };
+
+  let changed = false;
+  const next: Record<string, unknown> = { ...tool };
+
+  if (typeof tool.description === "string") {
+    const cleaned = await sanitizeDescription(tool.description, state);
+    if (cleaned !== tool.description) {
+      next.description = cleaned;
+      changed = true;
+    }
+  }
+
+  for (const schemaKey of ["parameters", "input_schema"] as const) {
+    const schema = tool[schemaKey];
+    if (isRecord(schema)) {
+      const res = await sanitizeJsonSchema(schema, state, 0);
+      if (res.changed) {
+        next[schemaKey] = res.value;
+        changed = true;
+      }
+    }
+  }
+
+  if (isRecord(tool.function)) {
+    const fn = tool.function;
+    let fnChanged = false;
+    const nextFn: Record<string, unknown> = { ...fn };
+
+    if (typeof fn.description === "string") {
+      const cleaned = await sanitizeDescription(fn.description, state);
+      if (cleaned !== fn.description) {
+        nextFn.description = cleaned;
+        fnChanged = true;
+      }
     }
 
-    if (node && typeof node === "object") {
-      const rec = node as Record<string, unknown>;
-      let objChanged = false;
-      const next: Record<string, unknown> = {};
-      for (const [k, v] of Object.entries(rec)) {
-        if (k === "description" && typeof v === "string") {
-          const cleaned = sanitizeDescription(
-            v,
-            options.denylist,
-            options.secretsConfig,
-            protectedNames,
-          );
-          if (cleaned !== v) objChanged = true;
-          next[k] = cleaned;
-        } else {
-          const w = walk(v);
-          if (w !== v) objChanged = true;
-          next[k] = w;
+    for (const schemaKey of ["parameters", "input_schema"] as const) {
+      const schema = fn[schemaKey];
+      if (isRecord(schema)) {
+        const res = await sanitizeJsonSchema(schema, state, 0);
+        if (res.changed) {
+          nextFn[schemaKey] = res.value;
+          fnChanged = true;
         }
       }
-      if (objChanged) changed = true;
-      return objChanged ? next : node;
     }
 
-    return node;
+    if (fnChanged) {
+      next.function = nextFn;
+      changed = true;
+    }
+  }
+
+  return { value: changed ? next : tool, changed };
+}
+
+export async function sanitizeOutboundToolDescriptions<T extends Record<string, unknown>>(
+  request: T,
+  options: ToolSanitizerOptions,
+): Promise<ToolSanitizeResult<T>> {
+  const piiContext = options.piiContext ?? createPlaceholderContext();
+  const secretsContext = options.secretsContext ?? createPlaceholderContext();
+
+  const rawTools = request.tools;
+  if (!Array.isArray(rawTools) || rawTools.length === 0) {
+    return {
+      request,
+      changed: false,
+      piiContext,
+      secretsContext,
+      piiEntities: [],
+      secretTypes: [],
+    };
+  }
+
+  const state: SanitizeState = {
+    allowlist: options.allowlist ?? [],
+    denylist: options.denylist,
+    secretsConfig: options.secretsConfig,
+    piiContext,
+    secretsContext,
+    detectPII: options.detectPII,
+    piiMaskOptions: options.piiMaskOptions,
+    secretsMaskOptions: options.secretsMaskOptions,
+    protectedToolNames: collectToolNames(rawTools),
+    piiEntities: [],
+    secretTypes: new Set<SecretEntityType>(),
   };
 
-  const nextTools = walk(rawTools);
-  if (!changed) return request;
-  return { ...request, tools: nextTools };
+  let anyChanged = false;
+  const nextTools: unknown[] = [];
+  for (const tool of rawTools) {
+    const res = await sanitizeToolEntry(tool, state);
+    if (res.changed) anyChanged = true;
+    nextTools.push(res.value);
+  }
+
+  return {
+    request: anyChanged ? { ...request, tools: nextTools } : request,
+    changed: anyChanged,
+    piiContext,
+    secretsContext,
+    piiEntities: state.piiEntities,
+    secretTypes: [...state.secretTypes],
+  };
 }

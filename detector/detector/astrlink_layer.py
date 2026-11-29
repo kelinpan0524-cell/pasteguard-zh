@@ -1,7 +1,7 @@
 """AstrLink Guard ONNX semantic backend (Chinese + English, 35MB int8, Apache-2.0).
 
 Uses `QuantumNous/astrlink-guard` (Multilingual-MiniLM-L12-H384 int8 ONNX),
-providing ~6–15ms CPU inference with zero PyTorch dependency and strong
+providing ~6-15ms CPU inference with zero PyTorch dependency and strong
 Chinese/English person, address, phone, email, payment card, and secret recall.
 """
 
@@ -56,7 +56,7 @@ PINNED_FILES: tuple[tuple[str, str, str], ...] = (
     (
         "config.json",
         "config.json",
-        "",
+        "2c20003590d642e273c03c4c7c82d9849fa75f64bf29a71ec0a0c9a20ba4a150",
     ),
 )
 
@@ -149,10 +149,6 @@ CN_NON_PERSON_WORDS = frozenset(
         "余额",
         "钱包",
         "雷达",
-        "华为",
-        "苹果",
-        "谷歌",
-        "安卓",
         "常量",
         "常用",
         "常见",
@@ -297,6 +293,10 @@ _tokenizer: Tokenizer | None = None
 _id2label: dict[int, str] = {}
 _input_names: set[str] = set()
 _loaded_dir: str | None = None
+_special_cls_id: int = 0
+_special_sep_id: int = 2
+MAX_WINDOW_BODY_TOKENS = 508
+WINDOW_TOKEN_STRIDE = 384
 
 
 def default_cache_dir() -> Path:
@@ -314,20 +314,36 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def _verify_pinned_dir(directory: Path) -> None:
+    """Verify every pinned model file exists and matches its SHA-256 digest."""
+    allow_unverified = (
+        os.environ.get("ASTRLINK_ALLOW_UNVERIFIED_LOCAL_MODEL") or ""
+    ).strip() == "1"
+    for _, local_name, expected_sha in PINNED_FILES:
+        file_path = directory / local_name
+        if not file_path.is_file():
+            raise ValueError(
+                f"Incomplete AstrLink Guard directory {directory}: missing {local_name}"
+            )
+        if not allow_unverified and expected_sha:
+            actual = _sha256_file(file_path)
+            if actual != expected_sha:
+                raise RuntimeError(
+                    f"SHA-256 mismatch for {file_path}: expected {expected_sha}, got {actual}"
+                )
+
+
 def ensure_model_files(model: str) -> Path:
     """Resolve a local AstrLink Guard directory or download pinned ONNX files to cache."""
     candidate = Path(model).expanduser()
     if candidate.is_dir():
-        for _, local_name, _ in PINNED_FILES:
-            if not (candidate / local_name).is_file():
-                raise ValueError(
-                    f"Incomplete AstrLink Guard directory {candidate}: missing {local_name}"
-                )
+        _verify_pinned_dir(candidate)
         return candidate.resolve()
 
     if model != DEFAULT_MODEL:
         raise ValueError(
-            f"Unsupported AstrLink Guard model {model!r}; expected {DEFAULT_MODEL!r} or a local directory"
+            f"Unsupported AstrLink Guard model {model!r}; "
+            f"expected {DEFAULT_MODEL!r} or a local directory"
         )
 
     cache_dir = default_cache_dir()
@@ -337,9 +353,8 @@ def ensure_model_files(model: str) -> Path:
 
     for remote_rel, local_name, expected_sha in PINNED_FILES:
         dest = cache_dir / local_name
-        if dest.is_file() and dest.stat().st_size > 0:
-            if not expected_sha or _sha256_file(dest) == expected_sha:
-                continue
+        if dest.is_file() and dest.stat().st_size > 0 and _sha256_file(dest) == expected_sha:
+            continue
         tmp = cache_dir / f".{local_name}.part"
         url = f"{base_url}/{remote_rel}"
         req = urllib.request.Request(url, headers={"User-Agent": "pasteguard-zh/1.0"})
@@ -349,13 +364,12 @@ def ensure_model_files(model: str) -> Path:
                 if not chunk:
                     break
                 out.write(chunk)
-        if expected_sha:
-            actual = _sha256_file(tmp)
-            if actual != expected_sha:
-                tmp.unlink(missing_ok=True)
-                raise RuntimeError(
-                    f"SHA-256 mismatch for {local_name}: expected {expected_sha}, got {actual}"
-                )
+        actual = _sha256_file(tmp)
+        if actual != expected_sha:
+            tmp.unlink(missing_ok=True)
+            raise RuntimeError(
+                f"SHA-256 mismatch for {local_name}: expected {expected_sha}, got {actual}"
+            )
         tmp.replace(dest)
 
     return cache_dir.resolve()
@@ -363,6 +377,7 @@ def ensure_model_files(model: str) -> Path:
 
 def load_model(model: str = DEFAULT_MODEL) -> None:
     global _session, _tokenizer, _id2label, _input_names, _loaded_dir
+    global _special_cls_id, _special_sep_id
     with _state_lock:
         model_dir = ensure_model_files(model)
         if _session is not None and _loaded_dir == str(model_dir):
@@ -370,8 +385,12 @@ def load_model(model: str = DEFAULT_MODEL) -> None:
         cfg = json.loads((model_dir / "config.json").read_text(encoding="utf-8"))
         id2label = {int(k): str(v) for k, v in (cfg.get("id2label") or {}).items()}
         tokenizer = Tokenizer.from_file(str(model_dir / "tokenizer.json"))
-        # Disable built-in truncation so we control sliding-window chunking cleanly.
+        # Disable built-in truncation so token-level sliding windows never drop trailing text.
         tokenizer.no_truncation()
+        empty_special = tokenizer.encode("", add_special_tokens=True).ids
+        cls_id = int(empty_special[0]) if len(empty_special) >= 1 else 0
+        sep_id = int(empty_special[-1]) if len(empty_special) >= 2 else 2
+
         opts = ort.SessionOptions()
         opts.intra_op_num_threads = max(1, min(4, os.cpu_count() or 2))
         opts.inter_op_num_threads = 1
@@ -384,8 +403,10 @@ def load_model(model: str = DEFAULT_MODEL) -> None:
         _tokenizer = tokenizer
         _id2label = id2label
         _input_names = {inp.name for inp in session.get_inputs()}
+        _special_cls_id = cls_id
+        _special_sep_id = sep_id
         _loaded_dir = str(model_dir)
-        _infer_window.cache_clear()
+        _infer_token_window.cache_clear()
 
 
 def _is_valid_entity_text(entity_type: str, raw: str) -> bool:
@@ -421,53 +442,56 @@ def _is_valid_entity_text(entity_type: str, raw: str) -> bool:
     return True
 
 
-def _char_windows(text: str, max_chars: int = 360, overlap: int = 60) -> list[tuple[int, str]]:
-    if len(text) <= max_chars:
-        return [(0, text)]
-    out: list[tuple[int, str]] = []
-    step = max(64, max_chars - overlap)
+def _token_windows(
+    total_tokens: int,
+    max_body_tokens: int = MAX_WINDOW_BODY_TOKENS,
+    stride: int = WINDOW_TOKEN_STRIDE,
+) -> list[tuple[int, int]]:
+    """Produce overlapping token index ranges that cover all tokens without silent truncation."""
+    if total_tokens <= 0:
+        return []
+    if total_tokens <= max_body_tokens:
+        return [(0, total_tokens)]
+    step = max(1, min(stride, max_body_tokens))
+    out: list[tuple[int, int]] = []
     pos = 0
-    n = len(text)
-    while pos < n:
-        end = min(n, pos + max_chars)
-        out.append((pos, text[pos:end]))
-        if end >= n:
+    while pos < total_tokens:
+        end = min(total_tokens, pos + max_body_tokens)
+        out.append((pos, end))
+        if end >= total_tokens:
             break
         pos += step
     return out
 
 
 @lru_cache(maxsize=MODEL_INFERENCE_CACHE_SIZE)
-def _infer_window(chunk: str) -> tuple[Span, ...]:
-    if _session is None or _tokenizer is None or not chunk.strip():
+def _infer_token_window(body_ids: tuple[int, ...]) -> tuple[tuple[int, float], ...]:
+    """Run ONNX inference for a <=510-token window and return (pred_id, score) per body token."""
+    if _session is None or not body_ids:
         return ()
-
-    enc = _tokenizer.encode(chunk)
-    ids = enc.ids
-    mask = enc.attention_mask
-    type_ids = enc.type_ids
-    offsets = enc.offsets
-
-    # Guard against MiniLM 512-token hard cap (even for dense ASCII/symbol strings)
-    if len(ids) > 510:
-        ids = ids[:510]
-        mask = mask[:510]
-        type_ids = type_ids[:510]
-        offsets = offsets[:510]
-
+    ids = [_special_cls_id, *body_ids, _special_sep_id]
+    n = len(ids)
     feed: dict[str, Any] = {
         "input_ids": np.array([ids], dtype=np.int64),
-        "attention_mask": np.array([mask], dtype=np.int64),
+        "attention_mask": np.ones((1, n), dtype=np.int64),
     }
     if "token_type_ids" in _input_names:
-        feed["token_type_ids"] = np.array([type_ids], dtype=np.int64)
+        feed["token_type_ids"] = np.zeros((1, n), dtype=np.int64)
 
-    logits = _session.run(None, feed)[0][0]
+    logits = np.asarray(_session.run(None, feed)[0])[0]
     shifted = logits - logits.max(axis=-1, keepdims=True)
     exp = np.exp(shifted)
     probs = exp / exp.sum(axis=-1, keepdims=True)
     preds = probs.argmax(axis=-1)
+    # Strip [CLS] at index 0 and [SEP] at index -1
+    return tuple((int(preds[i]), float(probs[i, int(preds[i])])) for i in range(1, n - 1))
 
+
+def _decode_window_spans(
+    text: str,
+    window_preds: tuple[tuple[int, float], ...],
+    window_offsets: list[tuple[int, int]],
+) -> list[Span]:
     raw_spans: list[Span] = []
     cur_label: str | None = None
     cur_start = 0
@@ -480,27 +504,25 @@ def _infer_window(chunk: str) -> tuple[Span, ...]:
             return
         mapped = _LABEL_MAP.get(cur_label)
         if mapped is not None and cur_end > cur_start:
-            # Trim surrounding whitespace/punctuation without shrinking past valid bounds
             s, e = cur_start, cur_end
-            while s < e and chunk[s] in " \t\r\n，。、；：\"'()（）[]【】":
+            while s < e and text[s] in " \t\r\n，。、；：\"'()（）[]【】":
                 s += 1
-            while e > s and chunk[e - 1] in " \t\r\n，。、；：\"'()（）[]【】":
+            while e > s and text[e - 1] in " \t\r\n，。、；：\"'()（）[]【】":
                 e -= 1
             if e > s:
                 avg_score = sum(cur_scores) / len(cur_scores)
-                if _is_valid_entity_text(mapped, chunk[s:e]):
+                if _is_valid_entity_text(mapped, text[s:e]):
                     raw_spans.append(Span(mapped, s, e, float(avg_score)))
         cur_label = None
         cur_start = 0
         cur_end = 0
         cur_scores = []
 
-    for idx, (pred_id, (st, ed)) in enumerate(zip(preds, offsets, strict=False)):
+    for (pred_id, sc), (st, ed) in zip(window_preds, window_offsets, strict=False):
         if st == ed:
             _flush()
             continue
-        lab = _id2label.get(int(pred_id), "O")
-        sc = float(probs[idx, int(pred_id)])
+        lab = _id2label.get(pred_id, "O")
         if lab.startswith("B-"):
             _flush()
             cur_label = lab[2:]
@@ -513,31 +535,34 @@ def _infer_window(chunk: str) -> tuple[Span, ...]:
         else:
             _flush()
     _flush()
-
-    return tuple(raw_spans)
+    return raw_spans
 
 
 def detect_astrlink(text: str, score_threshold: float = 0.0) -> list[Span]:
-    """Run AstrLink Guard across sliding windows and return deduplicated spans."""
+    """Run AstrLink Guard across overlapping token windows preserving exact char offsets."""
     if not text or not text.strip():
         return []
-    if _session is None:
+    if _session is None or _tokenizer is None:
         load_model()
+    if _session is None or _tokenizer is None:
+        return []
+
+    enc = _tokenizer.encode(text, add_special_tokens=False)
+    all_ids = enc.ids
+    all_offsets = enc.offsets
+    if not all_ids:
+        return []
 
     collected: list[Span] = []
-    for base_offset, window in _char_windows(text):
-        for sp in _infer_window(window):
+    for win_start, win_end in _token_windows(len(all_ids)):
+        body_ids = tuple(all_ids[win_start:win_end])
+        win_offsets = all_offsets[win_start:win_end]
+        win_preds = _infer_token_window(body_ids)
+        for sp in _decode_window_spans(text, win_preds, win_offsets):
             floor = max(_PER_TYPE_FLOOR.get(sp.entity_type, 0.72), score_threshold)
             if sp.score < floor:
                 continue
-            collected.append(
-                Span(
-                    entity_type=sp.entity_type,
-                    start=base_offset + sp.start,
-                    end=base_offset + sp.end,
-                    score=sp.score,
-                )
-            )
+            collected.append(sp)
 
     # Longer span first, then higher score
     collected.sort(key=lambda s: (-s.length, -s.score, s.start))

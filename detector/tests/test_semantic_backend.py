@@ -1,5 +1,6 @@
 """Tests for semantic backend selection and model validation (no downloads)."""
 
+import hashlib
 from unittest.mock import Mock
 
 import pytest
@@ -13,6 +14,7 @@ def reset_semantic_backend(monkeypatch):
     monkeypatch.delenv("DETECTOR_BACKEND", raising=False)
     monkeypatch.delenv("DETECTOR_MODEL", raising=False)
     monkeypatch.delenv("DETECTOR_MODEL_PATH", raising=False)
+    monkeypatch.delenv("ASTRLINK_ALLOW_UNVERIFIED_LOCAL_MODEL", raising=False)
     monkeypatch.setattr(semantic_backend, "_backend", None)
 
 
@@ -72,9 +74,41 @@ def test_selected_backend_loads_once(monkeypatch):
     load.assert_called_once()
 
 
+def test_unverified_local_astrlink_model_fails_sha256_by_default(monkeypatch, tmp_path):
+    model_path = _valid_local_astrlink(tmp_path / "astrlink-tampered")
+    monkeypatch.setenv("DETECTOR_MODEL", str(model_path))
+    load = _mock_astrlink_loader(monkeypatch)
+
+    with pytest.raises(RuntimeError, match="SHA-256 mismatch"):
+        semantic_backend.load_semantic_backend()
+
+    load.assert_not_called()
+
+
 def test_valid_local_astrlink_model_is_resolved_and_loaded(monkeypatch, tmp_path):
     model_path = _valid_local_astrlink(tmp_path / "astrlink-local")
+    pinned = tuple(
+        (
+            remote,
+            local,
+            hashlib.sha256((model_path / local).read_bytes()).hexdigest(),
+        )
+        for remote, local, _ in semantic_backend.astrlink_layer.PINNED_FILES
+    )
+    monkeypatch.setattr(semantic_backend.astrlink_layer, "PINNED_FILES", pinned)
     monkeypatch.setenv("DETECTOR_MODEL", str(model_path))
+    load = _mock_astrlink_loader(monkeypatch)
+
+    backend = semantic_backend.load_semantic_backend()
+
+    assert backend.model == str(model_path.resolve())
+    load.assert_called_once_with(str(model_path.resolve()))
+
+
+def test_local_astrlink_model_allows_explicit_unverified_opt_out(monkeypatch, tmp_path):
+    model_path = _valid_local_astrlink(tmp_path / "astrlink-dev")
+    monkeypatch.setenv("DETECTOR_MODEL", str(model_path))
+    monkeypatch.setenv("ASTRLINK_ALLOW_UNVERIFIED_LOCAL_MODEL", "1")
     load = _mock_astrlink_loader(monkeypatch)
 
     backend = semantic_backend.load_semantic_backend()

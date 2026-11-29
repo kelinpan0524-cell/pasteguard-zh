@@ -1,4 +1,4 @@
-import { getConfig } from "../config";
+import { getConfig, isAllowedNonRestorableType } from "../config";
 import { resolveConflicts } from "../masking/conflict-resolver";
 import { incrementAndGenerate, type MaskReplaceOptions } from "../masking/context";
 import {
@@ -19,7 +19,8 @@ export interface MaskResult {
 function defaultMaskReplaceOptions(): MaskReplaceOptions | undefined {
   try {
     const masking = getConfig().masking;
-    const nonRestorable = masking.non_restorable_types ?? [];
+    const rawNonRestorable = masking.non_restorable_types ?? ["COMMON_SECRET"];
+    const nonRestorable = rawNonRestorable.filter((t) => isAllowedNonRestorableType(t));
     const placeholderMode = masking.placeholder_mode ?? "sequential";
     const hasNonRestorable = nonRestorable.length > 0;
     const isStable = placeholderMode === "stable_hash";
@@ -29,7 +30,10 @@ function defaultMaskReplaceOptions(): MaskReplaceOptions | undefined {
       placeholderMode,
     };
   } catch {
-    return undefined;
+    return {
+      nonRestorableTypes: new Set(["COMMON_SECRET"]),
+      placeholderMode: "sequential",
+    };
   }
 }
 

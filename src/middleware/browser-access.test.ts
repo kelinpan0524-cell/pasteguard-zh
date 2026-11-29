@@ -70,4 +70,43 @@ describe("browser access middleware", () => {
     expect(response.status).toBe(200);
     expect(response.headers.get("access-control-allow-origin")).toBeNull();
   });
+
+  test.each(["/api/policy", "/api/policy/strict"])(
+    "rejects browser requests with Origin header to %s without CORS",
+    async (path) => {
+      const { app, handledRequests } = createApp();
+      const response = await app.request(`http://127.0.0.1:3000${path}`, {
+        method: "POST",
+        headers: { Origin: "https://attacker.example" },
+        body: JSON.stringify({ strict_all_prices: false }),
+      });
+
+      expect(response.status).toBe(403);
+      expect(handledRequests()).toBe(0);
+      expect(response.headers.get("access-control-allow-origin")).toBeNull();
+    },
+  );
+
+  test("rejects cross-site browser requests without Origin to /api/policy", async () => {
+    const { app, handledRequests } = createApp();
+    const response = await app.request("http://127.0.0.1:3000/api/policy", {
+      method: "POST",
+      headers: { "Sec-Fetch-Site": "cross-site" },
+    });
+
+    expect(response.status).toBe(403);
+    expect(handledRequests()).toBe(0);
+    expect(response.headers.get("access-control-allow-origin")).toBeNull();
+  });
+
+  test("allows non-browser requests to /api/policy without CORS headers", async () => {
+    const { app, handledRequests } = createApp();
+    const response = await app.request("http://127.0.0.1:3000/api/policy", {
+      method: "GET",
+    });
+
+    expect(response.status).toBe(200);
+    expect(handledRequests()).toBe(1);
+    expect(response.headers.get("access-control-allow-origin")).toBeNull();
+  });
 });
