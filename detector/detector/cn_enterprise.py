@@ -328,47 +328,85 @@ def _detect_table_cells(text: str, *, strict_all_prices: bool) -> list[Span]:
                 return STRICT_PRICE
         return None
 
-    def _split_csv_row_with_offsets(stripped: str) -> list[tuple[int, int, str]]:
-        """RFC-4180 aware CSV splitter that preserves exact character offsets in `stripped`."""
+    def _parse_csv_logical_row(
+        start: int,
+    ) -> tuple[list[tuple[int, int, str]], int, bool]:
+        """Parse one RFC-4180 CSV logical row starting at `start`, allowing quoted newlines.
+
+        Returns `(cells, next_pos, closed)` where each cell carries absolute offsets in `text`.
+        """
+        n_text = len(text)
+        cur = start
         cells: list[tuple[int, int, str]] = []
-        n_len = len(stripped)
-        cur = 0
-        while cur <= n_len:
+        closed = True
+        while cur <= n_text:
             field_start = cur
             ws = cur
-            while ws < n_len and stripped[ws] in (" ", "\t"):
+            while ws < n_text and text[ws] in (" ", "\t"):
                 ws += 1
-            if ws < n_len and stripped[ws] == '"':
+            if ws < n_text and text[ws] == '"':
                 cur = ws + 1
-                while cur < n_len:
-                    if stripped[cur] == '"':
-                        if cur + 1 < n_len and stripped[cur + 1] == '"':
+                found_close = False
+                while cur < n_text:
+                    if text[cur] == '"':
+                        if cur + 1 < n_text and text[cur + 1] == '"':
                             cur += 2
                             continue
                         cur += 1
+                        found_close = True
                         break
                     cur += 1
-                # Consume any trailing whitespace until comma or EOL
-                while cur < n_len and stripped[cur] != ",":
+                if not found_close:
+                    closed = False
+                    field_end = n_text
+                    cells.append((field_start, field_end, text[field_start:field_end]))
+                    return cells, n_text, closed
+                while cur < n_text and text[cur] not in (",", "\r", "\n"):
                     cur += 1
                 field_end = cur
             else:
-                comma = stripped.find(",", cur)
-                if comma == -1:
-                    field_end = n_len
-                    cur = n_len
-                else:
-                    field_end = comma
-                    cur = comma
-            cells.append((field_start, field_end, stripped[field_start:field_end]))
-            if cur < n_len and stripped[cur] == ",":
+                while cur < n_text and text[cur] not in (",", "\r", "\n"):
+                    cur += 1
+                field_end = cur
+            cells.append((field_start, field_end, text[field_start:field_end]))
+            if cur < n_text and text[cur] == ",":
                 cur += 1
-                if cur == n_len:
+                if cur == n_text or text[cur] in ("\r", "\n"):
                     cells.append((cur, cur, ""))
                     break
             else:
                 break
-        return cells
+
+        if cur < n_text and text[cur] == "\r":
+            cur += 1
+        if cur < n_text and text[cur] == "\n":
+            cur += 1
+        return cells, cur, closed
+
+    def _emit_row_spans(
+        row_cells: list[tuple[int, int, str]],
+        active_cols: dict[int, str],
+        base: int = 0,
+    ) -> None:
+        for col_idx, et in active_cols.items():
+            if col_idx >= len(row_cells):
+                continue
+            cs, ce, ctxt = row_cells[col_idx]
+            inner = ctxt.strip().strip('"').strip()
+            if not inner or inner.startswith("[REDACTED_") or inner.startswith("[["):
+                continue
+            if not re.search(r"\d", inner):
+                continue
+            lead = 0
+            trail = 0
+            while lead < len(ctxt) and ctxt[lead] in ' \t\r\n"':
+                lead += 1
+            while trail < len(ctxt) - lead and ctxt[len(ctxt) - 1 - trail] in ' \t\r\n"':
+                trail += 1
+            s_abs = base + cs + lead
+            e_abs = base + ce - trail
+            if e_abs > s_abs:
+                spans.append(Span(et, s_abs, e_abs, 1.0))
 
     def _split_row_with_offsets(line: str, sep: str) -> list[tuple[int, int, str]]:
         stripped = line.rstrip("\r\n")
@@ -384,8 +422,6 @@ def _detect_table_cells(text: str, *, strict_all_prices: bool) -> list[Span]:
                     continue
                 cells.append((p_start, p_end, part))
             return cells
-        if sep == ",":
-            return _split_csv_row_with_offsets(stripped)
         cells = []
         cur = 0
         for part in stripped.split(sep):
@@ -410,14 +446,45 @@ def _detect_table_cells(text: str, *, strict_all_prices: bool) -> list[Span]:
             i += 1
             continue
 
+        if sep == ",":
+            hdr_cells, next_pos, hdr_closed = _parse_csv_logical_row(line_starts[i])
+            if not hdr_closed or len(hdr_cells) < 2:
+                i += 1
+                continue
+            if any(
+                len(txt.strip().strip('"')) > 40 or any(p in txt for p in ("。", "！", "？"))
+                for _, _, txt in hdr_cells
+            ):
+                i += 1
+                continue
+            col_types = {idx: _classify_header(txt) for idx, (_, _, txt) in enumerate(hdr_cells)}
+            active_cols = {idx: et for idx, et in col_types.items() if et is not None}
+            if not active_cols:
+                i += 1
+                continue
+
+            cur_pos = next_pos
+            n_text = len(text)
+            while cur_pos < n_text:
+                line_end = text.find("\n", cur_pos)
+                peek = text[cur_pos : (n_text if line_end == -1 else line_end)]
+                if not peek.strip():
+                    break
+                row_cells, row_next, row_closed = _parse_csv_logical_row(cur_pos)
+                if not row_closed or len(row_cells) < 2:
+                    break
+                _emit_row_spans(row_cells, active_cols, base=0)
+                cur_pos = row_next
+
+            # Advance physical line index past consumed CSV rows
+            next_i = i + 1
+            while next_i < n and line_starts[next_i] < cur_pos:
+                next_i += 1
+            i = max(i + 1, next_i)
+            continue
+
         hdr_cells = _split_row_with_offsets(lines[i], sep)
         if len(hdr_cells) < 2:
-            i += 1
-            continue
-        if sep == "," and any(
-            len(txt.strip().strip('"')) > 40 or any(p in txt for p in ("。", "！", "？"))
-            for _, _, txt in hdr_cells
-        ):
             i += 1
             continue
         col_types = {idx: _classify_header(txt) for idx, (_, _, txt) in enumerate(hdr_cells)}
@@ -440,26 +507,7 @@ def _detect_table_cells(text: str, *, strict_all_prices: bool) -> list[Span]:
             row_cells = _split_row_with_offsets(row_line, sep)
             if len(row_cells) < 2:
                 break
-            base = line_starts[row_idx]
-            for col_idx, et in active_cols.items():
-                if col_idx >= len(row_cells):
-                    continue
-                cs, ce, ctxt = row_cells[col_idx]
-                inner = ctxt.strip().strip('"').strip()
-                if not inner or inner.startswith("[REDACTED_") or inner.startswith("[["):
-                    continue
-                if not re.search(r"\d", inner):
-                    continue
-                lead = 0
-                trail = 0
-                while lead < len(ctxt) and ctxt[lead] in ' \t"':
-                    lead += 1
-                while trail < len(ctxt) - lead and ctxt[len(ctxt) - 1 - trail] in ' \t"':
-                    trail += 1
-                s_abs = base + cs + lead
-                e_abs = base + ce - trail
-                if e_abs > s_abs:
-                    spans.append(Span(et, s_abs, e_abs, 1.0))
+            _emit_row_spans(row_cells, active_cols, base=line_starts[row_idx])
             row_idx += 1
         i = max(i + 1, row_idx)
 

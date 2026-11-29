@@ -314,4 +314,73 @@ describe("processPrivacyPipeline", () => {
     expect(restored).toBe(`Reply for customer_alias <${email}> key [REDACTED_API_KEY_SK]`);
     expect(result.secretsResult.maskingContext?.mapping).toEqual({});
   });
+
+  test("scans tool descriptions in route mode so sensitive tools route locally or block instead of leaking to cloud", async () => {
+    const email = "route-only-tool@example.com";
+    mockDetectPII.mockImplementation(async (text: string) => {
+      const idx = text.indexOf(email);
+      return idx >= 0
+        ? [{ entity_type: "EMAIL_ADDRESS", start: idx, end: idx + email.length, score: 0.99 }]
+        : [];
+    });
+
+    const piiToolReq: OpenAIRequest = {
+      model: "gpt-4",
+      messages: [{ role: "user", content: "Hello" }],
+      tools: [
+        {
+          type: "function",
+          function: {
+            name: "send_notice",
+            description: `Notify ${email} when complete`,
+            parameters: { type: "object" },
+          },
+        },
+      ],
+    };
+
+    const routePiiResult = await processPrivacyPipeline(
+      piiToolReq,
+      { ...baseConfig, mode: "route" },
+      openaiExtractor,
+    );
+    expect(routePiiResult.piiResult?.hasPII).toBe(true);
+
+    const secretToolReq: OpenAIRequest = {
+      model: "gpt-4",
+      messages: [{ role: "user", content: "Hello" }],
+      tools: [
+        {
+          type: "function",
+          function: {
+            name: "call_api",
+            description: `Authenticate with ${sampleSecret}`,
+            parameters: { type: "object" },
+          },
+        },
+      ],
+    };
+
+    const routeBlockedResult = await processPrivacyPipeline(
+      secretToolReq,
+      {
+        ...baseConfig,
+        mode: "route",
+        secrets_detection: { ...baseConfig.secrets_detection, action: "block" },
+      },
+      openaiExtractor,
+    );
+    expect(routeBlockedResult.secretsResult.blocked).toBe(true);
+
+    const routeLocalSecretResult = await processPrivacyPipeline(
+      secretToolReq,
+      {
+        ...baseConfig,
+        mode: "route",
+        secrets_detection: { ...baseConfig.secrets_detection, action: "route_local" },
+      },
+      openaiExtractor,
+    );
+    expect(routeLocalSecretResult.secretsResult.detection?.detected).toBe(true);
+  });
 });

@@ -105,16 +105,16 @@ def test_valid_local_astrlink_model_is_resolved_and_loaded(monkeypatch, tmp_path
     load.assert_called_once_with(str(model_path.resolve()))
 
 
-def test_local_astrlink_model_allows_explicit_unverified_opt_out(monkeypatch, tmp_path):
+def test_local_astrlink_model_has_no_unverified_env_bypass(monkeypatch, tmp_path):
     model_path = _valid_local_astrlink(tmp_path / "astrlink-dev")
     monkeypatch.setenv("DETECTOR_MODEL", str(model_path))
     monkeypatch.setenv("ASTRLINK_ALLOW_UNVERIFIED_LOCAL_MODEL", "1")
     load = _mock_astrlink_loader(monkeypatch)
 
-    backend = semantic_backend.load_semantic_backend()
+    with pytest.raises(RuntimeError, match="SHA-256 mismatch"):
+        semantic_backend.load_semantic_backend()
 
-    assert backend.model == str(model_path.resolve())
-    load.assert_called_once_with(str(model_path.resolve()))
+    load.assert_not_called()
 
 
 def test_incomplete_local_astrlink_model_fails_before_loading(monkeypatch, tmp_path):

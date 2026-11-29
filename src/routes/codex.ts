@@ -10,6 +10,7 @@ import type { PlaceholderContext } from "../masking/context";
 import {
   type ResponsesRequest as CodexResponsesRequest,
   type ResponsesResponse as CodexResponsesResponse,
+  remaskResponsesKnownValues,
   responsesExtractor,
 } from "../masking/extractors/responses";
 import { restoreResponse } from "../masking/restorer";
@@ -97,8 +98,14 @@ codexRoutes.post(
       return respondRouteModeBlocked(c, request, piiResult, secretsResult, startTime);
     }
 
+    const upstreamRequest = remaskResponsesKnownValues(
+      privacy.request,
+      secretsResult.maskingContext,
+      privacy.piiMaskingContext,
+    );
+
     return sendToCodex(c, request, {
-      request: privacy.request,
+      request: upstreamRequest,
       piiResult,
       piiMaskingContext: privacy.piiMaskingContext,
       secretsResult,
