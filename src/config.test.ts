@@ -1,8 +1,17 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { loadConfig } from "./config";
+import {
+  getEffectivePolicyToken,
+  getEffectiveStrictAllPrices,
+  loadConfig,
+  setRuntimeStrictAllPrices,
+} from "./config";
+
+afterEach(() => {
+  setRuntimeStrictAllPrices(null);
+});
 
 function writeConfig(contents: string): string {
   const dir = mkdtempSync(join(tmpdir(), "pasteguard-config-test-"));
@@ -36,11 +45,34 @@ pii_detection:
       expect(config.masking).toEqual({
         show_markers: false,
         marker_text: "[protected]",
+        non_restorable_types: ["COMMON_SECRET"],
+        secrets_irreversible: true,
+        mask_tool_descriptions: true,
         allowlist: [
           { pattern: "You are Claude Code, Anthropic's official CLI for Claude.", regex: false },
         ],
         denylist: [],
       });
+      expect(config.pii_detection.entities).toEqual([
+        "PERSON",
+        "LOCATION",
+        "EMAIL_ADDRESS",
+        "PHONE_NUMBER",
+        "CREDIT_CARD",
+        "IBAN_CODE",
+        "IP_ADDRESS",
+        "VAT_CODE",
+        "CN_RESIDENT_ID",
+        "CN_USCC",
+        "BANK_ACCOUNT",
+        "COST_FLOOR",
+        "SALARY",
+        "COMMON_SECRET",
+        "UNLISTED_ORG",
+        "STORE_NAME",
+        "CN_LANDLINE",
+        "CN_ADDRESS",
+      ]);
       expect(config.logging).toEqual({
         driver: "sqlite",
         database: "./data/pasteguard.db",
@@ -558,6 +590,141 @@ pii_detection:
       expect(() => loadConfig(path)).toThrow("Invalid configuration");
     } finally {
       cleanupConfig(path);
+    }
+  });
+
+  test("rejects non-secret entity types in masking.non_restorable_types", () => {
+    for (const badType of ["COST_FLOOR", "SALARY", "PERSON", "CN_USCC", "BANK_ACCOUNT"]) {
+      const path = writeConfig(`
+mode: mask
+providers: {}
+masking:
+  non_restorable_types:
+    - COMMON_SECRET
+    - ${badType}
+pii_detection:
+  detector_url: http://localhost:5002
+`);
+      try {
+        expect(() => loadConfig(path)).toThrow("Invalid configuration");
+      } finally {
+        cleanupConfig(path);
+      }
+    }
+  });
+
+  test("accepts secret entity types in masking.non_restorable_types", () => {
+    const path = writeConfig(`
+mode: mask
+providers: {}
+masking:
+  non_restorable_types:
+    - COMMON_SECRET
+    - API_KEY_SK
+    - CONNECTION_STRING
+pii_detection:
+  detector_url: http://localhost:5002
+`);
+    try {
+      const config = loadConfig(path);
+      expect(config.masking.non_restorable_types).toEqual([
+        "COMMON_SECRET",
+        "API_KEY_SK",
+        "CONNECTION_STRING",
+      ]);
+    } finally {
+      cleanupConfig(path);
+    }
+  });
+
+  test("loads both example configs with 18 entities and secrets-only irreversible defaults", () => {
+    for (const exampleFile of ["config.example.yaml", "config.zh-enterprise.example.yaml"]) {
+      const cfg = loadConfig(exampleFile);
+      expect(cfg.masking.secrets_irreversible).toBe(true);
+      expect(cfg.masking.non_restorable_types).toEqual(["COMMON_SECRET"]);
+      expect(cfg.masking.mask_tool_descriptions).toBe(true);
+      expect(cfg.pii_detection.entities).toHaveLength(18);
+      expect(cfg.pii_detection.entities).toContain("CN_USCC");
+      expect(cfg.pii_detection.entities).toContain("COMMON_SECRET");
+      expect(cfg.pii_detection.entities).toContain("CN_ADDRESS");
+    }
+  });
+
+  test("resolves policy token from server.policy_token or PASTEGUARD_POLICY_TOKEN", () => {
+    const prevEnv = process.env.PASTEGUARD_POLICY_TOKEN;
+    const path = writeConfig(`
+mode: mask
+providers: {}
+pii_detection:
+  detector_url: http://localhost:5002
+`);
+    const pathWithToken = writeConfig(`
+mode: mask
+server:
+  policy_token: yaml-policy-secret
+providers: {}
+pii_detection:
+  detector_url: http://localhost:5002
+`);
+    try {
+      delete process.env.PASTEGUARD_POLICY_TOKEN;
+      const cfg = loadConfig(path);
+      expect(getEffectivePolicyToken(cfg)).toBeUndefined();
+
+      process.env.PASTEGUARD_POLICY_TOKEN = "env-policy-secret";
+      expect(getEffectivePolicyToken(cfg)).toBe("env-policy-secret");
+
+      const cfgWithToken = loadConfig(pathWithToken);
+      expect(getEffectivePolicyToken(cfgWithToken)).toBe("yaml-policy-secret");
+    } finally {
+      if (prevEnv === undefined) delete process.env.PASTEGUARD_POLICY_TOKEN;
+      else process.env.PASTEGUARD_POLICY_TOKEN = prevEnv;
+      cleanupConfig(path);
+      cleanupConfig(pathWithToken);
+    }
+  });
+
+  test("strict_all_prices header can only escalate false->true and never downgrade true->false", () => {
+    const strictPath = writeConfig(`
+mode: mask
+providers: {}
+pii_detection:
+  detector_url: http://localhost:5002
+  strict_all_prices: true
+`);
+    const balancedPath = writeConfig(`
+mode: mask
+providers: {}
+pii_detection:
+  detector_url: http://localhost:5002
+  strict_all_prices: false
+`);
+    try {
+      const strictCfg = loadConfig(strictPath);
+      expect(getEffectiveStrictAllPrices(null, strictCfg)).toBe(true);
+      expect(getEffectiveStrictAllPrices("0", strictCfg)).toBe(true);
+      expect(getEffectiveStrictAllPrices("false", strictCfg)).toBe(true);
+      expect(getEffectiveStrictAllPrices("off", strictCfg)).toBe(true);
+
+      const balancedCfg = loadConfig(balancedPath);
+      expect(getEffectiveStrictAllPrices(null, balancedCfg)).toBe(false);
+      expect(getEffectiveStrictAllPrices("1", balancedCfg)).toBe(true);
+      expect(getEffectiveStrictAllPrices("true", balancedCfg)).toBe(true);
+      expect(getEffectiveStrictAllPrices("on", balancedCfg)).toBe(true);
+      expect(getEffectiveStrictAllPrices("0", balancedCfg)).toBe(false);
+
+      // Admin runtime toggle to true cannot be downgraded by per-request header
+      setRuntimeStrictAllPrices(true);
+      expect(getEffectiveStrictAllPrices("0", balancedCfg)).toBe(true);
+      expect(getEffectiveStrictAllPrices("false", balancedCfg)).toBe(true);
+
+      // Admin runtime toggle back to false re-allows balanced default with opt-in escalation
+      setRuntimeStrictAllPrices(false);
+      expect(getEffectiveStrictAllPrices(null, balancedCfg)).toBe(false);
+      expect(getEffectiveStrictAllPrices("1", balancedCfg)).toBe(true);
+    } finally {
+      cleanupConfig(strictPath);
+      cleanupConfig(balancedPath);
     }
   });
 });

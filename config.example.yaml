@@ -12,6 +12,7 @@ server:
   port: 3000
   host: "0.0.0.0"
   # request_timeout: 600  # Seconds (0 = no timeout, default: 600)
+  # policy_token: ${PASTEGUARD_POLICY_TOKEN}  # Optional Bearer token for POST /api/policy (falls back to dashboard.auth; fail-closed if neither is set)
 
 # Providers - API endpoints
 # Can be cloud (OpenAI, Anthropic, Azure) or self-hosted (vLLM, LiteLLM proxy, etc.).
@@ -50,6 +51,14 @@ masking:
   show_markers: false
   marker_text: "[protected]"
 
+  # Only secrets (SecretEntityTypes & COMMON_SECRET) are irreversible ([REDACTED_<TYPE>],
+  # never stored in restore maps). All other sensitive entities are masked to cloud and
+  # automatically restored on responses.
+  secrets_irreversible: true
+  non_restorable_types:
+    - COMMON_SECRET
+  mask_tool_descriptions: true
+
   # Text patterns that are never masked (protects against false positives)
   # allowlist:
   #   - pattern: "Company Name Inc."
@@ -81,7 +90,7 @@ pii_detection:
 
   score_threshold: 0.7  # Minimum confidence score (0.0 - 1.0)
 
-  # Entity types to return
+  # Entity types to return (all 18 default entities)
   entities:
     - PERSON
     - LOCATION
@@ -92,6 +101,15 @@ pii_detection:
     - IP_ADDRESS
     - VAT_CODE  # EU VAT number (any member state; requires country prefix)
     - CN_RESIDENT_ID  # Chinese Resident Identity Card number (18 characters)
+    - CN_USCC  # Chinese Unified Social Credit Code (18 characters, GB 32100)
+    - BANK_ACCOUNT  # Context-anchored bank account numbers
+    - COST_FLOOR  # Factory BOM cost / purchase price / floor price
+    - SALARY  # Employee salary / bonus
+    - COMMON_SECRET  # Unanchored secret tokens detected by semantic model
+    - UNLISTED_ORG  # Chinese & English company full names
+    - STORE_NAME  # E-commerce store names
+    - CN_LANDLINE  # Chinese area-code landline / fax numbers
+    - CN_ADDRESS  # Chinese detailed street addresses
 
 # Secrets Detection settings (Secrets Shield)
 # Detects private keys, API keys, tokens and other secret credentials in requests
@@ -100,7 +118,7 @@ secrets_detection:
   enabled: true
 
   # Action to take when secrets are detected:
-  #   mask:         Replace secrets with placeholders, unmask in response (default)
+  #   mask:         Replace secrets with irreversible [REDACTED_<TYPE>] placeholders (default)
   #   block:        Block the request with HTTP 400
   #   route_local:  Route to local provider (only works in route mode)
   action: mask

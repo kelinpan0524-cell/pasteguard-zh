@@ -18,8 +18,9 @@
 #     pasteguard:latest
 
 ARG BUN_IMAGE=oven/bun:1-slim@sha256:d56a2534ffd262e92c12fd3249d3924d296d97086da773f821d7d0477435ea04
-ARG PYTHON_BUILD_IMAGE=cgr.dev/chainguard/python:latest-dev@sha256:69e90282a0f83fcd7a8f3e94e93755f6d3e340280639c2bf6440522085c6ae90
-ARG PYTHON_RUNTIME_IMAGE=cgr.dev/chainguard/python:latest@sha256:9c4bfa852765da1bfb86d4d500c3333db1c0929c4b9845a90ca7d199d857f90c
+# Pinned Python 3.14 Chainguard images (onnxruntime wheels support Python 3.11-3.14).
+ARG PYTHON_BUILD_IMAGE=cgr.dev/chainguard/python:latest-dev@sha256:7a568bcee42666f73f041645a41c913ce1d442f4c24cf6019bc543a90820e531
+ARG PYTHON_RUNTIME_IMAGE=cgr.dev/chainguard/python:latest@sha256:a0365f7b90bf7b78a5e35f2709efb7c9263acf9c7b1905e0ec4c3e943c88e64d
 ARG UV_IMAGE=ghcr.io/astral-sh/uv:0.13.8@sha256:5cc1805e2426484abca4ad46ea783bab281fdb225fd82d8ce6d66a81254bac85
 
 # =============================================================================
@@ -70,16 +71,17 @@ RUN uv sync --locked --no-dev --no-editable --group image --python /usr/bin/pyth
     && uv pip check --python /opt/venv/bin/python
 ENV PATH="/opt/venv/bin:${PATH}"
 
-ENV DETECTOR_MODEL=urchade/gliner_multi_pii-v1
-ENV HF_HOME=/opt/models
-RUN --mount=type=cache,target=/tmp/huggingface \
+ENV DETECTOR_BACKEND=astrlink
+ENV DETECTOR_MODEL=QuantumNous/astrlink-guard
+ENV ASTRLINK_CACHE_DIR=/opt/models
+RUN --mount=type=cache,target=/tmp/astrlink-cache \
     ok=""; for i in 1 2 3; do \
-        HF_HOME=/tmp/huggingface python -c "import os; from gliner import GLiNER; GLiNER.from_pretrained(os.environ['DETECTOR_MODEL'])" && { ok=1; break; }; \
+        ASTRLINK_CACHE_DIR=/tmp/astrlink-cache python -c "from detector.astrlink_layer import ensure_model_files; ensure_model_files('QuantumNous/astrlink-guard')" && { ok=1; break; }; \
         echo "model fetch attempt $i failed; retrying in 10s"; sleep 10; \
     done; \
     [ -n "$ok" ] \
     && mkdir -p /opt/models \
-    && cp -a /tmp/huggingface/. /opt/models/ \
+    && cp -a /tmp/astrlink-cache/. /opt/models/ \
     && mkdir -p /tmp/empty-data \
     || exit 1
 
@@ -93,10 +95,9 @@ COPY --from=detector-builder --chown=65532:65532 /opt/models /opt/models
 COPY --from=detector-builder --chown=65532:65532 /tmp/empty-data /pasteguard/data
 
 ENV PATH="/opt/venv/bin:${PATH}"
-ENV DETECTOR_MODEL=urchade/gliner_multi_pii-v1
-ENV HF_HOME=/opt/models
-ENV HF_HUB_OFFLINE=1
-ENV TRANSFORMERS_OFFLINE=1
+ENV DETECTOR_BACKEND=astrlink
+ENV DETECTOR_MODEL=/opt/models
+ENV ASTRLINK_CACHE_DIR=/opt/models
 ENV HOME=/home/nonroot
 # ONNX Runtime 1.29.0 (required by GLiNER 0.2.28 in 0.9.3) crashes during import
 # when telemetry is on and /bin/sh is absent. GLiNER 0.2.29 made ONNX Runtime

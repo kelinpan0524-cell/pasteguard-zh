@@ -401,10 +401,10 @@ describe("POST /openai/v1/chat/completions", () => {
 
     expect(response.status).toBe(200);
     const messages = upstreamBody?.messages as Array<Record<string, unknown>>;
-    expect(messages[0].content).toBe("Key [[API_KEY_SK_1]]");
+    expect(messages[0].content).toBe("Key [REDACTED_API_KEY_SK]");
     expect(
       (messages[1].tool_calls as Array<{ function: { arguments: string } }>)[0].function.arguments,
-    ).toBe('{"key":"[[API_KEY_SK_1]]"}');
+    ).toBe('{"key":"[REDACTED_API_KEY_SK]"}');
     expect(JSON.stringify(upstreamBody)).not.toContain(secret);
   });
 
@@ -525,10 +525,10 @@ describe("POST /openai/v1/chat/completions", () => {
     expect(upstreamHeaders.get("cookie")).toBeNull();
     expect(upstreamHeaders.get("x-new-provider-feature")).toBeNull();
     const messages = upstreamBody?.messages as Array<Record<string, unknown>>;
-    expect(messages[0].content).toBe(`Email ${email} Key [[API_KEY_SK_1]]`);
+    expect(messages[0].content).toBe(`Email ${email} Key [REDACTED_API_KEY_SK]`);
     expect(
       (messages[1].tool_calls as Array<{ function: { arguments: string } }>)[0].function.arguments,
-    ).toBe(`{"email":"${email}","key":"[[API_KEY_SK_1]]"}`);
+    ).toBe(`{"email":"${email}","key":"[REDACTED_API_KEY_SK]"}`);
     expect(JSON.stringify(upstreamBody)).not.toContain(secret);
   });
 });

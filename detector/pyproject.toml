@@ -6,22 +6,27 @@ build-backend = "setuptools.build_meta"
 name = "pasteguard-detector"
 version = "0.1.0"
 description = "/analyze PII detector with deterministic checks and a semantic backend."
-requires-python = ">=3.11"
+requires-python = ">=3.11,<3.15"
 license = { text = "Apache-2.0" }
 dependencies = [
     "fastapi>=0.110",
     "uvicorn>=0.29",
     "pydantic>=2",
-    "gliner>=0.2.30,<0.3",
-    "huggingface-hub>=1,<2",
-    "torch>=2.6",
-    "transformers[sentencepiece]>=5.10.0,<5.23",
+    "onnxruntime>=1.19",
+    "tokenizers>=0.20",
+    "numpy>=1.26",
     "python-stdnum>=1.20",
     "phonenumbers>=8.13",
 ]
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "httpx>=0.27", "ruff>=0.6", "pyright>=1.1"]
+gliner = [
+    "gliner>=0.2.30,<0.3",
+    "huggingface-hub>=1,<2",
+    "torch>=2.6",
+    "transformers[sentencepiece]>=5.10.0,<5.23",
+]
 
 [dependency-groups]
 # Installed only in the Docker image, where supervisord runs the proxy and the detector.
@@ -58,6 +63,12 @@ line-length = 100
 
 [tool.ruff.lint]
 select = ["F", "E", "W", "I", "UP", "B", "SIM", "RUF"]
+
+[tool.ruff.lint.per-file-ignores]
+# Chinese-language regexes and test fixtures intentionally use fullwidth Chinese punctuation.
+"detector/astrlink_layer.py" = ["RUF001"]
+"detector/cn_enterprise.py" = ["RUF001"]
+"tests/test_cn_enterprise_and_astrlink.py" = ["RUF001"]
 
 [tool.pyright]
 include = ["detector"]

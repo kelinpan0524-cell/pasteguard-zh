@@ -7,6 +7,7 @@ from fastapi import FastAPI
 from pydantic import BaseModel
 
 from .deterministic import detect_deterministic
+from .entities import STRICT_PRICE, STRICT_PROFIT
 from .merge import merge
 from .semantic_backend import backend_info, detect_semantic, load_semantic_backend
 
@@ -28,6 +29,7 @@ class AnalyzeRequest(BaseModel):
     phone_regions: list[str] | None = None
     entities: list[str] | None = None
     score_threshold: float = 0.0
+    strict_all_prices: bool = False
 
 
 class Entity(BaseModel):
@@ -55,9 +57,19 @@ def health() -> dict[str, str]:
 
 @app.post("/analyze", response_model=list[Entity])
 def analyze(req: AnalyzeRequest) -> list[Entity]:
-    deterministic = detect_deterministic(req.text, req.phone_regions, req.entities)
+    effective_entities = list(req.entities) if req.entities else None
+    if effective_entities is not None and req.strict_all_prices:
+        for extra in (STRICT_PRICE, STRICT_PROFIT):
+            if extra not in effective_entities:
+                effective_entities.append(extra)
+    deterministic = detect_deterministic(
+        req.text,
+        req.phone_regions,
+        effective_entities,
+        strict_all_prices=req.strict_all_prices,
+    )
     semantic = detect_semantic(req.text, req.score_threshold)
-    spans = merge(deterministic, semantic, req.entities, 0.0)
+    spans = merge(deterministic, semantic, effective_entities, 0.0)
     to_u16 = _utf16_mapper(req.text)
     return [
         Entity(
