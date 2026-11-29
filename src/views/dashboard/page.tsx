@@ -2,11 +2,11 @@ import type { FC } from "hono/jsx";
 
 const DashboardPage: FC = () => {
 	return (
-		<html lang="en">
+		<html lang="zh-CN">
 			<head>
 				<meta charset="UTF-8" />
 				<meta name="viewport" content="width=device-width, initial-scale=1.0" />
-				<title>PasteGuard Dashboard</title>
+				<title>PasteGuard-ZH 脱敏引擎看板</title>
 				<link rel="icon" type="image/svg+xml" href="/favicon.svg" />
 				<link rel="stylesheet" href="/dashboard/tailwind.css" />
 				<style
@@ -51,7 +51,7 @@ const DashboardPage: FC = () => {
 								--color-code-muted: #a8a29e;
 
 								/* Typography */
-								--font-sans: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+								--font-sans: system-ui, -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif;
 								--font-mono: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, monospace;
 								--tracking-tight: -0.02em;
 
@@ -195,6 +195,12 @@ const DashboardPage: FC = () => {
 								border-color: #d3ab8c; /* fallback for browsers without color-mix */
 								border-color: color-mix(in srgb, var(--color-accent) 40%, var(--color-border));
 							}
+
+							@media (max-width: 960px) {
+								#stats-grid {
+									grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+								}
+							}
 						`,
 					}}
 				/>
@@ -202,6 +208,7 @@ const DashboardPage: FC = () => {
 			<body class="bg-page text-text-primary min-h-screen font-sans antialiased leading-relaxed">
 				<div class="max-w-[1320px] mx-auto p-8 px-6">
 					<Header />
+					<div id="stats-error" class="hidden" role="alert" />
 					<StatsGrid />
 					<Charts />
 					<LogsSection />
@@ -213,7 +220,7 @@ const DashboardPage: FC = () => {
 };
 
 const Header: FC = () => (
-	<header class="flex justify-between items-center mb-10">
+	<header class="flex justify-between items-center mb-10 gap-3 flex-wrap">
 		<div class="flex items-center gap-3">
 			<svg class="w-9 h-9" viewBox="0 0 64 64" fill="none" xmlns="http://www.w3.org/2000/svg">
 				<path d="M32 6C20 6 12 12 12 12v20c0 12 8 22 20 26 12-4 20-14 20-26V12s-8-6-20-6z" stroke="var(--color-accent)" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
@@ -222,10 +229,19 @@ const Header: FC = () => (
 				<rect x="22" y="40" width="17" height="4" rx="2" fill="var(--color-accent)" opacity="0.3"/>
 			</svg>
 			<div class="text-xl font-bold text-text-primary" style="letter-spacing: var(--tracking-tight)">
-				Paste<span class="text-accent">Guard</span>
+				Paste<span class="text-accent">Guard-ZH</span>
 			</div>
 		</div>
-		<div class="flex items-center gap-4">
+		<div class="flex items-center gap-3">
+			<button
+				type="button"
+				id="lang-toggle"
+				onclick="toggleLang()"
+				class="px-2.5 py-1 bg-surface border border-border rounded-md font-mono text-xs text-text-secondary cursor-pointer hover:bg-elevated transition-colors shadow-sm"
+				title="切换中文 / English"
+			>
+				EN
+			</button>
 			<span
 				id="mode-badge"
 				class="inline-flex items-center px-3 py-1.5 rounded-md font-mono text-[0.7rem] font-medium tracking-wide uppercase bg-elevated text-text-muted"
@@ -233,8 +249,8 @@ const Header: FC = () => (
 				—
 			</span>
 			<div class="flex items-center gap-2 px-3 py-1.5 bg-surface border border-border rounded-full text-xs text-text-secondary shadow-sm">
-				<div class="w-[7px] h-[7px] bg-success rounded-full animate-pulse-dot" />
-				<span>Live</span>
+				<div id="live-dot" class="w-[7px] h-[7px] bg-success rounded-full animate-pulse-dot" />
+				<span id="live-text" data-i18n="live">实时监控</span>
 			</div>
 		</div>
 	</header>
@@ -245,28 +261,30 @@ const StatsGrid: FC = () => (
 		id="stats-grid"
 		class="grid grid-cols-6 gap-4 mb-8 [&[data-mode='route']]:grid-cols-8"
 	>
-		<StatCard label="Total Requests" valueId="total-requests" />
+		<StatCard label="请求总数" labelI18n="totalRequests" valueId="total-requests" />
 		<StatCard
 			id="pii-card"
-			label="Routed Local"
+			label="已脱敏请求"
 			labelId="pii-label"
 			valueId="pii-requests"
 			accent="accent"
 		/>
-		<StatCard label="API Requests" valueId="api-requests" accent="accent" />
-		<StatCard label="Extension" valueId="browser-extension-requests" accent="teal" />
-		<StatCard label="Avg PII Scan" valueId="avg-scan" accent="teal" />
-		<StatCard label="Requests/Hour" valueId="requests-hour" />
+		<StatCard label="API 接口" labelI18n="apiRequests" valueId="api-requests" accent="accent" />
+		<StatCard label="浏览器扩展" labelI18n="extension" valueId="browser-extension-requests" accent="teal" />
+		<StatCard label="平均扫描耗时" labelI18n="avgScan" valueId="avg-scan" accent="teal" />
+		<StatCard label="近 1 小时请求" labelI18n="requestsHour" valueId="requests-hour" />
 		<StatCard
 			id="proxy-card"
-			label="Proxy"
+			label="云端代理"
+			labelI18n="proxy"
 			valueId="proxy-requests"
 			accent="info"
 			routeOnly
 		/>
 		<StatCard
 			id="local-card"
-			label="Local"
+			label="本地模型"
+			labelI18n="local"
 			valueId="local-requests"
 			accent="success"
 			routeOnly
@@ -278,10 +296,11 @@ const StatCard: FC<{
 	id?: string;
 	label: string;
 	labelId?: string;
+	labelI18n?: string;
 	valueId: string;
 	accent?: "accent" | "info" | "success" | "teal";
 	routeOnly?: boolean;
-}> = ({ id, label, labelId, valueId, accent, routeOnly }) => {
+}> = ({ id, label, labelId, labelI18n, valueId, accent, routeOnly }) => {
 	const accentClass = accent
 		? {
 				accent: "text-accent",
@@ -298,6 +317,7 @@ const StatCard: FC<{
 		>
 			<div
 				id={labelId}
+				data-i18n={labelI18n}
 				class="text-[0.7rem] font-medium uppercase tracking-widest text-text-muted mb-2"
 			>
 				{label}
@@ -314,13 +334,16 @@ const StatCard: FC<{
 };
 
 const Charts: FC = () => (
-	<div class="grid grid-cols-1 gap-4 mb-8 [&[data-mode='route']]:grid-cols-2">
+	<div id="charts-grid" class="grid grid-cols-1 gap-4 mb-8 [&[data-mode='route']]:grid-cols-2">
 		<div
 			id="provider-chart"
 			class="route-only bg-surface border border-border-subtle rounded-xl p-6 shadow-sm animate-fade-in"
 		>
-			<div class="text-[0.8rem] font-semibold text-text-secondary mb-5 uppercase tracking-wide">
-				Provider Distribution
+			<div
+				data-i18n="providerDistribution"
+				class="text-[0.8rem] font-semibold text-text-secondary mb-5 uppercase tracking-wide"
+			>
+				通道分布
 			</div>
 			<div
 				id="provider-split"
@@ -336,11 +359,11 @@ const Charts: FC = () => (
 			<div class="flex gap-6 mt-4">
 				<div class="flex items-center gap-2 text-xs text-text-secondary">
 					<div class="w-2.5 h-2.5 rounded-sm bg-info" />
-					<span>Upstream</span>
+					<span data-i18n="upstream">上游云端</span>
 				</div>
 				<div class="flex items-center gap-2 text-xs text-text-secondary">
 					<div class="w-2.5 h-2.5 rounded-sm bg-success" />
-					<span>Local</span>
+					<span data-i18n="local">本地模型</span>
 				</div>
 			</div>
 		</div>
@@ -348,8 +371,11 @@ const Charts: FC = () => (
 			id="entity-chart-card"
 			class="bg-surface border border-border-subtle rounded-xl p-6 shadow-sm animate-fade-in"
 		>
-			<div class="text-[0.8rem] font-semibold text-text-secondary mb-5 uppercase tracking-wide">
-				Entity Types Detected
+			<div
+				data-i18n="entityTypesDetected"
+				class="text-[0.8rem] font-semibold text-text-secondary mb-5 uppercase tracking-wide"
+			>
+				敏感类型命中分布
 			</div>
 			<div id="entity-chart" class="flex flex-col gap-2.5">
 				<div class="flex flex-col items-center py-10 gap-3">
@@ -358,7 +384,7 @@ const Charts: FC = () => (
 						<div class="loader-bar" style="animation: none" />
 						<div class="loader-bar" style="animation: none" />
 					</div>
-					<div class="text-sm text-text-muted">No PII detected yet</div>
+					<div data-i18n="noPiiYet" class="text-sm text-text-muted">暂未检测到敏感信息</div>
 				</div>
 			</div>
 		</div>
@@ -367,34 +393,37 @@ const Charts: FC = () => (
 
 const LogsSection: FC = () => (
 	<>
-		<div class="text-[0.8rem] font-semibold text-text-secondary mb-4 uppercase tracking-wide">
-			Recent Requests
+		<div
+			data-i18n="recentRequests"
+			class="text-[0.8rem] font-semibold text-text-secondary mb-4 uppercase tracking-wide"
+		>
+			最近请求记录
 		</div>
 		<div class="bg-surface border border-border-subtle rounded-xl shadow-sm overflow-hidden animate-fade-in">
 			<div class="overflow-x-auto">
 				<table class="w-full min-w-[700px] border-collapse">
 					<thead>
 						<tr>
-							<th class="bg-elevated font-mono text-[0.65rem] font-medium uppercase tracking-widest text-text-muted px-4 py-3.5 text-left border-b border-border sticky top-0">
-								Time
+							<th data-i18n="colTime" class="bg-elevated font-mono text-[0.65rem] font-medium uppercase tracking-widest text-text-muted px-4 py-3.5 text-left border-b border-border sticky top-0">
+								时间
 							</th>
-							<th class="bg-elevated font-mono text-[0.65rem] font-medium uppercase tracking-widest text-text-muted px-4 py-3.5 text-left border-b border-border sticky top-0">
-								Source
+							<th data-i18n="colSource" class="bg-elevated font-mono text-[0.65rem] font-medium uppercase tracking-widest text-text-muted px-4 py-3.5 text-left border-b border-border sticky top-0">
+								来源
 							</th>
-							<th class="bg-elevated font-mono text-[0.65rem] font-medium uppercase tracking-widest text-text-muted px-4 py-3.5 text-left border-b border-border sticky top-0">
-								Status
+							<th data-i18n="colStatus" class="bg-elevated font-mono text-[0.65rem] font-medium uppercase tracking-widest text-text-muted px-4 py-3.5 text-left border-b border-border sticky top-0">
+								状态
 							</th>
-							<th class="bg-elevated font-mono text-[0.65rem] font-medium uppercase tracking-widest text-text-muted px-4 py-3.5 text-left border-b border-border sticky top-0">
-								Model
+							<th data-i18n="colModel" class="bg-elevated font-mono text-[0.65rem] font-medium uppercase tracking-widest text-text-muted px-4 py-3.5 text-left border-b border-border sticky top-0">
+								模型
 							</th>
-							<th class="bg-elevated font-mono text-[0.65rem] font-medium uppercase tracking-widest text-text-muted px-4 py-3.5 text-left border-b border-border sticky top-0">
-								PII Entities
+							<th data-i18n="colPii" class="bg-elevated font-mono text-[0.65rem] font-medium uppercase tracking-widest text-text-muted px-4 py-3.5 text-left border-b border-border sticky top-0">
+								命中敏感类型
 							</th>
-							<th class="bg-elevated font-mono text-[0.65rem] font-medium uppercase tracking-widest text-text-muted px-4 py-3.5 text-left border-b border-border sticky top-0">
-								Secrets
+							<th data-i18n="colSecrets" class="bg-elevated font-mono text-[0.65rem] font-medium uppercase tracking-widest text-text-muted px-4 py-3.5 text-left border-b border-border sticky top-0">
+								密钥检测
 							</th>
-							<th class="bg-elevated font-mono text-[0.65rem] font-medium uppercase tracking-widest text-text-muted px-4 py-3.5 text-left border-b border-border sticky top-0">
-								Scan Time
+							<th data-i18n="colScanTime" class="bg-elevated font-mono text-[0.65rem] font-medium uppercase tracking-widest text-text-muted px-4 py-3.5 text-left border-b border-border sticky top-0">
+								扫描耗时
 							</th>
 						</tr>
 					</thead>
@@ -407,7 +436,7 @@ const LogsSection: FC = () => (
 										<div class="loader-bar" />
 										<div class="loader-bar" />
 									</div>
-									<span class="text-text-muted text-sm">Loading requests...</span>
+									<span data-i18n="loadingRequests" class="text-text-muted text-sm">正在加载请求记录…</span>
 								</div>
 							</td>
 						</tr>
@@ -423,69 +452,304 @@ const ClientScript: FC = () => (
 		// biome-ignore lint/security/noDangerouslySetInnerHtml: Client-side JS
 		dangerouslySetInnerHTML={{
 			__html: `
+const I18N = {
+  zh: {
+    pageTitle: 'PasteGuard-ZH 脱敏引擎看板',
+    toggleBtn: 'EN',
+    live: '实时监控',
+    liveError: '连接异常',
+    modeMask: '脱敏模式 (MASK)',
+    modeRoute: '路由模式 (ROUTE)',
+    totalRequests: '请求总数',
+    masked: '已脱敏请求',
+    routedLocal: '本地路由',
+    apiRequests: 'API 接口',
+    extension: '浏览器扩展',
+    avgScan: '平均扫描耗时',
+    requestsHour: '近 1 小时请求',
+    proxy: '云端代理',
+    local: '本地模型',
+    upstream: '上游云端',
+    providerDistribution: '通道分布',
+    entityTypesDetected: '敏感类型命中分布',
+    noPiiYet: '暂未检测到敏感信息',
+    recentRequests: '最近请求记录',
+    colTime: '时间',
+    colSource: '来源',
+    colStatus: '状态',
+    colModel: '模型',
+    colPii: '命中敏感类型',
+    colSecrets: '密钥检测',
+    colScanTime: '扫描耗时',
+    loadingRequests: '正在加载请求记录…',
+    noRequestsYet: '暂无请求记录',
+    loadStatsFailed: '统计指标加载失败，等待重试（HTTP ',
+    loadLogsFailed: '日志加载失败，等待重试（HTTP ',
+    statusOk: '正常',
+    browserExtension: '浏览器扩展',
+    secretDetected: '已检测',
+    noPiiInRequest: '本次请求未检测到敏感信息或密钥',
+    maskedContentNotLogged: '已关闭脱敏正文留存（仅记录脱敏类别与统计指标）',
+    noEntitiesDetected: '未检测到敏感实体',
+    instanceOne: '次',
+    instanceMany: '次',
+  },
+  en: {
+    pageTitle: 'PasteGuard-ZH Dashboard',
+    toggleBtn: '中文',
+    live: 'Live',
+    liveError: 'Offline',
+    modeMask: 'MASK',
+    modeRoute: 'ROUTE',
+    totalRequests: 'Total Requests',
+    masked: 'Masked',
+    routedLocal: 'Routed Local',
+    apiRequests: 'API Requests',
+    extension: 'Extension',
+    avgScan: 'Avg PII Scan',
+    requestsHour: 'Requests/Hour',
+    proxy: 'Proxy',
+    local: 'Local',
+    upstream: 'Upstream',
+    providerDistribution: 'Provider Distribution',
+    entityTypesDetected: 'Entity Types Detected',
+    noPiiYet: 'No PII detected yet',
+    recentRequests: 'Recent Requests',
+    colTime: 'Time',
+    colSource: 'Source',
+    colStatus: 'Status',
+    colModel: 'Model',
+    colPii: 'PII Entities',
+    colSecrets: 'Secrets',
+    colScanTime: 'Scan Time',
+    loadingRequests: 'Loading requests...',
+    noRequestsYet: 'No requests yet',
+    loadStatsFailed: 'Failed to load stats (HTTP ',
+    loadLogsFailed: 'Failed to load logs (HTTP ',
+    statusOk: 'OK',
+    browserExtension: 'Browser Extension',
+    secretDetected: 'DETECTED',
+    noPiiInRequest: 'No PII or secrets detected in this request',
+    maskedContentNotLogged: 'Masked content not logged',
+    noEntitiesDetected: 'No entities detected',
+    instanceOne: 'instance',
+    instanceMany: 'instances',
+  },
+};
+
+const ENTITY_LABELS_ZH = {
+  PERSON: '个人姓名',
+  LOCATION: '地点/地址',
+  EMAIL_ADDRESS: '电子邮箱',
+  PHONE_NUMBER: '手机/电话',
+  CREDIT_CARD: '银行卡号',
+  IBAN_CODE: '国际银行账号',
+  IP_ADDRESS: 'IP 地址',
+  VAT_CODE: 'VAT 税号',
+  CN_RESIDENT_ID: '身份证号',
+  CN_USCC: '18 位统一信用代码',
+  BANK_ACCOUNT: '对公/银行账号',
+  COST_FLOOR: 'BOM成本/进价/底价',
+  SALARY: '员工薪资/奖金',
+  COMMON_SECRET: '通用密钥/口令',
+  UNLISTED_ORG: '未收录企业全称',
+  STORE_NAME: '电商店铺名',
+  CN_LANDLINE: '固定电话/传真',
+  CN_ADDRESS: '中文详细厂址/地址',
+  STRICT_PRICE: '公开售价/单据金额',
+  STRICT_PROFIT: '毛利率/经营比率',
+  CUSTOMER_NAME: '客户名称(词表)',
+  SUPPLIER_NAME: '供应商名称(词表)',
+  ORG_NAME: '组织名称(词表)',
+  PERSON_NAME: '人员姓名(词表)',
+  PROJECT_NAME: '项目名称(词表)',
+  CUSTOMER_ID: '客户编码(词表)',
+  OPENSSH_PRIVATE_KEY: 'OpenSSH 私钥',
+  PEM_PRIVATE_KEY: 'PEM 私钥',
+  API_KEY_SK: 'API Secret Key',
+  API_KEY_AWS: 'AWS 访问密钥',
+  API_KEY_GITHUB: 'GitHub Token',
+  JWT_TOKEN: 'JWT 令牌',
+  BEARER_TOKEN: 'Bearer 凭据',
+  ENV_PASSWORD: '环境变量密码',
+  ENV_SECRET: '环境变量密钥',
+  CONNECTION_STRING: '数据库连接串',
+};
+
+function readStoredLang() {
+  try {
+    const v = localStorage.getItem('pasteguard_dash_lang');
+    return v === 'en' ? 'en' : 'zh';
+  } catch {
+    return 'zh';
+  }
+}
+
+function saveStoredLang(lang) {
+  try {
+    localStorage.setItem('pasteguard_dash_lang', lang);
+  } catch {
+    // Ignore storage errors inside restricted iframes
+  }
+}
+
+let currentLang = readStoredLang();
 let currentMode = null;
 let expandedRowId = null;
+let lastStats = null;
+let lastLogs = null;
+let statsLoadErrorStatus = null;
+let logsLoadErrorStatus = null;
+
+function t(key) {
+  return (I18N[currentLang] && I18N[currentLang][key]) || I18N.zh[key] || key;
+}
+
+function formatEntityLabel(code) {
+  const raw = String(code || '').trim();
+  if (!raw) return '';
+  if (currentLang === 'zh' && ENTITY_LABELS_ZH[raw]) {
+    return ENTITY_LABELS_ZH[raw];
+  }
+  return raw;
+}
+
+function setLiveStatus(ok) {
+  const dot = document.getElementById('live-dot');
+  const textEl = document.getElementById('live-text');
+  if (dot) {
+    dot.className = ok
+      ? 'w-[7px] h-[7px] bg-success rounded-full animate-pulse-dot'
+      : 'w-[7px] h-[7px] bg-error rounded-full';
+  }
+  if (textEl) {
+    textEl.setAttribute('data-i18n', ok ? 'live' : 'liveError');
+    textEl.textContent = ok ? t('live') : t('liveError');
+  }
+}
+
+function applyStaticLang() {
+  document.documentElement.lang = currentLang === 'zh' ? 'zh-CN' : 'en';
+  document.title = t('pageTitle');
+  const toggleBtn = document.getElementById('lang-toggle');
+  if (toggleBtn) toggleBtn.textContent = t('toggleBtn');
+  document.querySelectorAll('[data-i18n]').forEach(el => {
+    const key = el.getAttribute('data-i18n');
+    if (key) el.textContent = t(key);
+  });
+}
+
+function toggleLang() {
+  currentLang = currentLang === 'zh' ? 'en' : 'zh';
+  saveStoredLang(currentLang);
+  applyStaticLang();
+  if (statsLoadErrorStatus !== null) {
+    renderStatsError(statsLoadErrorStatus);
+  }
+  if (lastStats) renderStats(lastStats);
+  if (logsLoadErrorStatus !== null) {
+    renderLogsError(logsLoadErrorStatus);
+  } else if (lastLogs) {
+    renderLogs(lastLogs);
+  }
+}
+window.toggleLang = toggleLang;
+
+function renderStats(data) {
+  if (currentMode !== data.mode) {
+    currentMode = data.mode;
+    document.body.dataset.mode = data.mode;
+    const statsGrid = document.getElementById('stats-grid');
+    if (statsGrid) statsGrid.dataset.mode = data.mode;
+    const chartsGrid = document.getElementById('charts-grid');
+    if (chartsGrid) chartsGrid.dataset.mode = data.mode;
+  }
+
+  document.getElementById('total-requests').textContent = data.total_requests.toLocaleString();
+  document.getElementById('api-requests').textContent = data.api_requests.toLocaleString();
+  document.getElementById('browser-extension-requests').textContent = (data.browser_extension_requests || 0).toLocaleString();
+  document.getElementById('avg-scan').textContent = data.avg_scan_time_ms + 'ms';
+  document.getElementById('requests-hour').textContent = data.requests_last_hour.toLocaleString();
+
+  const modeBadge = document.getElementById('mode-badge');
+  modeBadge.textContent = data.mode === 'route' ? t('modeRoute') : t('modeMask');
+  modeBadge.className = data.mode === 'route'
+    ? 'inline-flex items-center px-3 py-1.5 rounded-md font-mono text-[0.7rem] font-medium tracking-wide uppercase bg-success/10 text-success border border-success/20'
+    : 'inline-flex items-center px-3 py-1.5 rounded-md font-mono text-[0.7rem] font-medium tracking-wide uppercase bg-accent/10 text-accent border border-accent/20';
+
+  const piiLabel = document.getElementById('pii-label');
+  if (data.mode === 'mask') {
+    piiLabel.textContent = t('masked');
+    document.getElementById('pii-requests').textContent = data.pii_requests.toLocaleString() + ' (' + data.pii_percentage + '%)';
+  } else {
+    piiLabel.textContent = t('routedLocal');
+    document.getElementById('pii-requests').textContent = data.local_requests.toLocaleString();
+  }
+
+  if (data.mode === 'route') {
+    document.getElementById('proxy-requests').textContent = data.proxy_requests.toLocaleString();
+    document.getElementById('local-requests').textContent = data.local_requests.toLocaleString();
+
+    const total = data.proxy_requests + data.local_requests;
+    const proxyPct = total > 0 ? Math.round((data.proxy_requests / total) * 100) : 50;
+    const localPct = 100 - proxyPct;
+
+    document.getElementById('provider-split').innerHTML =
+      '<div class="flex items-center justify-center font-mono text-[0.7rem] font-medium text-white bg-info min-w-[48px] transition-all" style="width:' + Math.max(proxyPct, 10) + '%">' + proxyPct + '%</div>' +
+      '<div class="flex items-center justify-center font-mono text-[0.7rem] font-medium text-white bg-success min-w-[48px] transition-all" style="width:' + Math.max(localPct, 10) + '%">' + localPct + '%</div>';
+  }
+
+  const chartEl = document.getElementById('entity-chart');
+  if (data.entity_breakdown && data.entity_breakdown.length > 0) {
+    const maxCount = Math.max(...data.entity_breakdown.map(e => e.count));
+    chartEl.innerHTML = data.entity_breakdown.slice(0, 6).map(e => {
+      const raw = escapeHtml(e.entity);
+      const lbl = escapeHtml(formatEntityLabel(e.entity));
+      return '<div class="grid grid-cols-[136px_1fr_44px] items-center gap-3">' +
+        '<div class="text-xs text-text-secondary truncate" title="' + raw + '">' + lbl + '</div>' +
+        '<div class="h-1.5 bg-elevated rounded-sm overflow-hidden">' +
+          '<div class="h-full bg-accent rounded-sm transition-all" style="width:' + ((e.count / maxCount) * 100) + '%"></div>' +
+        '</div>' +
+        '<div class="font-mono text-[0.7rem] font-medium text-right text-text-primary">' + Number(e.count || 0).toLocaleString() + '</div>' +
+      '</div>';
+    }).join('');
+  } else {
+    chartEl.innerHTML = '<div class="flex flex-col items-center py-10 gap-3"><div class="loader-bars" style="opacity:0.3"><div class="loader-bar" style="animation:none"></div><div class="loader-bar" style="animation:none"></div><div class="loader-bar" style="animation:none"></div></div><div class="text-sm text-text-muted">' + escapeHtml(t('noPiiYet')) + '</div></div>';
+  }
+}
+
+function renderStatsError(statusCode) {
+  const el = document.getElementById('stats-error');
+  if (!el) return;
+  if (statusCode === null) {
+    el.className = 'hidden';
+    el.textContent = '';
+    return;
+  }
+  const suffix = statusCode ? statusCode + ')' : 'ERR)';
+  el.className = 'mb-4 px-4 py-3 rounded-lg bg-error/10 border border-error/20 text-error text-xs font-medium animate-slide-down';
+  el.textContent = t('loadStatsFailed') + suffix;
+}
 
 async function fetchStats() {
   try {
     const res = await fetch('/dashboard/api/stats');
+    if (!res.ok) {
+      statsLoadErrorStatus = res.status;
+      setLiveStatus(false);
+      renderStatsError(res.status);
+      return;
+    }
     const data = await res.json();
-
-    if (currentMode !== data.mode) {
-      currentMode = data.mode;
-      document.body.dataset.mode = data.mode;
-    }
-
-    document.getElementById('total-requests').textContent = data.total_requests.toLocaleString();
-    document.getElementById('api-requests').textContent = data.api_requests.toLocaleString();
-    document.getElementById('browser-extension-requests').textContent = (data.browser_extension_requests || 0).toLocaleString();
-    document.getElementById('avg-scan').textContent = data.avg_scan_time_ms + 'ms';
-    document.getElementById('requests-hour').textContent = data.requests_last_hour.toLocaleString();
-
-    const modeBadge = document.getElementById('mode-badge');
-    modeBadge.textContent = data.mode.toUpperCase();
-    modeBadge.className = data.mode === 'route'
-      ? 'inline-flex items-center px-3 py-1.5 rounded-md font-mono text-[0.7rem] font-medium tracking-wide uppercase bg-success/10 text-success border border-success/20'
-      : 'inline-flex items-center px-3 py-1.5 rounded-md font-mono text-[0.7rem] font-medium tracking-wide uppercase bg-accent/10 text-accent border border-accent/20';
-
-    const piiLabel = document.getElementById('pii-label');
-    if (data.mode === 'mask') {
-      piiLabel.textContent = 'Masked';
-      document.getElementById('pii-requests').textContent = data.pii_requests.toLocaleString() + ' (' + data.pii_percentage + '%)';
-    } else {
-      piiLabel.textContent = 'Routed Local';
-      document.getElementById('pii-requests').textContent = data.local_requests.toLocaleString();
-    }
-
-    if (data.mode === 'route') {
-      document.getElementById('proxy-requests').textContent = data.proxy_requests.toLocaleString();
-      document.getElementById('local-requests').textContent = data.local_requests.toLocaleString();
-
-      const total = data.proxy_requests + data.local_requests;
-      const proxyPct = total > 0 ? Math.round((data.proxy_requests / total) * 100) : 50;
-      const localPct = 100 - proxyPct;
-
-      document.getElementById('provider-split').innerHTML =
-        '<div class="flex items-center justify-center font-mono text-[0.7rem] font-medium text-white bg-info min-w-[48px] transition-all" style="width:' + Math.max(proxyPct, 10) + '%">' + proxyPct + '%</div>' +
-        '<div class="flex items-center justify-center font-mono text-[0.7rem] font-medium text-white bg-success min-w-[48px] transition-all" style="width:' + Math.max(localPct, 10) + '%">' + localPct + '%</div>';
-    }
-
-    const chartEl = document.getElementById('entity-chart');
-    if (data.entity_breakdown && data.entity_breakdown.length > 0) {
-      const maxCount = Math.max(...data.entity_breakdown.map(e => e.count));
-      chartEl.innerHTML = data.entity_breakdown.slice(0, 6).map(e =>
-        '<div class="grid grid-cols-[100px_1fr_40px] items-center gap-3">' +
-          '<div class="font-mono text-[0.65rem] text-text-secondary truncate">' + e.entity + '</div>' +
-          '<div class="h-1.5 bg-elevated rounded-sm overflow-hidden">' +
-            '<div class="h-full bg-accent rounded-sm transition-all" style="width:' + ((e.count / maxCount) * 100) + '%"></div>' +
-          '</div>' +
-          '<div class="font-mono text-[0.7rem] font-medium text-right text-text-primary">' + e.count + '</div>' +
-        '</div>'
-      ).join('');
-    } else {
-      chartEl.innerHTML = '<div class="flex flex-col items-center py-10 gap-3"><div class="loader-bars" style="opacity:0.3"><div class="loader-bar" style="animation:none"></div><div class="loader-bar" style="animation:none"></div><div class="loader-bar" style="animation:none"></div></div><div class="text-sm text-text-muted">No PII detected yet</div></div>';
-    }
+    statsLoadErrorStatus = null;
+    renderStatsError(null);
+    lastStats = data;
+    setLiveStatus(logsLoadErrorStatus === null);
+    renderStats(data);
   } catch (err) {
+    statsLoadErrorStatus = 0;
+    setLiveStatus(false);
+    renderStatsError(0);
     console.error('Failed to fetch stats:', err);
   }
 }
@@ -526,30 +790,28 @@ function toggleRow(logId) {
   }
 }
 
-function formatMaskedPreview(maskedContent, entities) {
+function formatMaskedPreview(maskedContent, entities, secretsDetected) {
   if (maskedContent) {
-    return maskedContent
-      .replace(/&/g, '&amp;')
-      .replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;')
-      .replace(/\\[\\[([A-Z_]+_\\d+)\\]\\]/g, '<span class="bg-accent-bg text-accent px-1 py-0.5 rounded-sm font-medium">[[$1]]</span>');
+    return escapeHtml(maskedContent)
+      .replace(/\\[\\[([A-Za-z0-9_]+_[0-9a-zA-Z]+)\\]\\]/g, '<span class="bg-accent-bg text-accent px-1 py-0.5 rounded-sm font-medium">[[$1]]</span>')
+      .replace(/\\[REDACTED_([A-Za-z0-9_]+)\\]/g, '<span class="bg-error/10 text-error px-1 py-0.5 rounded-sm font-medium">[REDACTED_$1]</span>');
   }
-  if (!entities || entities.length === 0) {
-    return '<span class="text-text-muted">No PII detected in this request</span>';
+  if ((!entities || entities.length === 0) && !secretsDetected) {
+    return '<span class="text-text-muted">' + escapeHtml(t('noPiiInRequest')) + '</span>';
   }
-  return '<span class="text-text-muted">Masked content not logged</span>';
+  return '<span class="text-text-muted">' + escapeHtml(t('maskedContentNotLogged')) + '</span>';
 }
 
 function renderEntityList(entities) {
   if (!entities || entities.length === 0) {
-    return '<div class="text-sm text-text-muted p-3 bg-surface border border-dashed border-border rounded-lg text-center">No entities detected</div>';
+    return '<div class="text-sm text-text-muted p-3 bg-surface border border-dashed border-border rounded-lg text-center">' + escapeHtml(t('noEntitiesDetected')) + '</div>';
   }
   const counts = {};
   for (const e of entities) counts[e] = (counts[e] || 0) + 1;
   return '<div class="flex flex-col gap-1.5">' + Object.entries(counts).map(([type, count]) =>
     '<div class="flex items-center gap-2.5 text-xs p-2 px-3 bg-surface border border-border-subtle rounded-md">' +
-      '<span class="font-mono text-[0.65rem] font-medium px-1.5 py-0.5 bg-accent/10 text-accent rounded-sm">' + type + '</span>' +
-      '<span class="font-mono text-[0.7rem] text-text-primary flex-1">' + count + ' ' + (count === 1 ? 'instance' : 'instances') + '</span>' +
+      '<span class="font-mono text-[0.65rem] font-medium px-1.5 py-0.5 bg-accent/10 text-accent rounded-sm" title="' + escapeHtml(type) + '">' + escapeHtml(formatEntityLabel(type)) + '</span>' +
+      '<span class="font-mono text-[0.7rem] text-text-primary flex-1">' + count + ' ' + escapeHtml(count === 1 ? t('instanceOne') : t('instanceMany')) + '</span>' +
     '</div>'
   ).join('') + '</div>';
 }
@@ -564,7 +826,13 @@ function escapeHtml(value) {
 }
 
 function formatSourceLabel(source) {
-  return source === 'browser_extension' ? 'Browser Extension' : source.toUpperCase();
+  return source === 'browser_extension' ? t('browserExtension') : String(source || '').toUpperCase();
+}
+
+function formatLogTime(ts) {
+  const d = new Date(ts);
+  if (Number.isNaN(d.getTime())) return escapeHtml(ts || '—');
+  return d.toLocaleTimeString(currentLang === 'zh' ? 'zh-CN' : 'en-US');
 }
 
 function sourceBadgeClass(source) {
@@ -576,73 +844,97 @@ function sourceBadgeClass(source) {
   return 'bg-accent/10 text-accent';
 }
 
+function renderLogsError(statusCode) {
+  const tbody = document.getElementById('logs-body');
+  if (!tbody) return;
+  const suffix = statusCode ? statusCode + ')' : 'ERR)';
+  tbody.innerHTML = '<tr><td colspan="7"><div class="text-center py-10 text-error"><div class="text-sm font-medium">' + escapeHtml(t('loadLogsFailed') + suffix) + '</div></div></td></tr>';
+}
+
+function renderLogs(data) {
+  const tbody = document.getElementById('logs-body');
+
+  if (!data.logs || data.logs.length === 0) {
+    tbody.innerHTML = '<tr><td colspan="7"><div class="text-center py-10 text-text-muted"><div class="text-2xl mb-3 opacity-40">📋</div><div class="text-sm">' + escapeHtml(t('noRequestsYet')) + '</div></div></td></tr>';
+    return;
+  }
+
+  tbody.innerHTML = data.logs.map((log, index) => {
+    const time = formatLogTime(log.timestamp);
+    const entities = log.entities ? log.entities.split(',').map(e => e.trim()).filter(Boolean) : [];
+    const secretsTypes = log.secrets_types ? log.secrets_types.split(',').map(s => s.trim()).filter(Boolean) : [];
+    const secretsDetected = log.secrets_detected === 1;
+    const isError = log.status_code && log.status_code >= 400;
+    const source = log.source;
+    const logId = Number.isFinite(Number(log.id)) ? Number(log.id) : index;
+    const isExpanded = expandedRowId === logId;
+
+    const statusBadge = isError
+      ? '<span class="inline-flex items-center px-2 py-1 rounded-sm font-mono text-[0.6rem] font-medium uppercase tracking-wide bg-error/10 text-error">' + Number(log.status_code) + '</span>'
+      : '<span class="inline-flex items-center px-2 py-1 rounded-sm font-mono text-[0.6rem] font-medium uppercase tracking-wide bg-success/10 text-success">' + escapeHtml(t('statusOk')) + '</span>';
+
+    const sourceBadge = '<span class="inline-flex items-center px-2 py-1 rounded-sm font-mono text-[0.6rem] font-medium uppercase tracking-wide ' + sourceBadgeClass(source) + '">' + escapeHtml(formatSourceLabel(source)) + '</span>';
+
+    const mainRow =
+      '<tr id="log-' + logId + '" class="cursor-pointer transition-colors hover:bg-elevated ' + (isExpanded ? 'log-row-expanded bg-elevated' : '') + '" onclick="toggleRow(' + logId + ')">' +
+        '<td class="text-sm px-4 py-3 border-b border-border-subtle align-middle">' +
+          '<span id="arrow-' + logId + '" class="arrow-icon inline-flex items-center justify-center w-[18px] h-[18px] mr-2 rounded-sm bg-elevated text-text-muted text-[0.65rem] transition-transform ' + (isExpanded ? 'rotate-90 bg-accent/10 text-accent' : '') + '">▶</span>' +
+          '<span class="font-mono text-[0.7rem] text-text-secondary">' + escapeHtml(time) + '</span>' +
+        '</td>' +
+        '<td class="text-sm px-4 py-3 border-b border-border-subtle align-middle">' + sourceBadge + '</td>' +
+        '<td class="text-sm px-4 py-3 border-b border-border-subtle align-middle">' + statusBadge + '</td>' +
+        '<td class="font-mono text-[0.7rem] text-text-secondary px-4 py-3 border-b border-border-subtle align-middle">' + escapeHtml(log.model) + '</td>' +
+        '<td class="text-sm px-4 py-3 border-b border-border-subtle align-middle">' +
+          (entities.length > 0
+            ? '<div class="flex flex-wrap gap-1">' + entities.map(e => '<span class="text-xs px-1.5 py-0.5 bg-elevated border border-border rounded-sm text-text-secondary" title="' + escapeHtml(e) + '">' + escapeHtml(formatEntityLabel(e)) + '</span>').join('') + '</div>'
+            : '<span class="text-text-muted">—</span>') +
+        '</td>' +
+        '<td class="text-sm px-4 py-3 border-b border-border-subtle align-middle">' +
+          (secretsDetected
+            ? '<div class="flex flex-wrap gap-1">' + (secretsTypes.length > 0 ? secretsTypes.map(s => '<span class="text-xs px-1.5 py-0.5 bg-error/10 border border-error/20 rounded-sm text-error" title="' + escapeHtml(s) + '">' + escapeHtml(formatEntityLabel(s)) + '</span>').join('') : '<span class="text-xs px-1.5 py-0.5 bg-error/10 border border-error/20 rounded-sm text-error">' + escapeHtml(t('secretDetected')) + '</span>') + '</div>'
+            : '<span class="text-text-muted">—</span>') +
+        '</td>' +
+        '<td class="font-mono text-[0.7rem] text-teal px-4 py-3 border-b border-border-subtle align-middle">' + Number(log.scan_time_ms || 0) + 'ms</td>' +
+      '</tr>';
+
+    const detailContent = isError && log.error_message
+      ? '<div class="font-mono text-xs leading-relaxed text-error bg-error/10 border border-error/20 rounded-lg p-3 whitespace-pre-wrap break-words">' + escapeHtml(log.error_message) + '</div>'
+      : '<div class="font-mono text-xs leading-relaxed text-text-secondary bg-surface border border-border-subtle rounded-lg p-3 whitespace-pre-wrap break-words">' + formatMaskedPreview(log.masked_content, entities, secretsDetected) + '</div>';
+
+    const detailRow =
+      '<tr id="detail-' + logId + '" class="' + (isExpanded ? 'detail-row-visible' : 'hidden') + '">' +
+        '<td colspan="7" class="p-0 bg-detail border-b border-border-subtle">' +
+          '<div class="p-4 px-5 animate-slide-down">' + detailContent + '</div>' +
+        '</td>' +
+      '</tr>';
+
+    return mainRow + detailRow;
+  }).join('');
+}
+
 async function fetchLogs() {
   try {
     const res = await fetch('/dashboard/api/logs?limit=50');
-    const data = await res.json();
-    const tbody = document.getElementById('logs-body');
-
-    if (data.logs.length === 0) {
-      tbody.innerHTML = '<tr><td colspan="7"><div class="text-center py-10 text-text-muted"><div class="text-2xl mb-3 opacity-40">📋</div><div class="text-sm">No requests yet</div></div></td></tr>';
+    if (!res.ok) {
+      logsLoadErrorStatus = res.status;
+      setLiveStatus(false);
+      renderLogsError(res.status);
       return;
     }
-
-    tbody.innerHTML = data.logs.map((log, index) => {
-      const time = new Date(log.timestamp).toLocaleTimeString();
-      const entities = log.entities ? log.entities.split(',').filter(e => e.trim()) : [];
-      const secretsTypes = log.secrets_types ? log.secrets_types.split(',').filter(s => s.trim()) : [];
-      const secretsDetected = log.secrets_detected === 1;
-      const isError = log.status_code && log.status_code >= 400;
-      const source = log.source;
-      const logId = log.id || index;
-      const isExpanded = expandedRowId === logId;
-
-      const statusBadge = isError
-        ? '<span class="inline-flex items-center px-2 py-1 rounded-sm font-mono text-[0.6rem] font-medium uppercase tracking-wide bg-error/10 text-error">' + log.status_code + '</span>'
-        : '<span class="inline-flex items-center px-2 py-1 rounded-sm font-mono text-[0.6rem] font-medium uppercase tracking-wide bg-success/10 text-success">OK</span>';
-
-      const sourceBadge = '<span class="inline-flex items-center px-2 py-1 rounded-sm font-mono text-[0.6rem] font-medium uppercase tracking-wide ' + sourceBadgeClass(source) + '">' + formatSourceLabel(source) + '</span>';
-
-      const mainRow =
-        '<tr id="log-' + logId + '" class="cursor-pointer transition-colors hover:bg-elevated ' + (isExpanded ? 'log-row-expanded bg-elevated' : '') + '" onclick="toggleRow(' + logId + ')">' +
-          '<td class="text-sm px-4 py-3 border-b border-border-subtle align-middle">' +
-            '<span id="arrow-' + logId + '" class="arrow-icon inline-flex items-center justify-center w-[18px] h-[18px] mr-2 rounded-sm bg-elevated text-text-muted text-[0.65rem] transition-transform ' + (isExpanded ? 'rotate-90 bg-accent/10 text-accent' : '') + '">▶</span>' +
-            '<span class="font-mono text-[0.7rem] text-text-secondary">' + time + '</span>' +
-          '</td>' +
-          '<td class="text-sm px-4 py-3 border-b border-border-subtle align-middle">' + sourceBadge + '</td>' +
-          '<td class="text-sm px-4 py-3 border-b border-border-subtle align-middle">' + statusBadge + '</td>' +
-          '<td class="font-mono text-[0.7rem] text-text-secondary px-4 py-3 border-b border-border-subtle align-middle">' + escapeHtml(log.model) + '</td>' +
-          '<td class="text-sm px-4 py-3 border-b border-border-subtle align-middle">' +
-            (entities.length > 0
-              ? '<div class="flex flex-wrap gap-1">' + entities.map(e => '<span class="font-mono text-[0.55rem] px-1.5 py-0.5 bg-elevated border border-border rounded-sm text-text-secondary">' + e.trim() + '</span>').join('') + '</div>'
-              : '<span class="text-text-muted">—</span>') +
-          '</td>' +
-          '<td class="text-sm px-4 py-3 border-b border-border-subtle align-middle">' +
-            (secretsDetected
-              ? '<div class="flex flex-wrap gap-1">' + (secretsTypes.length > 0 ? secretsTypes.map(s => '<span class="font-mono text-[0.55rem] px-1.5 py-0.5 bg-error/10 border border-error/20 rounded-sm text-error">' + s.trim() + '</span>').join('') : '<span class="font-mono text-[0.55rem] px-1.5 py-0.5 bg-error/10 border border-error/20 rounded-sm text-error">DETECTED</span>') + '</div>'
-              : '<span class="text-text-muted">—</span>') +
-          '</td>' +
-          '<td class="font-mono text-[0.7rem] text-teal px-4 py-3 border-b border-border-subtle align-middle">' + log.scan_time_ms + 'ms</td>' +
-        '</tr>';
-
-      const detailContent = isError && log.error_message
-        ? '<div class="font-mono text-xs leading-relaxed text-error bg-error/10 border border-error/20 rounded-lg p-3 whitespace-pre-wrap break-words">' + log.error_message.replace(/</g, '&lt;').replace(/>/g, '&gt;') + '</div>'
-        : '<div class="font-mono text-xs leading-relaxed text-text-secondary bg-surface border border-border-subtle rounded-lg p-3 whitespace-pre-wrap break-words">' + formatMaskedPreview(log.masked_content, entities) + '</div>';
-
-      const detailRow =
-        '<tr id="detail-' + logId + '" class="' + (isExpanded ? 'detail-row-visible' : 'hidden') + '">' +
-          '<td colspan="7" class="p-0 bg-detail border-b border-border-subtle">' +
-            '<div class="p-4 px-5 animate-slide-down">' + detailContent + '</div>' +
-          '</td>' +
-        '</tr>';
-
-      return mainRow + detailRow;
-    }).join('');
+    const data = await res.json();
+    logsLoadErrorStatus = null;
+    lastLogs = data;
+    setLiveStatus(statsLoadErrorStatus === null);
+    renderLogs(data);
   } catch (err) {
+    logsLoadErrorStatus = 0;
+    setLiveStatus(false);
+    renderLogsError(0);
     console.error('Failed to fetch logs:', err);
   }
 }
 
+applyStaticLang();
 fetchStats();
 fetchLogs();
 setInterval(() => { fetchStats(); fetchLogs(); }, 5000);
