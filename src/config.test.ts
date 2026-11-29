@@ -3,14 +3,18 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  getConfig,
   getEffectivePolicyToken,
   getEffectiveStrictAllPrices,
   loadConfig,
+  reloadConfig,
+  setConfigForTest,
   setRuntimeStrictAllPrices,
 } from "./config";
 
 afterEach(() => {
   setRuntimeStrictAllPrices(null);
+  setConfigForTest(null);
 });
 
 function writeConfig(contents: string): string {
@@ -725,6 +729,71 @@ pii_detection:
     } finally {
       cleanupConfig(strictPath);
       cleanupConfig(balancedPath);
+    }
+  });
+
+  test("reloadConfig reloads YAML, preserves runtimeStrictAllPrices, and keeps previous config on error", () => {
+    const { writeFileSync } = require("node:fs") as typeof import("node:fs");
+    const path = writeConfig(`
+mode: mask
+providers: {}
+pii_detection:
+  detector_url: http://localhost:5002
+  strict_all_prices: false
+masking:
+  denylist:
+    - pattern: "测试客户甲"
+      type: CUSTOMER_NAME
+      regex: false
+`);
+    try {
+      const first = reloadConfig(path);
+      expect(first.masking.denylist).toHaveLength(1);
+      expect(getConfig().masking.denylist).toHaveLength(1);
+
+      setRuntimeStrictAllPrices(true);
+      writeFileSync(
+        path,
+        `
+mode: mask
+providers: {}
+pii_detection:
+  detector_url: http://localhost:5002
+  strict_all_prices: false
+masking:
+  denylist:
+    - pattern: "测试客户甲"
+      type: CUSTOMER_NAME
+      regex: false
+    - pattern: "测试供应商乙"
+      type: SUPPLIER_NAME
+      regex: false
+`,
+      );
+
+      const second = reloadConfig();
+      expect(second.masking.denylist).toHaveLength(2);
+      expect(getEffectiveStrictAllPrices(null, second)).toBe(true);
+
+      // Invalid regex fails validation and preserves previous valid config
+      writeFileSync(
+        path,
+        `
+mode: mask
+providers: {}
+pii_detection:
+  detector_url: http://localhost:5002
+masking:
+  denylist:
+    - pattern: "[unclosed"
+      type: SUPPLIER_NAME
+      regex: true
+`,
+      );
+      expect(() => reloadConfig()).toThrow("Invalid configuration");
+      expect(getConfig().masking.denylist).toHaveLength(2);
+    } finally {
+      cleanupConfig(path);
     }
   });
 });
