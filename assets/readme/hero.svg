@@ -41,7 +41,7 @@
     <g font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Hiragino Sans GB',sans-serif">
       <text x="80" y="48" fill="#FFFFFF" font-size="50" font-weight="700" letter-spacing="-0.8">PasteGuard-ZH</text>
       <text x="0" y="112" fill="#F4F4F5" font-size="25" font-weight="700">让中文企业放心用云端 AI，核心数据不裸奔</text>
-      <text x="0" y="148" fill="#A1A1AA" font-size="19" font-weight="400">出站 100% 遮蔽客户/成本/税号，回包自动还原给本人</text>
+      <text x="0" y="148" fill="#A1A1AA" font-size="19" font-weight="400">出站自动遮蔽客户/成本/税号，回包自动还原给本人</text>
       <text x="0" y="178" fill="#A1A1AA" font-size="19" font-weight="400">仅密钥类永久拦截 · 稳定哈希保住云端 Prompt Caching</text>
     </g>
 
@@ -82,7 +82,7 @@
       <rect width="448" height="66" rx="10" fill="#1C1C20" stroke="#E61F18" stroke-width="1.5"/>
       <rect x="12" y="10" width="66" height="22" rx="6" fill="#E61F18"/>
       <text x="45" y="26" text-anchor="middle" fill="#FFFFFF" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="13" font-weight="700">CLOUD</text>
-      <text x="88" y="27" fill="#FCA5A5" font-family="-apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif" font-size="15">云端模型实际收到（零原始敏感值）</text>
+      <text x="88" y="27" fill="#FCA5A5" font-family="-apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif" font-size="15">云端模型实际收到（脱敏占位符）</text>
       <text x="14" y="53" fill="#E4E4E7" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="13.5">[[ORG_a91f2c]] · [[COST_3e7b10]] · [REDACTED_API_KEY_SK]</text>
     </g>
 

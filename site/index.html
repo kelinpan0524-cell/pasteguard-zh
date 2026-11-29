@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>PasteGuard-ZH · 面向中文企业的轻量 AI 隐私脱敏网关</title>
-  <meta name="description" content="基于 35MB AstrLink Guard ONNX（零 PyTorch，6-15ms CPU）与中文三档业务规则，在发往云端大模型前 100% 遮蔽客户、成本、税号与密钥，回包实时还原给本人，仅密钥永久拦截。">
+  <meta name="description" content="基于 35MB AstrLink Guard ONNX（零 PyTorch，6-15ms CPU）与中文三档业务规则，在发往云端大模型前自动遮蔽客户、成本、税号与密钥，回包实时还原给本人，仅密钥永久拦截。">
   <link rel="icon" type="image/svg+xml" href="./favicon.svg">
   <style>
     :root {
@@ -932,7 +932,7 @@
         <div class="hero-eyebrow" data-i18n="hero_eyebrow">35MB ONNX · ZERO PYTORCH · 6–15ms CPU · CHINESE ENTERPRISE EDITION</div>
         <h1 data-i18n="hero_title">让中文工厂与企业放心用云端 AI，核心经营数据不裸奔</h1>
         <p class="hero-sub" data-i18n="hero_sub">
-          一条 Base URL 接入 OpenAI、Anthropic、Codex 与 MCP Agent。请求发往云端前 100% 遮蔽客户名、BOM 成本、税号与凭据；回包流式自动还原给授权本人，仅密钥类永久不可逆拦截。
+          一条 Base URL 接入 OpenAI、Anthropic、Codex 与 MCP Agent。请求发往云端前自动遮蔽客户名、BOM 成本、税号与凭据；回包流式自动还原给授权本人，仅密钥类永久不可逆拦截。
         </p>
         <div class="hero-cta">
           <a class="btn-primary" href="#quickstart" data-i18n="cta_start">三分钟快速启动</a>
@@ -966,7 +966,7 @@
         <div class="section-head">
           <div class="section-kicker">01 // INTERACTIVE BEFORE &amp; AFTER</div>
           <h2 data-i18n="demo_title">交互式脱敏 / 还原演示（纯本地合成示例数据）</h2>
-          <p data-i18n="demo_desc">切换不同业务场景与策略开关，实时查看「员工原始输入」「云端实际收到」和「回包还原结果」。以下示例全部为虚构数据。</p>
+          <p data-i18n="demo_desc">切换不同业务场景与策略开关，实时查看「员工原始输入」「云端实际收到」和「回包还原结果」。以下示例全部为虚构数据；实际脱敏覆盖已配置 scan_roles 正文与工具协议 description 字段，allowlist 及工具参数 enum / const / default / examples 按设计保留原样。</p>
         </div>
 
         <div class="demo-controls">
@@ -1133,7 +1133,7 @@
             <span class="hetian-badge">MADE BY HETIAN AUTO PARTS · 禾田汽车工厂厂二代出品</span>
             <h3>从汽车底盘件制造工厂走出的务实 AI 隐私工具</h3>
             <p>
-              PasteGuard-ZH 由 <strong>禾田汽车零部件（Hetian Auto Parts）</strong> 工厂厂二代在真实制造与外贸办公场景中持续打磨并开源。作为专注汽车底盘售后件的实体工厂，我们在团队全面拥抱云端 AI 与 Agent 工具时，亲身踩过客户名、BOM 成本、采购底价、多行报价表和工具密钥外泄的坑——因此把这套轻量、零 PyTorch、拿来就能跑的隐私防线开源出来，献给同样想安全用好 AI 的中国工厂与中小企业。
+              PasteGuard-ZH 由 <strong>禾田汽车零部件（Hetian Auto Parts）</strong> 工厂厂二代在真实制造与外贸办公场景中持续打磨并开源。作为专注汽车底盘售后件的实体工厂，我们深知制造与外贸团队在推进云端 AI 与 Agent 工具落地时，客户名、BOM 成本、采购底价、多行报价表和工具密钥天然不能裸传云端——因此把这套轻量、零 PyTorch、开箱即用的隐私防线开源出来，献给同样想安全用好 AI 的中国工厂与中小企业。
             </p>
             <a class="hetian-link" href="https://hetianparts.com" target="_blank" rel="noopener noreferrer">
               访问禾田官网 hetianparts.com →
@@ -1230,12 +1230,14 @@
 
       const CODE_SNIPPETS = {
         docker: [
-          "# 1. 复制中文企业模板到安全目录（权限 0600，绝不提交进 Git）",
-          "cp config.zh-enterprise.example.yaml config.yaml && chmod 600 config.yaml",
+          "# 1. 复制中文企业模板并适配容器内监听地址（真实配置放仓库外，权限 0600）",
+          "cp config.zh-enterprise.example.yaml config.yaml",
+          "sed -e 's/^  host: 127\\.0\\.0\\.1/  host: 0.0.0.0/' -e 's/^  port: 3100/  port: 3000/' \\",
+          "  config.yaml > config.docker.yaml && mv config.docker.yaml config.yaml && chmod 600 config.yaml",
           "",
-          "# 2. 构建并运行一体化容器（内置 Bun 代理 + 35MB AstrLink ONNX）",
+          "# 2. 构建并运行一体化容器（仅向宿主机回环 127.0.0.1:3000 发布端口）",
           "docker build -f docker/Dockerfile -t pasteguard-zh:latest .",
-          "docker run --rm -p 3000:3000 \\",
+          "docker run --rm -p 127.0.0.1:3000:3000 \\",
           "  -v \"$(pwd)/config.yaml:/pasteguard/config.yaml:ro\" \\",
           "  -v \"$(pwd)/data:/pasteguard/data\" \\",
           "  -e PASTEGUARD_POLICY_TOKEN=\"replace-with-strong-random-token\" \\",
@@ -1246,15 +1248,15 @@
           "cd detector && uv sync --locked",
           ".venv/bin/uvicorn detector.app:app --host 127.0.0.1 --port 5002",
           "",
-          "# 终端 2：启动 Bun 隐私代理（自动加载 18 类实体与仅密钥不可逆策略）",
+          "# 终端 2：启动 Bun 隐私代理（config.zh-enterprise.example.yaml 默认监听 127.0.0.1:3100）",
           "bun install --frozen-lockfile",
-          "cp config.zh-enterprise.example.yaml config.yaml",
+          "cp config.zh-enterprise.example.yaml config.yaml && chmod 600 config.yaml",
           "bun run src/index.ts"
         ].join("\n"),
         sdk: [
           "from openai import OpenAI",
           "",
-          "# 只需改一行 base_url，Chat Completions 与 Responses API 自动全链路脱敏+还原",
+          "# Docker 默认端口 :3000；若按本机原生方式使用 config.zh-enterprise.example.yaml，改为 :3100",
           "client = OpenAI(",
           "    base_url=\"http://127.0.0.1:3000/openai/v1\",",
           "    api_key=\"your-upstream-api-key\",",
@@ -1283,7 +1285,7 @@
         mv4: "Secrets Only",
         m4: "Only secrets stay [REDACTED]",
         demo_title: "Interactive Redaction & Restore Demo (100% Synthetic Data)",
-        demo_desc: "Switch scenarios and policy toggles to inspect Original Input, Cloud Egress, and Restored Reply.",
+        demo_desc: "Switch scenarios and policy toggles to inspect Original Input, Cloud Egress, and Restored Reply. Coverage applies to configured scan_roles and protocol tool descriptions; allowlist entries and tool enum/const/default/examples are intentionally preserved.",
         toggle_strict: "Strict all prices (strict_all_prices)",
         toggle_hash: "Stable hash (stable_hash)",
         panel_in: "1. Local User Input",
