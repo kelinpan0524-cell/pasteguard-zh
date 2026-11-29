@@ -90,3 +90,30 @@ describe("GET /dashboard/tailwind.css", () => {
     expect(build).toHaveBeenCalledTimes(1);
   });
 });
+
+describe("GET /dashboard", () => {
+  test("renders Chinese-first PasteGuard-ZH dashboard with EN toggle, enterprise labels, and HTML escaping", async () => {
+    const app = new Hono();
+    app.route(
+      "/dashboard",
+      createDashboardRoutes(undefined, async () => ".built {}"),
+    );
+
+    const res = await app.request("/dashboard");
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toContain("text/html");
+
+    const html = await res.text();
+    expect(html).toContain('<html lang="zh-CN">');
+    expect(html).toContain("PasteGuard-ZH 脱敏引擎看板");
+    expect(html).toContain('id="lang-toggle"');
+    expect(html).toContain("请求总数");
+    expect(html).toContain("最近请求记录");
+    expect(html).toContain("敏感类型命中分布");
+    expect(html).toContain("BOM成本/进价/底价");
+    expect(html).toContain("18 位统一信用代码");
+    expect(html).toContain("通用密钥/口令");
+    expect(html).toContain("REDACTED_");
+    expect(html).toContain("escapeHtml(log.error_message)");
+  });
+});
