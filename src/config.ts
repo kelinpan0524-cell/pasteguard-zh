@@ -1,6 +1,6 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { resolve } from "node:path";
-import { parse as parseYaml } from "yaml";
+import { parseDocument } from "yaml";
 import { z } from "zod";
 
 // Schema definitions
@@ -358,8 +358,15 @@ function loadConfigWithPath(configPath?: string): { config: Config; resolvedPath
 
   let rawConfig: unknown;
   try {
-    rawConfig = parseYaml(configFile, { logLevel: "silent" });
-  } catch {
+    const doc = parseDocument(configFile, { logLevel: "silent" });
+    if (doc.errors.length > 0) {
+      throw new Error("Invalid configuration: YAML syntax error");
+    }
+    rawConfig = doc.toJS();
+  } catch (err) {
+    if (err instanceof Error && err.message === "Invalid configuration: YAML syntax error") {
+      throw err;
+    }
     throw new Error("Invalid configuration: YAML syntax error");
   }
   const configWithEnv = substituteEnvVarsInObject(rawConfig);
