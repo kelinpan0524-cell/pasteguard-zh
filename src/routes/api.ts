@@ -9,9 +9,11 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import { type Context, Hono } from "hono";
 import { z } from "zod";
 import {
+  type Config,
   getConfig,
   getEffectivePolicyToken,
   getEffectiveStrictAllPrices,
+  reloadConfig,
   type SecretsDetectionConfig,
   setRuntimeStrictAllPrices,
 } from "../config";
@@ -390,7 +392,10 @@ function authorizePolicyMutation(c: Context): Response | null {
   return null;
 }
 
-export function createApiRoutes(getDetector: DetectorProvider = getPIIDetector): Hono {
+export function createApiRoutes(
+  getDetector: DetectorProvider = getPIIDetector,
+  reloadConfigFn: () => Config = reloadConfig,
+): Hono {
   const routes = new Hono();
   routes.post("/mask", (c) => maskHandler(c, getDetector));
   routes.get("/policy", (c) => {
@@ -405,10 +410,13 @@ export function createApiRoutes(getDetector: DetectorProvider = getPIIDetector):
         403,
       );
     }
-    const strictAllPrices = getEffectiveStrictAllPrices(null, getConfig());
+    const config = getConfig();
+    const strictAllPrices = getEffectiveStrictAllPrices(null, config);
     return c.json({
       strict_all_prices: strictAllPrices,
       redaction_mode: strictAllPrices ? "strict_all_prices" : "three_tier_balanced",
+      denylist_count: config.masking.denylist.length,
+      allowlist_count: config.masking.allowlist.length,
     });
   });
   routes.post("/policy", async (c) => {
@@ -428,6 +436,32 @@ export function createApiRoutes(getDetector: DetectorProvider = getPIIDetector):
       strict_all_prices: parsed.data.strict_all_prices,
       redaction_mode: parsed.data.strict_all_prices ? "strict_all_prices" : "three_tier_balanced",
     });
+  });
+  routes.post("/policy/reload", (c) => {
+    const denied = authorizePolicyMutation(c);
+    if (denied) return denied;
+
+    try {
+      const reloaded = reloadConfigFn();
+      return c.json({
+        ok: true,
+        reloaded: true,
+        denylist_count: reloaded.masking.denylist.length,
+        allowlist_count: reloaded.masking.allowlist.length,
+        entities_count: reloaded.pii_detection.entities.length,
+        strict_all_prices: getEffectiveStrictAllPrices(null, reloaded),
+      });
+    } catch {
+      return c.json(
+        {
+          error: {
+            message: "Failed to reload configuration",
+            type: "config_reload_error",
+          },
+        },
+        500,
+      );
+    }
   });
   return routes;
 }
