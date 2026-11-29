@@ -106,7 +106,7 @@ sed -e 's/^  host: 127\.0\.0\.1/  host: 0.0.0.0/' -e 's/^  port: 3100/  port: 30
 mkdir -p data
 # 注意：容器以非 root 用户 UID 65532 运行（docker/Dockerfile）。
 # Linux 宿主机建议执行以下权限收紧，使 UID 65532 可读配置、可写 data 且拒绝其他系统用户访问：
-#   sudo chown 65532:65532 config.yaml data && chmod 600 config.yaml && chmod 700 data
+#   sudo chown 65532:65532 config.yaml data && sudo chmod 600 config.yaml && sudo chmod 700 data
 
 # 2. 构建并运行（首次构建自动下载并校验 AstrLink Guard ONNX 模型；仅绑定宿主机回环地址 127.0.0.1）
 docker build -f docker/Dockerfile -t pasteguard-zh:latest .

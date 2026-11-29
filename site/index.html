@@ -1236,7 +1236,7 @@
           "  config.yaml > config.docker.yaml && mv config.docker.yaml config.yaml",
           "mkdir -p data",
           "# 容器以非 root UID 65532 运行；Linux 宿主机建议授权 UID 65532 并限制其他用户访问：",
-          "#   sudo chown 65532:65532 config.yaml data && chmod 600 config.yaml && chmod 700 data",
+          "#   sudo chown 65532:65532 config.yaml data && sudo chmod 600 config.yaml && sudo chmod 700 data",
           "",
           "# 2. 构建并运行一体化容器（仅向宿主机回环 127.0.0.1:3000 发布端口）",
           "docker build -f docker/Dockerfile -t pasteguard-zh:latest .",
