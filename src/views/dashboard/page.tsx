@@ -208,6 +208,7 @@ const DashboardPage: FC = () => {
 			<body class="bg-page text-text-primary min-h-screen font-sans antialiased leading-relaxed">
 				<div class="max-w-[1320px] mx-auto p-8 px-6">
 					<Header />
+					<div id="stats-error" class="hidden" role="alert" />
 					<StatsGrid />
 					<Charts />
 					<LogsSection />
@@ -482,6 +483,7 @@ const I18N = {
     colScanTime: '扫描耗时',
     loadingRequests: '正在加载请求记录…',
     noRequestsYet: '暂无请求记录',
+    loadStatsFailed: '统计指标加载失败，等待重试（HTTP ',
     loadLogsFailed: '日志加载失败，等待重试（HTTP ',
     statusOk: '正常',
     browserExtension: '浏览器扩展',
@@ -522,6 +524,7 @@ const I18N = {
     colScanTime: 'Scan Time',
     loadingRequests: 'Loading requests...',
     noRequestsYet: 'No requests yet',
+    loadStatsFailed: 'Failed to load stats (HTTP ',
     loadLogsFailed: 'Failed to load logs (HTTP ',
     statusOk: 'OK',
     browserExtension: 'Browser Extension',
@@ -595,7 +598,7 @@ let currentMode = null;
 let expandedRowId = null;
 let lastStats = null;
 let lastLogs = null;
-let statsLoadFailed = false;
+let statsLoadErrorStatus = null;
 let logsLoadErrorStatus = null;
 
 function t(key) {
@@ -640,6 +643,9 @@ function toggleLang() {
   currentLang = currentLang === 'zh' ? 'en' : 'zh';
   saveStoredLang(currentLang);
   applyStaticLang();
+  if (statsLoadErrorStatus !== null) {
+    renderStatsError(statsLoadErrorStatus);
+  }
   if (lastStats) renderStats(lastStats);
   if (logsLoadErrorStatus !== null) {
     renderLogsError(logsLoadErrorStatus);
@@ -712,22 +718,38 @@ function renderStats(data) {
   }
 }
 
+function renderStatsError(statusCode) {
+  const el = document.getElementById('stats-error');
+  if (!el) return;
+  if (statusCode === null) {
+    el.className = 'hidden';
+    el.textContent = '';
+    return;
+  }
+  const suffix = statusCode ? statusCode + ')' : 'ERR)';
+  el.className = 'mb-4 px-4 py-3 rounded-lg bg-error/10 border border-error/20 text-error text-xs font-medium animate-slide-down';
+  el.textContent = t('loadStatsFailed') + suffix;
+}
+
 async function fetchStats() {
   try {
     const res = await fetch('/dashboard/api/stats');
     if (!res.ok) {
-      statsLoadFailed = true;
+      statsLoadErrorStatus = res.status;
       setLiveStatus(false);
+      renderStatsError(res.status);
       return;
     }
     const data = await res.json();
-    statsLoadFailed = false;
+    statsLoadErrorStatus = null;
+    renderStatsError(null);
     lastStats = data;
     setLiveStatus(logsLoadErrorStatus === null);
     renderStats(data);
   } catch (err) {
-    statsLoadFailed = true;
+    statsLoadErrorStatus = 0;
     setLiveStatus(false);
+    renderStatsError(0);
     console.error('Failed to fetch stats:', err);
   }
 }
@@ -902,7 +924,7 @@ async function fetchLogs() {
     const data = await res.json();
     logsLoadErrorStatus = null;
     lastLogs = data;
-    setLiveStatus(!statsLoadFailed);
+    setLiveStatus(statsLoadErrorStatus === null);
     renderLogs(data);
   } catch (err) {
     logsLoadErrorStatus = 0;
