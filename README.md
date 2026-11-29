@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <strong>让中文工厂与企业放心用云端大模型：数据发往云端前 100% 脱敏，回包实时还原给授权本人，仅密钥永久拦截。</strong><br>
+  <strong>让中文工厂与企业放心用云端大模型：数据发往云端前自动遮蔽敏感项，回包实时还原给授权本人，仅密钥永久拦截。</strong><br>
   默认 35MB int8 ONNX（零 PyTorch、CPU 6–15ms），兼容 OpenAI / Anthropic / Codex / MCP Agent 全协议。
 </p>
 
@@ -17,9 +17,9 @@
 </p>
 
 ```bash
-# 最短路径：改一行 Base URL，立即为 OpenAI / Anthropic / Codex 加上隐私防线
+# 最短路径：构建一体化镜像并仅向本机回环地址发布端口（config.example.yaml 默认 0.0.0.0:3000）
 docker build -f docker/Dockerfile -t pasteguard-zh:latest .
-docker run --rm -p 3000:3000 -v ./config.zh-enterprise.example.yaml:/pasteguard/config.yaml:ro pasteguard-zh:latest
+docker run --rm -p 127.0.0.1:3000:3000 -v "$(pwd)/config.example.yaml:/pasteguard/config.yaml:ro" pasteguard-zh:latest
 ```
 
 ---
@@ -52,6 +52,8 @@ docker run --rm -p 3000:3000 -v ./config.zh-enterprise.example.yaml:/pasteguard/
   注意：请求中的凭据已永久拦截为 [REDACTED_API_KEY_SK]，不会还原。
 ```
 
+> **覆盖范围说明**：脱敏仅作用于已配置 `scan_roles` 的消息正文以及工具协议定义的 `description` 字段；显式加入 `masking.allowlist` 的内容，以及工具参数中的 `enum` / `const` / `default` / `examples`（为避免破坏结构化调用触发上游 400）按设计保留原样，请勿在工具枚举或默认值中放置客户名或凭据。
+>
 > 仓库当前本地实测验证：**TypeScript `556/556` 通过**（`tsc` + `biome` + `bun test`）、**Python 检测器 `111/111` 通过**（`ruff` + `pyright` 3.11/3.12/3.14 + `pytest` + 真实 ONNX 双语冒烟）。
 
 ---
@@ -66,7 +68,7 @@ docker run --rm -p 3000:3000 -v ./config.zh-enterprise.example.yaml:/pasteguard/
 
 ## 核心能力与三档策略
 
-### 1. 仅密钥永久不可逆，其余敏感项 100% 遮蔽并自动还原
+### 1. 仅密钥永久不可逆，其余敏感项云端遮蔽并自动还原
 
 PasteGuard-ZH 把「发云端保护」和「回包可读性」分得很清楚：
 
@@ -94,15 +96,17 @@ PasteGuard-ZH 把「发云端保护」和「回包可读性」分得很清楚：
 
 ### 方式 A：Docker 一体化镜像（推荐）
 
-镜像内置 Bun 隐私网关（`:3000`）+ Python AstrLink ONNX 检测器（`:5002`）+ 离线验证过的 35MB 模型权重：
+镜像内置 Bun 隐私网关（容器内默认 `:3000`）+ Python AstrLink ONNX 检测器（`:5002`）+ 离线验证过的 35MB 模型权重。注意：`config.zh-enterprise.example.yaml` 默认面向本机原生运行（`127.0.0.1:3100`），放入容器时需将容器内监听改为 `0.0.0.0:3000`（与 Dockerfile `EXPOSE 3000` / `HEALTHCHECK` 对齐），同时在宿主机仅发布到 `127.0.0.1:3000`：
 
 ```bash
-# 1. 复制中文企业配置模板到仓库外安全位置（如 ~/.config/pasteguard-zh/config.yaml，权限 0600）
+# 1. 复制中文企业模板并适配容器内监听地址（真实配置请放仓库外私密目录，权限 0600）
 cp config.zh-enterprise.example.yaml config.yaml
+sed -e 's/^  host: 127\.0\.0\.1/  host: 0.0.0.0/' -e 's/^  port: 3100/  port: 3000/' config.yaml > config.docker.yaml \
+  && mv config.docker.yaml config.yaml && chmod 600 config.yaml
 
-# 2. 构建并运行（首次构建自动下载并校验 AstrLink Guard ONNX 模型）
+# 2. 构建并运行（首次构建自动下载并校验 AstrLink Guard ONNX 模型；仅绑定宿主机回环地址 127.0.0.1）
 docker build -f docker/Dockerfile -t pasteguard-zh:latest .
-docker run --rm -p 3000:3000 \
+docker run --rm -p 127.0.0.1:3000:3000 \
   -v "$(pwd)/config.yaml:/pasteguard/config.yaml:ro" \
   -v "$(pwd)/data:/pasteguard/data" \
   -e PASTEGUARD_POLICY_TOKEN="replace-with-strong-random-token" \
@@ -111,30 +115,35 @@ docker run --rm -p 3000:3000 \
 
 ### 方式 B：本机原生运行（无需 Docker，零 PyTorch）
 
+本机原生运行直接使用 `config.zh-enterprise.example.yaml` 默认的 **`127.0.0.1:3100`**（无需改动监听地址）：
+
 ```bash
 # 1. 启动 35MB ONNX 检测器（Python 3.11–3.14 + uv）
 cd detector
 uv sync --locked
 .venv/bin/uvicorn detector.app:app --host 127.0.0.1 --port 5002
 
-# 2. 另开终端启动 Bun 隐私代理
+# 2. 另开终端启动 Bun 隐私代理（监听 http://127.0.0.1:3100）
 bun install --frozen-lockfile
-cp config.zh-enterprise.example.yaml config.yaml
+cp config.zh-enterprise.example.yaml config.yaml && chmod 600 config.yaml
 bun run src/index.ts
 ```
 
 ### 3. 客户端只需改一行 Base URL
 
-| 客户端 / 协议 | PasteGuard-ZH 地址 | 原上游地址 |
+下表以 **Docker 方式（`127.0.0.1:3000`）** 为例；若采用**方式 B 本机原生运行**（`config.zh-enterprise.example.yaml` 默认），将端口改为 **`3100`** 即可：
+
+| 客户端 / 协议 | PasteGuard-ZH 地址（Docker `:3000` / 本机 `:3100`） | 原上游地址 |
 | --- | --- | --- |
-| OpenAI Chat / Responses | `http://127.0.0.1:3000/openai/v1` | `https://api.openai.com/v1` |
-| Anthropic Messages | `http://127.0.0.1:3000/anthropic` | `https://api.anthropic.com` |
-| Codex CLI | `http://127.0.0.1:3000/codex` | `https://chatgpt.com/backend-api/codex` |
-| 独立脱敏 API | `POST http://127.0.0.1:3000/api/mask` | — |
+| OpenAI Chat / Responses | `http://127.0.0.1:3000/openai/v1`（本机 `:3100`） | `https://api.openai.com/v1` |
+| Anthropic Messages | `http://127.0.0.1:3000/anthropic`（本机 `:3100`） | `https://api.anthropic.com` |
+| Codex CLI | `http://127.0.0.1:3000/codex`（本机 `:3100`） | `https://chatgpt.com/backend-api/codex` |
+| 独立脱敏 API | `POST http://127.0.0.1:3000/api/mask`（本机 `:3100`） | — |
 
 ```python
 from openai import OpenAI
 
+# Docker 默认 :3000；若按方式 B 使用 config.zh-enterprise.example.yaml 本机运行，改为 :3100
 client = OpenAI(base_url="http://127.0.0.1:3000/openai/v1")
 # Chat Completions 与 Responses API 均自动经过脱敏与流式还原
 ```
@@ -143,7 +152,7 @@ client = OpenAI(base_url="http://127.0.0.1:3000/openai/v1")
 
 ## 内置看板与安全策略
 
-- **可视化审计看板（Dashboard）**：默认关闭；在 `config.yaml` 设置 `dashboard.enabled: true` 并配置 `dashboard.auth` 后，访问 `http://127.0.0.1:3000/dashboard` 可查看每次请求的脱敏实体统计与脱敏后正文（支持 SQLite / Postgres，可设 `logging.log_masked_content: false` 关闭正文留存）。
+- **可视化审计看板（Dashboard）**：默认关闭；在 `config.yaml` 设置 `dashboard.enabled: true` 并配置 `dashboard.auth` 后，访问 `http://127.0.0.1:3000/dashboard`（本机原生中文模板为 `:3100`）可查看每次请求的脱敏实体统计与脱敏后正文（支持 SQLite / Postgres，可设 `logging.log_masked_content: false` 关闭正文留存）。
 - **`/api/policy` Fail-Closed 鉴权**：
   - 拒绝任何带 `Origin` 请求头或 `Sec-Fetch-Site: cross-site` 的浏览器请求（返回 `403` 且不附带 CORS）。
   - `POST /api/policy` 必须配置 `server.policy_token`（或环境变量 `PASTEGUARD_POLICY_TOKEN`）或 `dashboard.auth`，两者均未配置时默认 **fail-closed 返回 `403`**。
