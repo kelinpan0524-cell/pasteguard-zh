@@ -1,4 +1,5 @@
 import { describe, expect, mock, test } from "bun:test";
+import vm from "node:vm";
 import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
 import { createDashboardRoutes } from "./dashboard";
@@ -115,5 +116,158 @@ describe("GET /dashboard", () => {
     expect(html).toContain("通用密钥/口令");
     expect(html).toContain("REDACTED_");
     expect(html).toContain("escapeHtml(log.error_message)");
+  });
+
+  test("executes client script for route mode, secrets preview, error banner, XSS escape, and EN toggle", async () => {
+    const app = new Hono();
+    app.route(
+      "/dashboard",
+      createDashboardRoutes(undefined, async () => ".built {}"),
+    );
+
+    const html = await (await app.request("/dashboard")).text();
+    const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
+    expect(scriptMatch).not.toBeNull();
+    const scriptCode = scriptMatch![1];
+
+    const makeEl = (attrs: Record<string, string> = {}) => {
+      const attrMap: Record<string, string> = { ...attrs };
+      return {
+        textContent: "",
+        innerHTML: "",
+        className: "",
+        dataset: {} as Record<string, string>,
+        getAttribute: (k: string) => attrMap[k] ?? null,
+        setAttribute: (k: string, v: string) => {
+          attrMap[k] = v;
+        },
+      };
+    };
+
+    const ids: Record<string, ReturnType<typeof makeEl>> = {
+      "lang-toggle": makeEl(),
+      "mode-badge": makeEl(),
+      "live-dot": makeEl(),
+      "live-text": makeEl({ "data-i18n": "live" }),
+      "stats-grid": makeEl(),
+      "charts-grid": makeEl(),
+      "total-requests": makeEl(),
+      "api-requests": makeEl(),
+      "browser-extension-requests": makeEl(),
+      "avg-scan": makeEl(),
+      "requests-hour": makeEl(),
+      "pii-label": makeEl(),
+      "pii-requests": makeEl(),
+      "proxy-requests": makeEl(),
+      "local-requests": makeEl(),
+      "provider-split": makeEl(),
+      "entity-chart": makeEl(),
+      "logs-body": makeEl(),
+    };
+    const i18nNodes = [ids["live-text"]];
+
+    let failMode = false;
+    const sandbox = {
+      window: {} as Record<string, unknown>,
+      document: {
+        documentElement: { lang: "zh-CN" },
+        title: "",
+        body: { dataset: {} as Record<string, string> },
+        getElementById: (id: string) => ids[id] ?? null,
+        querySelectorAll: (sel: string) => (sel === "[data-i18n]" ? i18nNodes : []),
+      },
+      localStorage: {
+        getItem: () => {
+          throw new Error("sandboxed");
+        },
+        setItem: () => {
+          throw new Error("sandboxed");
+        },
+      },
+      fetch: async (url: string) => {
+        if (failMode) {
+          return { ok: false, status: 503, json: async () => ({ error: "offline" }) };
+        }
+        if (url.includes("/stats")) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              mode: "route",
+              total_requests: 12,
+              api_requests: 10,
+              browser_extension_requests: 2,
+              avg_scan_time_ms: 8,
+              requests_last_hour: 5,
+              pii_requests: 4,
+              pii_percentage: 33,
+              proxy_requests: 7,
+              local_requests: 5,
+              entity_breakdown: [{ entity: "COST_FLOOR", count: 3 }],
+            }),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            logs: [
+              {
+                id: 1,
+                timestamp: "2026-11-29T12:00:00Z",
+                source: "openai",
+                status_code: 200,
+                model: "deepseek-chat",
+                entities: "",
+                secrets_detected: 1,
+                secrets_types: "COMMON_SECRET",
+                masked_content: null,
+                scan_time_ms: 9,
+              },
+              {
+                id: 2,
+                timestamp: "2026-11-29T12:01:00Z",
+                source: "openai",
+                status_code: 500,
+                model: "deepseek-chat",
+                entities: "",
+                secrets_detected: 0,
+                secrets_types: "",
+                error_message: "<script>alert(1)</script>",
+                scan_time_ms: 1,
+              },
+            ],
+          }),
+        };
+      },
+      setInterval: () => 1,
+      console: { error: () => {} },
+    };
+
+    vm.runInNewContext(scriptCode, sandbox);
+    await new Promise((r) => setTimeout(r, 10));
+
+    // Route mode applies to BOTH grid containers and shows Chinese labels
+    expect(ids["stats-grid"].dataset.mode).toBe("route");
+    expect(ids["charts-grid"].dataset.mode).toBe("route");
+    expect(ids["mode-badge"].textContent).toBe("路由模式 (ROUTE)");
+    expect(ids["entity-chart"].innerHTML).toContain("BOM成本/进价/底价");
+    // Secrets-only omitted content does NOT claim "no PII or secrets detected"
+    expect(ids["logs-body"].innerHTML).toContain("已关闭脱敏正文留存");
+    // Error HTML is escaped at runtime
+    expect(ids["logs-body"].innerHTML).not.toContain("<script>alert(1)");
+    expect(ids["logs-body"].innerHTML).toContain("&lt;script&gt;alert(1)&lt;/script&gt;");
+
+    // Toggling language switches live without refetching (even with broken localStorage)
+    (sandbox.window.toggleLang as () => void)();
+    expect(ids["mode-badge"].textContent).toBe("ROUTE");
+    expect(ids["entity-chart"].innerHTML).toContain("COST_FLOOR");
+    expect(ids["lang-toggle"].textContent).toBe("中文");
+
+    // 503 failure marks Live -> Offline and renders explicit error row
+    failMode = true;
+    await (sandbox as unknown as { fetchLogs: () => Promise<void> }).fetchLogs();
+    expect(ids["live-text"].textContent).toBe("Offline");
+    expect(ids["logs-body"].innerHTML).toContain("Failed to load logs (HTTP 503)");
   });
 });
