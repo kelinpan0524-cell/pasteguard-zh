@@ -1,178 +1,225 @@
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/wordmark-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="assets/wordmark-light.svg">
-    <img src="assets/wordmark-light.svg" width="220" height="44" alt="PasteGuard">
-  </picture>
+  <img src="./assets/readme/hero.svg" width="100%" alt="PasteGuard-ZH：面向中文企业的轻量 AI 隐私脱敏代理，基于 35MB AstrLink Guard ONNX 与中文三档规则，发云端前自动遮蔽客户、成本、税号与密钥，回包实时还原给本人，仅密钥永久拦截。">
 </p>
 
 <p align="center">
-  <a href="https://github.com/sgasser/pasteguard/actions/workflows/ci.yml"><img src="https://github.com/sgasser/pasteguard/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache%202.0-blue.svg" alt="License"></a>
-  <a href="https://github.com/sgasser/pasteguard/releases"><img src="https://img.shields.io/github/v/release/sgasser/pasteguard" alt="Release"></a>
+  <strong>让中文工厂与企业放心用云端大模型：数据发往云端前自动遮蔽敏感项，回包实时还原给授权本人，仅密钥永久拦截。</strong><br>
+  默认 35MB int8 ONNX（零 PyTorch、CPU 6–15ms），兼容 OpenAI / Anthropic / Codex / MCP Agent 全协议。
 </p>
 
 <p align="center">
-  <strong>AI gets the context. Not your private data.</strong><br>
-  PasteGuard masks PII and secrets before they reach ChatGPT, Claude, Gemini, your API provider, Codex, or Claude Code.
+  <a href="https://kelinpan0524-cell.github.io/pasteguard-zh/"><strong>在线介绍与交互演示</strong></a> ·
+  <a href="#核心能力与三档策略">三档策略</a> ·
+  <a href="#快速开始">三分钟启动</a> ·
+  <a href="#内置看板与安全策略">Dashboard 与安全</a> ·
+  <a href="#关于出品方与开源致谢">出品方与致谢</a> ·
+  <a href="#english-summary">English</a>
 </p>
 
-<p align="center">
-  <a href="#browser-chat"><strong>Browser Chat</strong></a> ·
-  <a href="#apps--apis"><strong>Apps & APIs</strong></a> ·
-  <a href="#coding-agents"><strong>Coding Agents</strong></a> ·
-  <a href="https://pasteguard.com/docs"><strong>Documentation</strong></a>
-</p>
-
-<br/>
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/comparison-dark.png">
-  <source media="(prefers-color-scheme: light)" srcset="assets/comparison.png">
-  <img src="assets/comparison.png" width="100%" alt="PasteGuard masks names, emails, and API keys before they reach AI">
-</picture>
-
-<p align="center">
-  You keep the originals. Providers see placeholders.<br>
-  Run it locally or self-host it in your own infrastructure.
-</p>
-
-## PasteGuard-ZH（中文企业增强版）
-
-本仓库基于开源 [sgasser/pasteguard](https://github.com/sgasser/pasteguard)（Apache-2.0）进行中文企业环境增强，保持全部上游协议（OpenAI Chat Completions / OpenAI Responses / Codex / Anthropic Messages / `/api/mask`）兼容，同时新增：
-
-- **轻量中英双语检测器（默认 `AstrLink Guard` 35MB int8 ONNX）**：采用 [QuantumNous/astrlink-guard](https://huggingface.co/QuantumNous/astrlink-guard)（Apache-2.0），无需 PyTorch 与 Docker，CPU 推理约 6~15ms，覆盖中文/英文人名、地址、电话、邮箱、银行卡与无前缀密钥（仍可选 `DETECTOR_BACKEND=gliner` 或 `none`）。
-- **中文企业三档规则**：内置 18 位统一社会信用代码（GB 32100 校验）、18 位身份证（GB 11643 校验）、上下文锚定银行账号、BOM 成本 / 采购进价 / 核定底价、员工薪资、中英文未收录公司全称、电商店铺、中国座机、中文详细地址、中文人名上下文识别（带业务词防误杀），以及 Markdown/CSV/TSV 表格列识别。
-- **默认仅密钥不可逆还原与稳定哈希代号**：默认启用 `secrets_irreversible: true` 与 `non_restorable_types: [COMMON_SECRET]`（仅密钥类永不还原为 `[REDACTED_<TYPE>]`；其余全部敏感项对云端遮蔽并自动还原给授权本人，`non_restorable_types` 启动校验禁止填入非密钥类型）；`placeholder_mode: stable_hash` 使用固定哈希代号保住云端 Prompt Caching。
-- **工具定义仅脱说明不炸协议**：默认启用 `mask_tool_descriptions: true`，仅遍历协议定义的工具 `description` 与 JSON Schema `description`（绝不触碰 `enum`/`const`/`default`/`examples`），走常规密钥 + PII/企业规则 + 词表管线并共用主请求还原上下文，同时隐藏本机 `~/.hermes/profiles/<name>` 路径（无论是否带尾斜杠），仅豁免已注册的精确工具名。
-- **严格全价格模式热切换与安全加固**：支持 `GET/POST /api/policy` 与请求头 `X-PasteGuard-Strict-Prices: 1`；`/api/policy` 默认拒绝浏览器跨站/带 `Origin` 请求且 `POST /api/policy` 必须配置 `server.policy_token`（或 `PASTEGUARD_POLICY_TOKEN`）或 `dashboard.auth` 鉴权（未配置时 fail-closed 返回 403），管理员开启严格模式后单次请求头只能升级不能降级。
-- 参考配置模板见 [`config.zh-enterprise.example.yaml`](config.zh-enterprise.example.yaml)。
+```bash
+# 最短路径：构建一体化镜像并仅向本机回环地址发布端口（config.example.yaml 默认 0.0.0.0:3000）
+docker build -f docker/Dockerfile -t pasteguard-zh:latest .
+docker run --rm -p 127.0.0.1:3000:3000 -v "$(pwd)/config.example.yaml:/pasteguard/config.yaml:ro" pasteguard-zh:latest
+```
 
 ---
 
-## What PasteGuard Protects
+<p align="center">
+  <img src="./assets/readme/section-proof.svg" width="100%" alt="01 · 先看真实脱敏对比，再决定要不要装">
+</p>
 
-PasteGuard is a local-first privacy layer for teams that cannot send raw client data, customer records, logs, credentials, or production details directly to model providers.
+中国企业在日常办公与制造现场推广 AI 时，最现实的矛盾往往不是“模型不够聪明”，而是**核心经营数据不敢直接发给云端**：客户全称、BOM 成本、采购底价、员工薪资、统一社会信用代码、银行账号、以及 Agent 工具定义里的本机路径和 API Key。
 
-It works in three places:
+**PasteGuard-ZH 把隐私闸门前置到本地网关**：只需把客户端的 Base URL 指向本机或内网代理，请求在出站前自动遮蔽敏感信息，模型回答经流式网关实时还原给本人。
 
-### Browser Chat
+<p align="center">
+  <img src="./assets/readme/before-after.svg" width="100%" alt="直连云端模型与接入 PasteGuard-ZH 的四项企业隐私对比：18类实体稳定哈希、仅密钥不可逆、工具说明安全脱敏、35MB ONNX 零 PyTorch">
+</p>
 
-**ChatGPT, Claude, and Gemini.** Paste customer notes, contracts, support tickets, candidate details, or internal context without sending the raw private values to the chat provider. You see the originals; the AI sees placeholders.
+### 一条真实往返（全部为合成示例数据）
 
-The experimental browser extension is available for ChatGPT, Claude, and Gemini.
+```text
+员工本地输入：
+  请核算 示例星澜精密机械有限公司（税号 91350100M000100Y43）的新品报价：
+  BOM成本 72元，公开售价 29.99美元，毛利率 28.5%，临时测试密钥 sk-example-demo000000000000
 
-**[Install the extension →](https://pasteguard.com/browser-extension)** · **[Chat docs →](https://pasteguard.com/docs/use-cases/chat)**
+云端模型实际收到（三档均衡默认模式 + stable_hash）：
+  请核算 [[UNLISTED_ORG_a91f2c]]（税号 [[CN_USCC_41d80e]]）的新品报价：
+  BOM成本 [[COST_FLOOR_3e7b10]]，公开售价 29.99美元，毛利率 28.5%，临时测试密钥 [REDACTED_API_KEY_SK]
 
-### Apps & APIs
-
-**Apps, SDKs, and internal AI products.** Point your application to PasteGuard instead of the provider directly.
-
-Change one base URL. PasteGuard masks the request, forwards it to the configured provider, and restores supported placeholders in the response.
-
-**[Apps & APIs docs](https://pasteguard.com/docs/use-cases/api-integration)**
-
-### Coding Agents
-
-**Codex, Claude Code, Cursor, Windsurf, Copilot, and other coding agents.** Agent prompts often include logs, stack traces, tickets, config files, test fixtures, and codebase context. PasteGuard masks secrets and PII before that context leaves your machine.
-
-**[Coding Agents docs](https://pasteguard.com/docs/use-cases/coding-tools)**
-
-## Built For Strict Privacy Rules
-
-PasteGuard is a privacy control point before AI providers. It can support regulated workflows, but it does not replace your legal, security, or compliance program.
-
-Use it when your current options are:
-
-- Do not use cloud AI for sensitive work
-- Redact client or production data manually
-- Switch to a local model even when a cloud provider would give better results
-- Build one-off masking code inside every app
-
-## Quick Start
-
-Run PasteGuard as a local proxy:
-
-```bash
-docker run --rm -p 3000:3000 ghcr.io/sgasser/pasteguard:latest
+网关流式回包自动还原给本人：
+  示例星澜精密机械有限公司（91350100M000100Y43）按 BOM成本 72元 核算合理……
+  注意：请求中的凭据已永久拦截为 [REDACTED_API_KEY_SK]，不会还原。
 ```
 
-If the detector in 0.9.3 exits with `SIGSEGV`, add `-e ORT_DISABLE_TELEMETRY=1`
-to `docker run`; see [installation troubleshooting](https://pasteguard.com/docs/installation).
+> **覆盖范围说明**：脱敏仅作用于已配置 `scan_roles` 的消息正文以及工具协议定义的 `description` 字段；显式加入 `masking.allowlist` 的内容，以及工具参数中的 `enum` / `const` / `default` / `examples`（为避免破坏结构化调用触发上游 400）按设计保留原样，请勿在工具枚举或默认值中放置客户名或凭据。
+>
+> 仓库当前本地实测验证：**TypeScript `556/556` 通过**（`tsc` + `biome` + `bun test`）、**Python 检测器 `111/111` 通过**（`ruff` + `pyright` 3.11/3.12/3.14 + `pytest` + 真实 ONNX 双语冒烟）。
 
-Open [localhost:3000/health](http://localhost:3000/health) to check the service.
+---
 
-The dashboard is disabled by default. Set `dashboard.enabled: true` in `config.yaml`
-to enable it; see [dashboard configuration](https://pasteguard.com/docs/configuration/overview#dashboard).
+<p align="center">
+  <img src="./assets/readme/section-arch.svg" width="100%" alt="02 · 三档中文策略与全链路架构">
+</p>
 
-Point your app or agent to PasteGuard instead of the provider:
+<p align="center">
+  <img src="./assets/readme/architecture.svg" width="100%" alt="PasteGuard-ZH 架构图：客户端经 3000 端口 Bun 网关调用 5002 端口 AstrLink ONNX 与中文三档规则检测器，脱敏后转发云端并流式还原">
+</p>
 
-| Target | PasteGuard URL | Original URL |
-|----------|----------------|--------------|
-| OpenAI | `http://localhost:3000/openai/v1` | `https://api.openai.com/v1` |
-| Anthropic | `http://localhost:3000/anthropic` | `https://api.anthropic.com` |
-| Codex CLI | `http://localhost:3000/codex` | `https://chatgpt.com/backend-api/codex` |
+## 核心能力与三档策略
+
+### 1. 仅密钥永久不可逆，其余敏感项云端遮蔽并自动还原
+
+PasteGuard-ZH 把「发云端保护」和「回包可读性」分得很清楚：
+
+| 分级 | 覆盖范围（默认开启 18 类实体） | 发往云端 | 回包给本人 |
+| --- | --- | --- | --- |
+| **密钥不可逆层** | `API_KEY_*`、`OPENSSH/PEM_PRIVATE_KEY`、`JWT/BEARER_TOKEN`、`ENV_PASSWORD/SECRET`、`CONNECTION_STRING`、`COMMON_SECRET` | 替换为 `[REDACTED_<TYPE>]` | **永不还原**（不写入还原映射表；配置非密钥进 `non_restorable_types` 会在启动校验被拒） |
+| **常规敏感可还原层** | `PERSON`、`LOCATION`、`EMAIL_ADDRESS`、`PHONE_NUMBER`、`CREDIT_CARD`、`IBAN_CODE`、`IP_ADDRESS`、`VAT_CODE`、`CN_RESIDENT_ID`、`CN_USCC`（GB 32100 校验）、`BANK_ACCOUNT`、`COST_FLOOR`（BOM/进价/底价）、`SALARY`、`UNLISTED_ORG`（中英文公司全称）、`STORE_NAME`、`CN_LANDLINE`、`CN_ADDRESS` + 自定义 `denylist` | 替换为稳定哈希 `[[TYPE_6位哈希]]` 或顺序 `[[TYPE_N]]` | **流式/JSON 自动还原**给有权限的发起人 |
+| **严格全价格层（按需开启）** | `STRICT_PRICE`（公开售价/报价/合同金额）、`STRICT_PROFIT`（毛利率/净利率/负毛利如 `-28.5%`/ACOS） | 默认放行分析；开启 `strict_all_prices: true` 后一并遮蔽 | 开启后同样自动还原 |
+
+### 2. 为中文企业与现代 AI Agent 专门补齐的五项工程能力
+
+- **35MB `AstrLink Guard` int8 ONNX 默认后端（零 PyTorch）**：采用 [QuantumNous/astrlink-guard](https://huggingface.co/QuantumNous/astrlink-guard)（Apache-2.0），CPU 推理约 **6–15ms**；内置 4 个模型文件（含 `config.json`）无条件 SHA-256 强校验，以及 508-token 重叠滑窗（长文与 Unicode 扩增文本不截断尾部实体）。仍可通过 `DETECTOR_BACKEND=gliner` 或 `none` 切换。
+- **中文业务规则与多行表格引擎**：支持 GB 32100 统一社会信用代码、GB 11643 身份证、上下文锚定银行账号、BOM 成本/采购进价/核定底价、薪资奖金、未收录中英文公司名、电商店铺、座机、详细地址、带业务词防误杀的中文人名，以及 Markdown / TSV / RFC-4180 多行引号 CSV 表格列精准识别。
+- **稳定哈希代号（Prompt Caching 友好）**：开启 `masking.placeholder_mode: stable_hash` 后，同一敏感实体在多轮对话里映射为固定密钥哈希代号，避免云端前缀变化导致 Prompt Caching 失效。
+- **协议级 Agent / MCP 工具说明脱敏（零 400 报错）**：默认 `mask_tool_descriptions: true`，仅遍历协议定义的工具 `description` 与 JSON Schema `description`（绝不触碰 `enum`、`const`、`default`、`examples`），走常规密钥 + PII/企业规则 + 词表管线并与主消息共用还原上下文；自动掩盖本机 `~/.hermes/profiles/<name>` 路径（无论是否带尾斜杠），仅豁免已注册的精确工具名；`mask` 与 `route` 双模式全覆盖，并同步对 OpenAI / Anthropic / Responses / Codex 历史工具参数重遮蔽。
+- **防降级策略热切换与内置看板**：支持 `GET/POST /api/policy` 与单次请求头 `X-PasteGuard-Strict-Prices: 1`；管理员开启严格模式后，客户端请求头或请求体**只能升级、绝不能降级**。
+
+---
+
+<p align="center">
+  <img src="./assets/readme/section-start.svg" width="100%" alt="03 · 三分钟跑通，自带中文企业安全默认值">
+</p>
+
+## 快速开始
+
+### 方式 A：Docker 一体化镜像（推荐）
+
+镜像内置 Bun 隐私网关（容器内默认 `:3000`）+ Python AstrLink ONNX 检测器（`:5002`）+ 离线验证过的 35MB 模型权重。注意：`config.zh-enterprise.example.yaml` 默认面向本机原生运行（`127.0.0.1:3100`），放入容器时需将容器内监听改为 `0.0.0.0:3000`（与 Dockerfile `EXPOSE 3000` / `HEALTHCHECK` 对齐），同时在宿主机仅发布到 `127.0.0.1:3000`：
+
+```bash
+# 1. 复制中文企业模板并适配容器内监听地址（真实配置放仓库外私密目录；密钥通过 -e 环境变量传入）
+cp config.zh-enterprise.example.yaml config.yaml
+sed -e 's/^  host: 127\.0\.0\.1/  host: 0.0.0.0/' -e 's/^  port: 3100/  port: 3000/' config.yaml > config.docker.yaml \
+  && mv config.docker.yaml config.yaml
+mkdir -p data
+# 注意：容器以非 root 用户 UID 65532 运行（docker/Dockerfile）。
+# Linux 宿主机建议执行以下权限收紧，使 UID 65532 可读配置、可写 data 且拒绝其他系统用户访问：
+#   sudo chown 65532:65532 config.yaml data && sudo chmod 600 config.yaml && sudo chmod 700 data
+
+# 2. 构建并运行（首次构建自动下载并校验 AstrLink Guard ONNX 模型；仅绑定宿主机回环地址 127.0.0.1）
+docker build -f docker/Dockerfile -t pasteguard-zh:latest .
+docker run --rm -p 127.0.0.1:3000:3000 \
+  -v "$(pwd)/config.yaml:/pasteguard/config.yaml:ro" \
+  -v "$(pwd)/data:/pasteguard/data" \
+  -e PASTEGUARD_POLICY_TOKEN="replace-with-strong-random-token" \
+  pasteguard-zh:latest
+```
+
+### 方式 B：本机原生运行（无需 Docker，零 PyTorch）
+
+本机原生运行直接使用 `config.zh-enterprise.example.yaml` 默认的 **`127.0.0.1:3100`**（无需改动监听地址）：
+
+```bash
+# 1. 启动 35MB ONNX 检测器（Python 3.11–3.14 + uv）
+cd detector
+uv sync --locked
+.venv/bin/uvicorn detector.app:app --host 127.0.0.1 --port 5002
+
+# 2. 另开终端启动 Bun 隐私代理（监听 http://127.0.0.1:3100）
+bun install --frozen-lockfile
+cp config.zh-enterprise.example.yaml config.yaml && chmod 600 config.yaml
+bun run src/index.ts
+```
+
+### 3. 客户端只需改一行 Base URL
+
+下表以 **Docker 方式（`127.0.0.1:3000`）** 为例；若采用**方式 B 本机原生运行**（`config.zh-enterprise.example.yaml` 默认），将端口改为 **`3100`** 即可：
+
+| 客户端 / 协议 | PasteGuard-ZH 地址（Docker `:3000` / 本机 `:3100`） | 原上游地址 |
+| --- | --- | --- |
+| OpenAI Chat / Responses | `http://127.0.0.1:3000/openai/v1`（本机 `:3100`） | `https://api.openai.com/v1` |
+| Anthropic Messages | `http://127.0.0.1:3000/anthropic`（本机 `:3100`） | `https://api.anthropic.com` |
+| Codex CLI | `http://127.0.0.1:3000/codex`（本机 `:3100`） | `https://chatgpt.com/backend-api/codex` |
+| 独立脱敏 API | `POST http://127.0.0.1:3000/api/mask`（本机 `:3100`） | — |
 
 ```python
 from openai import OpenAI
 
-client = OpenAI(base_url="http://localhost:3000/openai/v1")
+# Docker 默认 :3000；若按方式 B 使用 config.zh-enterprise.example.yaml 本机运行，改为 :3100
+client = OpenAI(base_url="http://127.0.0.1:3000/openai/v1")
+# Chat Completions 与 Responses API 均自动经过脱敏与流式还原
 ```
 
-Both `client.chat.completions.create(...)` and `client.responses.create(...)` pass through PasteGuard's privacy pipeline.
+---
 
-For custom config, persistent logs, Docker Compose, or
-[custom GLiNER models](https://pasteguard.com/docs/configuration/gliner):
-**[Read the docs](https://pasteguard.com/docs/installation)**.
+## 内置看板与安全策略
 
-## Privacy Modes
+- **可视化审计看板（Dashboard）**：默认关闭；在 `config.yaml` 设置 `dashboard.enabled: true` 并配置 `dashboard.auth` 后，访问 `http://127.0.0.1:3000/dashboard`（本机原生中文模板为 `:3100`）可查看每次请求的脱敏实体统计与脱敏后正文（支持 SQLite / Postgres，可设 `logging.log_masked_content: false` 关闭正文留存）。
+- **`/api/policy` Fail-Closed 鉴权**：
+  - 拒绝任何带 `Origin` 请求头或 `Sec-Fetch-Site: cross-site` 的浏览器请求（返回 `403` 且不附带 CORS）。
+  - `POST /api/policy` 必须配置 `server.policy_token`（或环境变量 `PASTEGUARD_POLICY_TOKEN`）或 `dashboard.auth`，两者均未配置时默认 **fail-closed 返回 `403`**。
+  - 鉴权采用恒定时间比较（SHA-256 + `timingSafeEqual`）。
+- **示例配置模板**：
+  - [`config.zh-enterprise.example.yaml`](config.zh-enterprise.example.yaml)（推荐：中文企业三档 + 稳定哈希 + 工具说明脱敏）
+  - [`config.example.yaml`](config.example.yaml)（通用默认配置，同样内置全部 18 类实体与仅密钥不可逆）
 
 <details>
-<summary><strong>Mask Mode</strong></summary>
+<summary>内置 Dashboard 界面预览与本地开发校验命令</summary>
 
-Mask Mode replaces PII and secrets with placeholders before sending the request to the upstream AI provider. Supported responses are restored before they return to the user.
+<p align="center">
+  <img src="./assets/dashboard.png" width="100%" alt="PasteGuard 内置审计 Dashboard 界面预览，展示请求统计与脱敏实体分布">
+</p>
+
+```bash
+# TypeScript 校验与单测
+bun run typecheck
+bun run typecheck:benchmarks
+bun run check
+bun test
+
+# Python 检测器校验与单测
+cd detector
+uv lock --check
+.venv/bin/ruff check .
+.venv/bin/ruff format . --check
+.venv/bin/pyright
+.venv/bin/python -m pytest -q
+```
 
 </details>
 
+---
+
+## 关于出品方与开源致谢
+
+### 禾田汽车零部件工厂厂二代出品
+
+本项目由 **禾田汽车零部件（[Hetian Auto Parts · hetianparts.com](https://hetianparts.com)）** 工厂厂二代在真实制造与外贸办公场景中打磨并开源。作为深耕汽车底盘售后件的实体工厂，我们在推进团队使用云端 AI 与 Agent 工具时，切身遇到过客户名、BOM 成本、采购底价、财务表格与工具密钥不能裸传云端的痛点——因此打造了这套**轻量、零 PyTorch、开箱即用**的中文企业增强版并全部开源，希望能帮助更多中国制造工厂与中小企业安全、务实地用好 AI。
+
+### 上游开源致谢（Apache-2.0）
+
+- **[sgasser/pasteguard](https://github.com/sgasser/pasteguard)**（Apache-2.0）：提供优雅的高性能代理骨架、OpenAI / Anthropic / Codex 协议适配、流式占位符还原器、Secrets Shield 与内置 Dashboard。
+- **[QuantumNous/astrlink-guard](https://huggingface.co/QuantumNous/astrlink-guard)**（Apache-2.0）：提供轻量高效的 35MB int8 ONNX 中英双语隐私与密钥识别模型，让普通 CPU 机器无需 PyTorch 即可毫秒级推理。
+
+---
+
 <details>
-<summary><strong>Route Mode</strong></summary>
+<summary><strong id="english-summary">English Summary · PasteGuard-ZH (Chinese Enterprise Edition)</strong></summary>
 
-Route Mode sends requests containing sensitive data to a local LLM such as Ollama, vLLM, or llama.cpp. Requests without sensitive data can still go to the configured cloud provider.
+**PasteGuard-ZH** is a Chinese enterprise-enhanced distribution of open-source [sgasser/pasteguard](https://github.com/sgasser/pasteguard) (Apache-2.0), created and open-sourced by a second-generation factory operator at **[Hetian Auto Parts](https://hetianparts.com)** (automotive chassis aftermarket manufacturer) to bring pragmatic, lightweight AI privacy protection to factories and SMBs.
 
-**[Route Mode docs](https://pasteguard.com/docs/concepts/route-mode)**
+- **35MB AstrLink Guard int8 ONNX default detector** ([QuantumNous/astrlink-guard](https://huggingface.co/QuantumNous/astrlink-guard), Apache-2.0): zero PyTorch, ~6–15ms CPU inference, unconditional SHA-256 verification on all 4 model files, and token-level sliding windowing.
+- **18 default entities + Chinese 3-tier business rules**: GB 32100 USCC tax codes, GB 11643 resident IDs, context-anchored bank accounts, BOM/purchase/floor costs, salaries, unlisted CN/EN company names, store names, landlines, addresses, and Markdown/TSV/RFC-4180 multiline CSV table columns, plus optional strict price/margin mode (`strict_all_prices`).
+- **Secrets-only irreversible default**: only secret types (`SecretEntityTypes` + `COMMON_SECRET`) are permanently replaced with `[REDACTED_<TYPE>]` and never stored in restore maps; all other sensitive entities are masked outbound (with optional `stable_hash` placeholders preserving Prompt Caching) and automatically restored in streaming/JSON responses.
+- **Protocol-safe Agent/MCP tool-description sanitizer**: walks only protocol-defined `description` fields (never `enum`/`const`/`default`/`examples`), masks local `~/.hermes/profiles/<name>` paths, and runs descriptions through the full secrets + PII/enterprise/denylist pipeline in both `mask` and `route` modes.
+- **Hardened `/api/policy` & built-in Dashboard**: rejects browser `Origin`/`Sec-Fetch-Site: cross-site` requests, requires timing-safe `server.policy_token` (`PASTEGUARD_POLICY_TOKEN`) or `dashboard.auth` (fail-closed 403 otherwise), and prevents per-request downgrade of admin-enforced strict price mode.
+- **Live Landing Page & Interactive Demo**: [https://kelinpan0524-cell.github.io/pasteguard-zh/](https://kelinpan0524-cell.github.io/pasteguard-zh/)
 
 </details>
 
-## What It Catches
+## 许可与安全
 
-**Personal data**: Names, locations, emails, phone numbers, credit cards, IBANs, IP addresses, EU VAT numbers, and Chinese Resident ID numbers. Detection is multilingual.
-
-**Secrets**: API keys for providers such as OpenAI, Anthropic, Stripe, AWS, and GitHub; SSH and PEM private keys; JWT tokens; bearer tokens; passwords; and connection strings.
-
-Both are detected and masked in real time, including streaming responses.
-
-## Dashboard
-
-Every request is logged with masking details. See what was detected, what was masked, and what reached the provider.
-
-<img src="assets/dashboard.png" width="100%" alt="PasteGuard Dashboard">
-
-[localhost:3000](http://localhost:3000)
-
-## How Detection Works
-
-The detector combines checksums and format checks for structured values with a
-semantic backend for names and places. GLiNER is currently the only backend.
-See [Semantic Backends](https://pasteguard.com/docs/configuration/semantic-backends).
-
-## Tech Stack
-
-[Bun](https://bun.sh) · [Hono](https://hono.dev) · [GLiNER](https://github.com/urchade/GLiNER) + [python-stdnum](https://arthurdejong.org/python-stdnum/) ([`detector/`](detector/)) · SQLite or Postgres
-
-## Contributing
-
-See [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines on how to contribute.
-
-## License
-
-[Apache 2.0](LICENSE)
+- 开源协议：[Apache License 2.0](LICENSE)（完整保留上游版权与声明）
+- 安全漏洞披露：请见 [SECURITY.md](SECURITY.md)

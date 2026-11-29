@@ -1,0 +1,98 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="410" viewBox="0 0 1200 410" role="img" aria-labelledby="title desc">
+  <title id="title">PasteGuard-ZH：面向中文企业的轻量 AI 隐私脱敏代理</title>
+  <desc id="desc">基于 35MB AstrLink Guard ONNX 与中文三档规则引擎，在请求发往云端模型前自动遮蔽客户、成本、税号与密钥，回包实时还原给本人，仅密钥永久不可逆拦截。</desc>
+
+  <defs>
+    <clipPath id="hero-clip">
+      <rect width="1200" height="410" rx="26"/>
+    </clipPath>
+  </defs>
+
+  <g clip-path="url(#hero-clip)">
+    <!-- Primary graphite canvas -->
+    <rect width="1200" height="410" fill="#1B1B1D"/>
+
+    <!-- Subtle 24-degree precision red corner wedge (top-right, restrained accent) -->
+    <polygon points="1032,0 1200,0 1200,75" fill="#E61F18"/>
+
+    <!-- Structural divider lines -->
+    <path d="M0 58H1200M638 58V410" stroke="#2D2D31" stroke-width="1.5"/>
+    <rect x="52" y="56" width="124" height="4" rx="2" fill="#E61F18"/>
+  </g>
+
+  <rect x="1" y="1" width="1198" height="408" rx="25" fill="none" stroke="#323236" stroke-width="2"/>
+
+  <!-- Top metadata bar -->
+  <g font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="16" font-weight="700">
+    <text x="52" y="36" fill="#F4F4F5" letter-spacing="1.2">PASTEGUARD-ZH · CHINESE ENTERPRISE EDITION</text>
+    <text x="612" y="36" text-anchor="end" fill="#A1A1AA" font-weight="500">APACHE-2.0</text>
+    <text x="670" y="36" fill="#A1A1AA" font-weight="600">LIVE ROUND-TRIP PROOF</text>
+  </g>
+
+  <!-- Left column: Native shield mark + Title + Plain-language promise + Verified metrics -->
+  <g transform="translate(52 86)">
+    <!-- Project-native geometric shield icon -->
+    <g>
+      <rect width="62" height="62" rx="14" fill="#141416" stroke="#E61F18" stroke-width="2.5"/>
+      <path d="M31 12L49 19V32C49 42.5 41.3 49.6 31 53C20.7 49.6 13 42.5 13 32V19L31 12Z" fill="none" stroke="#FFFFFF" stroke-width="3.2" stroke-linejoin="round"/>
+      <path d="M23 31.5L28.5 37L40 25" fill="none" stroke="#E61F18" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/>
+    </g>
+
+    <g font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Hiragino Sans GB',sans-serif">
+      <text x="80" y="48" fill="#FFFFFF" font-size="50" font-weight="700" letter-spacing="-0.8">PasteGuard-ZH</text>
+      <text x="0" y="112" fill="#F4F4F5" font-size="25" font-weight="700">让中文企业放心用云端 AI，核心数据不裸奔</text>
+      <text x="0" y="148" fill="#A1A1AA" font-size="19" font-weight="400">出站自动遮蔽客户/成本/税号，回包自动还原给本人</text>
+      <text x="0" y="178" fill="#A1A1AA" font-size="19" font-weight="400">仅密钥类永久拦截 · 稳定哈希保住云端 Prompt Caching</text>
+    </g>
+
+    <!-- 4 Verified Fact Pills -->
+    <g transform="translate(0 214)" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="17" font-weight="700">
+      <rect width="126" height="44" rx="10" fill="#27272A" stroke="#3F3F46" stroke-width="1.5"/>
+      <text x="63" y="28" text-anchor="middle" fill="#FFFFFF">35MB ONNX</text>
+
+      <rect x="138" width="128" height="44" rx="10" fill="#27272A" stroke="#3F3F46" stroke-width="1.5"/>
+      <text x="202" y="28" text-anchor="middle" fill="#FFFFFF">6-15ms CPU</text>
+
+      <rect x="278" width="122" height="44" rx="10" fill="#27272A" stroke="#3F3F46" stroke-width="1.5"/>
+      <text x="339" y="28" text-anchor="middle" fill="#FFFFFF">18 Entities</text>
+
+      <rect x="412" width="138" height="44" rx="10" fill="#3B1112" stroke="#E61F18" stroke-width="1.5"/>
+      <text x="481" y="28" text-anchor="middle" fill="#FCA5A5">Zero PyTorch</text>
+    </g>
+  </g>
+
+  <!-- Right column: Concrete Masked / Restored Round-Trip Card -->
+  <g transform="translate(668 82)">
+    <rect width="484" height="296" rx="16" fill="#111113" stroke="#323236" stroke-width="1.5"/>
+    <path d="M0 44H484" stroke="#2D2D31" stroke-width="1.5"/>
+    <circle cx="22" cy="22" r="5.5" fill="#E61F18"/>
+    <text x="38" y="28" fill="#E4E4E7" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="16" font-weight="600">proxy :3000 ↔ detector :5002</text>
+
+    <!-- Step 1: User Input -->
+    <g transform="translate(18 60)">
+      <rect width="448" height="62" rx="10" fill="#1C1C20" stroke="#2E2E34"/>
+      <rect x="12" y="10" width="66" height="22" rx="6" fill="#27272A"/>
+      <text x="45" y="26" text-anchor="middle" fill="#D4D4D8" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="13" font-weight="700">INPUT</text>
+      <text x="88" y="27" fill="#A1A1AA" font-family="-apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif" font-size="15">员工本地输入（含客户、成本、密钥）</text>
+      <text x="14" y="51" fill="#F4F4F5" font-family="-apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif" font-size="17">星澜精密机械 · BOM成本 72元 · sk-example-…</text>
+    </g>
+
+    <!-- Step 2: Cloud Sees -->
+    <g transform="translate(18 134)">
+      <rect width="448" height="66" rx="10" fill="#1C1C20" stroke="#E61F18" stroke-width="1.5"/>
+      <rect x="12" y="10" width="66" height="22" rx="6" fill="#E61F18"/>
+      <text x="45" y="26" text-anchor="middle" fill="#FFFFFF" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="13" font-weight="700">CLOUD</text>
+      <text x="88" y="27" fill="#FCA5A5" font-family="-apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif" font-size="15">云端模型实际收到（脱敏占位符）</text>
+      <text x="14" y="53" fill="#E4E4E7" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="13.5">[[ORG_a91f2c]] · [[COST_3e7b10]] · [REDACTED_API_KEY_SK]</text>
+    </g>
+
+    <!-- Step 3: Restored Reply -->
+    <g transform="translate(18 212)">
+      <rect width="448" height="66" rx="10" fill="#141F18" stroke="#22C55E" stroke-width="1.5"/>
+      <rect x="12" y="10" width="76" height="22" rx="6" fill="#166534"/>
+      <text x="50" y="26" text-anchor="middle" fill="#DCFCE7" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="13" font-weight="700">REPLY</text>
+      <text x="98" y="27" fill="#86EFAC" font-family="-apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif" font-size="15">回包实时还原给本人 · 仅密钥永不还原</text>
+      <text x="14" y="53" fill="#F4F4F5" font-family="-apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif" font-size="16.5">星澜精密机械 · 72元 · [REDACTED_API_KEY_SK]</text>
+    </g>
+  </g>
+</svg>
