@@ -248,8 +248,8 @@ const Header: FC = () => (
 				—
 			</span>
 			<div class="flex items-center gap-2 px-3 py-1.5 bg-surface border border-border rounded-full text-xs text-text-secondary shadow-sm">
-				<div class="w-[7px] h-[7px] bg-success rounded-full animate-pulse-dot" />
-				<span data-i18n="live">实时监控</span>
+				<div id="live-dot" class="w-[7px] h-[7px] bg-success rounded-full animate-pulse-dot" />
+				<span id="live-text" data-i18n="live">实时监控</span>
 			</div>
 		</div>
 	</header>
@@ -333,7 +333,7 @@ const StatCard: FC<{
 };
 
 const Charts: FC = () => (
-	<div class="grid grid-cols-1 gap-4 mb-8 [&[data-mode='route']]:grid-cols-2">
+	<div id="charts-grid" class="grid grid-cols-1 gap-4 mb-8 [&[data-mode='route']]:grid-cols-2">
 		<div
 			id="provider-chart"
 			class="route-only bg-surface border border-border-subtle rounded-xl p-6 shadow-sm animate-fade-in"
@@ -456,6 +456,7 @@ const I18N = {
     pageTitle: 'PasteGuard-ZH 脱敏引擎看板',
     toggleBtn: 'EN',
     live: '实时监控',
+    liveError: '连接异常',
     modeMask: '脱敏模式 (MASK)',
     modeRoute: '路由模式 (ROUTE)',
     totalRequests: '请求总数',
@@ -481,10 +482,11 @@ const I18N = {
     colScanTime: '扫描耗时',
     loadingRequests: '正在加载请求记录…',
     noRequestsYet: '暂无请求记录',
+    loadLogsFailed: '日志加载失败，等待重试（HTTP ',
     statusOk: '正常',
     browserExtension: '浏览器扩展',
     secretDetected: '已检测',
-    noPiiInRequest: '本次请求未检测到敏感信息',
+    noPiiInRequest: '本次请求未检测到敏感信息或密钥',
     maskedContentNotLogged: '已关闭脱敏正文留存（仅记录脱敏类别与统计指标）',
     noEntitiesDetected: '未检测到敏感实体',
     instanceOne: '次',
@@ -494,6 +496,7 @@ const I18N = {
     pageTitle: 'PasteGuard-ZH Dashboard',
     toggleBtn: '中文',
     live: 'Live',
+    liveError: 'Offline',
     modeMask: 'MASK',
     modeRoute: 'ROUTE',
     totalRequests: 'Total Requests',
@@ -519,10 +522,11 @@ const I18N = {
     colScanTime: 'Scan Time',
     loadingRequests: 'Loading requests...',
     noRequestsYet: 'No requests yet',
+    loadLogsFailed: 'Failed to load logs (HTTP ',
     statusOk: 'OK',
     browserExtension: 'Browser Extension',
     secretDetected: 'DETECTED',
-    noPiiInRequest: 'No PII detected in this request',
+    noPiiInRequest: 'No PII or secrets detected in this request',
     maskedContentNotLogged: 'Masked content not logged',
     noEntitiesDetected: 'No entities detected',
     instanceOne: 'instance',
@@ -591,6 +595,8 @@ let currentMode = null;
 let expandedRowId = null;
 let lastStats = null;
 let lastLogs = null;
+let statsLoadFailed = false;
+let logsLoadErrorStatus = null;
 
 function t(key) {
   return (I18N[currentLang] && I18N[currentLang][key]) || I18N.zh[key] || key;
@@ -603,6 +609,20 @@ function formatEntityLabel(code) {
     return ENTITY_LABELS_ZH[raw];
   }
   return raw;
+}
+
+function setLiveStatus(ok) {
+  const dot = document.getElementById('live-dot');
+  const textEl = document.getElementById('live-text');
+  if (dot) {
+    dot.className = ok
+      ? 'w-[7px] h-[7px] bg-success rounded-full animate-pulse-dot'
+      : 'w-[7px] h-[7px] bg-error rounded-full';
+  }
+  if (textEl) {
+    textEl.setAttribute('data-i18n', ok ? 'live' : 'liveError');
+    textEl.textContent = ok ? t('live') : t('liveError');
+  }
 }
 
 function applyStaticLang() {
@@ -621,7 +641,11 @@ function toggleLang() {
   saveStoredLang(currentLang);
   applyStaticLang();
   if (lastStats) renderStats(lastStats);
-  if (lastLogs) renderLogs(lastLogs);
+  if (logsLoadErrorStatus !== null) {
+    renderLogsError(logsLoadErrorStatus);
+  } else if (lastLogs) {
+    renderLogs(lastLogs);
+  }
 }
 window.toggleLang = toggleLang;
 
@@ -629,6 +653,10 @@ function renderStats(data) {
   if (currentMode !== data.mode) {
     currentMode = data.mode;
     document.body.dataset.mode = data.mode;
+    const statsGrid = document.getElementById('stats-grid');
+    if (statsGrid) statsGrid.dataset.mode = data.mode;
+    const chartsGrid = document.getElementById('charts-grid');
+    if (chartsGrid) chartsGrid.dataset.mode = data.mode;
   }
 
   document.getElementById('total-requests').textContent = data.total_requests.toLocaleString();
@@ -687,10 +715,19 @@ function renderStats(data) {
 async function fetchStats() {
   try {
     const res = await fetch('/dashboard/api/stats');
+    if (!res.ok) {
+      statsLoadFailed = true;
+      setLiveStatus(false);
+      return;
+    }
     const data = await res.json();
+    statsLoadFailed = false;
     lastStats = data;
+    setLiveStatus(logsLoadErrorStatus === null);
     renderStats(data);
   } catch (err) {
+    statsLoadFailed = true;
+    setLiveStatus(false);
     console.error('Failed to fetch stats:', err);
   }
 }
@@ -731,13 +768,13 @@ function toggleRow(logId) {
   }
 }
 
-function formatMaskedPreview(maskedContent, entities) {
+function formatMaskedPreview(maskedContent, entities, secretsDetected) {
   if (maskedContent) {
     return escapeHtml(maskedContent)
       .replace(/\\[\\[([A-Za-z0-9_]+_[0-9a-zA-Z]+)\\]\\]/g, '<span class="bg-accent-bg text-accent px-1 py-0.5 rounded-sm font-medium">[[$1]]</span>')
       .replace(/\\[REDACTED_([A-Za-z0-9_]+)\\]/g, '<span class="bg-error/10 text-error px-1 py-0.5 rounded-sm font-medium">[REDACTED_$1]</span>');
   }
-  if (!entities || entities.length === 0) {
+  if ((!entities || entities.length === 0) && !secretsDetected) {
     return '<span class="text-text-muted">' + escapeHtml(t('noPiiInRequest')) + '</span>';
   }
   return '<span class="text-text-muted">' + escapeHtml(t('maskedContentNotLogged')) + '</span>';
@@ -783,6 +820,13 @@ function sourceBadgeClass(source) {
   if (source === 'local') return 'bg-success/10 text-success';
   if (source === 'browser_extension') return 'bg-teal/10 text-teal';
   return 'bg-accent/10 text-accent';
+}
+
+function renderLogsError(statusCode) {
+  const tbody = document.getElementById('logs-body');
+  if (!tbody) return;
+  const suffix = statusCode ? statusCode + ')' : 'ERR)';
+  tbody.innerHTML = '<tr><td colspan="7"><div class="text-center py-10 text-error"><div class="text-sm font-medium">' + escapeHtml(t('loadLogsFailed') + suffix) + '</div></div></td></tr>';
 }
 
 function renderLogs(data) {
@@ -833,7 +877,7 @@ function renderLogs(data) {
 
     const detailContent = isError && log.error_message
       ? '<div class="font-mono text-xs leading-relaxed text-error bg-error/10 border border-error/20 rounded-lg p-3 whitespace-pre-wrap break-words">' + escapeHtml(log.error_message) + '</div>'
-      : '<div class="font-mono text-xs leading-relaxed text-text-secondary bg-surface border border-border-subtle rounded-lg p-3 whitespace-pre-wrap break-words">' + formatMaskedPreview(log.masked_content, entities) + '</div>';
+      : '<div class="font-mono text-xs leading-relaxed text-text-secondary bg-surface border border-border-subtle rounded-lg p-3 whitespace-pre-wrap break-words">' + formatMaskedPreview(log.masked_content, entities, secretsDetected) + '</div>';
 
     const detailRow =
       '<tr id="detail-' + logId + '" class="' + (isExpanded ? 'detail-row-visible' : 'hidden') + '">' +
@@ -849,10 +893,21 @@ function renderLogs(data) {
 async function fetchLogs() {
   try {
     const res = await fetch('/dashboard/api/logs?limit=50');
+    if (!res.ok) {
+      logsLoadErrorStatus = res.status;
+      setLiveStatus(false);
+      renderLogsError(res.status);
+      return;
+    }
     const data = await res.json();
+    logsLoadErrorStatus = null;
     lastLogs = data;
+    setLiveStatus(!statsLoadFailed);
     renderLogs(data);
   } catch (err) {
+    logsLoadErrorStatus = 0;
+    setLiveStatus(false);
+    renderLogsError(0);
     console.error('Failed to fetch logs:', err);
   }
 }
