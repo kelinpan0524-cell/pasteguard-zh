@@ -440,7 +440,7 @@ def _detect_table_cells(text: str, *, strict_all_prices: bool) -> list[Span]:
             sep = "|"
         elif "\t" in raw_hdr:
             sep = "\t"
-        elif "," in raw_hdr:
+        elif "," in raw_hdr or raw_hdr.lstrip(" \t").startswith('"'):
             sep = ","
         if sep is None:
             i += 1

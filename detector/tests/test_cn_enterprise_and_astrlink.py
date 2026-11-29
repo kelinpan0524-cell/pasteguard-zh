@@ -117,6 +117,21 @@ def test_cn_enterprise_structured_tables_markdown_and_csv_variants():
     assert "31.40" in bal_q[COST_FLOOR]
     assert "18.50" in bal_q[COST_FLOOR]
 
+    # Multiline quoted CSV header in first column and second column (CRLF & LF)
+    csv_multiline_hdr_first = '"采购进价\r\n（元）",商品名称\r\n18.50,示例垫片\r\n'
+    bal_h1 = _by_type(
+        csv_multiline_hdr_first,
+        detect_cn_enterprise(csv_multiline_hdr_first, strict_all_prices=False),
+    )
+    assert "18.50" in bal_h1[COST_FLOOR]
+
+    csv_multiline_hdr_second = '商品名称,"采购进价\n（元）"\n示例垫片,22.90\n'
+    bal_h2 = _by_type(
+        csv_multiline_hdr_second,
+        detect_cn_enterprise(csv_multiline_hdr_second, strict_all_prices=False),
+    )
+    assert "22.90" in bal_h2[COST_FLOOR]
+
 
 def test_astrlink_local_dir_sha256_verification(tmp_path: Path):
     # Tampered config.json must fail SHA-256 verification by default
