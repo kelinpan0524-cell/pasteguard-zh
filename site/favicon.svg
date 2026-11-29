@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="PasteGuard-ZH">
+  <rect width="64" height="64" rx="14" fill="#1B1B1D"/>
+  <path d="M32 10L51 17.5V31.5C51 43 42.8 50.6 32 54.5C21.2 50.6 13 43 13 31.5V17.5L32 10Z" fill="none" stroke="#FFFFFF" stroke-width="3.6" stroke-linejoin="round"/>
+  <path d="M23 32L29 38L41.5 25" fill="none" stroke="#E61F18" stroke-width="4.2" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
