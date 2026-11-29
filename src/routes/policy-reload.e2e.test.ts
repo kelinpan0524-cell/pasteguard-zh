@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { Hono } from "hono";
 import { getConfig, reloadConfig, setConfigForTest, setRuntimeStrictAllPrices } from "../config";
 import { getLogger, Logger, normalizeRequestSource } from "../logging/logger";
+import { PIIDetector } from "../pii/detect";
 
 mock.module("../logging/logger", () => ({
   getLogger,
@@ -77,7 +78,10 @@ dashboard:
     }) as typeof fetch;
 
     const app = new Hono();
-    app.route("/api", createApiRoutes());
+    app.route(
+      "/api",
+      createApiRoutes(() => new PIIDetector()),
+    );
     app.route(
       "/dashboard",
       createDashboardRoutes(undefined, async () => ".built {}"),
@@ -96,13 +100,21 @@ dashboard:
     expect(body1.masked).toContain("新增供应商乙");
     expect(observedDetectorBodies.at(-1)?.entities).toEqual(["PERSON", "EMAIL_ADDRESS"]);
 
-    // 2. Invalid YAML with unresolved tag must fail closed (500) AND not log YAML/secret lines
+    // 2. Duplicate YAML keys or unresolved tags must fail closed (500) AND not log YAML/secret lines
     const prevCfgRef = getConfig();
     const warnSpy = spyOn(console, "warn").mockImplementation(() => {});
     const errSpy = spyOn(console, "error").mockImplementation(() => {});
     try {
-      writeFileSync(
-        cfgPath,
+      for (const badYaml of [
+        `
+mode: mask
+providers: {}
+server:
+  policy_token: first-secret-should-not-log
+  policy_token: second-secret-should-not-log
+pii_detection:
+  detector_url: http://localhost:5002
+`,
         `
 mode: mask
 providers: {}
@@ -112,22 +124,27 @@ server:
 pii_detection:
   detector_url: http://localhost:5002
 `,
-      );
-      const badRes = await app.request("/api/policy/reload", {
-        method: "POST",
-        headers: { Authorization: "Bearer e2e-reload-secret" },
-      });
-      expect(badRes.status).toBe(500);
-      expect(await badRes.json()).toEqual({
-        error: { message: "Failed to reload configuration", type: "config_reload_error" },
-      });
-      expect(getConfig()).toBe(prevCfgRef);
+      ]) {
+        writeFileSync(cfgPath, badYaml);
+        const badRes = await app.request("/api/policy/reload", {
+          method: "POST",
+          headers: { Authorization: "Bearer e2e-reload-secret" },
+        });
+        expect(badRes.status).toBe(500);
+        expect(await badRes.json()).toEqual({
+          error: { message: "Failed to reload configuration", type: "config_reload_error" },
+        });
+        expect(getConfig()).toBe(prevCfgRef);
+        expect(getConfig().server.policy_token).toBe("e2e-reload-secret");
+      }
       const loggedText = [...warnSpy.mock.calls, ...errSpy.mock.calls]
         .flat()
         .map(String)
         .join("\n");
       expect(loggedText).not.toContain("LEAK_TAG");
       expect(loggedText).not.toContain("super-secret-token-value");
+      expect(loggedText).not.toContain("first-secret-should-not-log");
+      expect(loggedText).not.toContain("second-secret-should-not-log");
     } finally {
       warnSpy.mockRestore();
       errSpy.mockRestore();
