@@ -1,5 +1,6 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
-import { parse as parseYaml } from "yaml";
+import { resolve } from "node:path";
+import { parseDocument } from "yaml";
 import { z } from "zod";
 
 // Schema definitions
@@ -328,12 +329,13 @@ function substituteEnvVarsInObject(obj: unknown): unknown {
 /**
  * Loads configuration from YAML file with environment variable substitution
  */
-export function loadConfig(configPath?: string): Config {
+function loadConfigWithPath(configPath?: string): { config: Config; resolvedPath: string } {
   const paths = configPath
     ? [configPath]
     : ["./config.yaml", "./config.yml", "./config.example.yaml"];
 
   let configFile: string | null = null;
+  let foundPath: string | null = null;
 
   for (const path of paths) {
     if (existsSync(path)) {
@@ -343,17 +345,30 @@ export function loadConfig(configPath?: string): Config {
         );
       }
       configFile = readFileSync(path, "utf-8");
+      foundPath = path;
       break;
     }
   }
 
-  if (!configFile) {
+  if (!configFile || !foundPath) {
     throw new Error(
       `No config file found. Tried: ${paths.join(", ")}\nCreate a config.yaml file or copy config.example.yaml`,
     );
   }
 
-  const rawConfig = parseYaml(configFile);
+  let rawConfig: unknown;
+  try {
+    const doc = parseDocument(configFile, { logLevel: "silent" });
+    if (doc.errors.length > 0 || doc.warnings.some((w) => w.code === "TAG_RESOLVE_FAILED")) {
+      throw new Error("Invalid configuration: YAML syntax error");
+    }
+    rawConfig = doc.toJS();
+  } catch (err) {
+    if (err instanceof Error && err.message === "Invalid configuration: YAML syntax error") {
+      throw err;
+    }
+    throw new Error("Invalid configuration: YAML syntax error");
+  }
   const configWithEnv = substituteEnvVarsInObject(rawConfig);
 
   const result = ConfigSchema.safeParse(configWithEnv);
@@ -366,18 +381,38 @@ export function loadConfig(configPath?: string): Config {
     throw new Error("Invalid configuration");
   }
 
-  return result.data;
+  return { config: result.data, resolvedPath: resolve(foundPath) };
+}
+
+export function loadConfig(configPath?: string): Config {
+  return loadConfigWithPath(configPath).config;
 }
 
 // Singleton config instance
 let configInstance: Config | null = null;
+let loadedConfigPath: string | undefined;
 let runtimeStrictAllPrices: boolean | null = null;
 
 export function getConfig(): Config {
   if (!configInstance) {
-    configInstance = loadConfig();
+    const loaded = loadConfigWithPath();
+    configInstance = loaded.config;
+    loadedConfigPath = loaded.resolvedPath;
   }
   return configInstance;
+}
+
+export function reloadConfig(configPath?: string): Config {
+  const targetPath = configPath ?? loadedConfigPath;
+  const loaded = loadConfigWithPath(targetPath);
+  configInstance = loaded.config;
+  loadedConfigPath = loaded.resolvedPath;
+  return configInstance;
+}
+
+export function setConfigForTest(config: Config | null, configPath?: string): void {
+  configInstance = config;
+  loadedConfigPath = configPath !== undefined ? resolve(configPath) : undefined;
 }
 
 export function setRuntimeStrictAllPrices(value: boolean | null): void {

@@ -29,21 +29,24 @@ function buildDashboardCss(): Promise<string> {
  * Creates the dashboard routes, behind basic auth when `auth` is set
  */
 export function createDashboardRoutes(
-	auth: DashboardAuth = getConfig().dashboard.auth,
+	auth?: DashboardAuth,
 	buildStyles: () => Promise<string> = buildDashboardCss,
 ): Hono {
+	const hasExplicitAuth = auth !== undefined;
 	const routes = new Hono();
 
-	if (auth) {
-		routes.use(
-			"*",
-			basicAuth({
-				username: auth.username,
-				password: auth.password,
-				realm: "PasteGuard Dashboard",
-			}),
-		);
-	}
+	routes.use("*", async (c, next) => {
+		const activeAuth = hasExplicitAuth ? auth : getConfig().dashboard.auth;
+		if (!activeAuth) {
+			return next();
+		}
+		const middleware = basicAuth({
+			username: activeAuth.username,
+			password: activeAuth.password,
+			realm: "PasteGuard Dashboard",
+		});
+		return middleware(c, next);
+	});
 
 	// Build the CSS on the first request and reuse it. hono-tailwind's tailwind() middleware
 	// rebuilds it on every request unless it writes the CSS to a file on disk.

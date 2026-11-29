@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, mock, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, mock, test } from "bun:test";
 import { Hono } from "hono";
 import type { PIIEntity } from "../pii/detect";
 
@@ -14,7 +14,8 @@ mock.module("../logging/logger", () => ({
 
 // Enable every secret type so the ordering test doesn't depend on the ambient config.
 const realConfig = await import("../config");
-const baseConfig = realConfig.getConfig();
+const origGetConfig = realConfig.getConfig;
+const baseConfig = origGetConfig();
 const testConfig = {
   ...baseConfig,
   server: { ...baseConfig.server },
@@ -44,16 +45,40 @@ const testConfig = {
     ],
   },
 };
-mock.module("../config", () => ({ ...realConfig, getConfig: () => testConfig }));
+let useTestConfig = true;
+mock.module("../config", () => ({
+  ...realConfig,
+  getConfig: () => (useTestConfig ? testConfig : origGetConfig()),
+}));
 
 // Import after mocks are set up
 const { createApiRoutes } = await import("./api");
+
+const originalMasking = {
+  ...testConfig.masking,
+  allowlist: [...testConfig.masking.allowlist],
+  denylist: [...testConfig.masking.denylist],
+};
+
+beforeAll(() => {
+  useTestConfig = true;
+});
+
+afterAll(() => {
+  useTestConfig = false;
+  realConfig.setRuntimeStrictAllPrices(null);
+});
 
 afterEach(() => {
   realConfig.setRuntimeStrictAllPrices(null);
   delete testConfig.server.policy_token;
   delete testConfig.dashboard.auth;
   testConfig.pii_detection.strict_all_prices = false;
+  testConfig.masking = {
+    ...originalMasking,
+    allowlist: [...originalMasking.allowlist],
+    denylist: [...originalMasking.denylist],
+  };
 });
 
 const app = new Hono();
@@ -682,5 +707,124 @@ describe("GET/POST /api/policy security", () => {
       body: JSON.stringify({ strict_all_prices: true }),
     });
     expect(ok.status).toBe(200);
+  });
+
+  test("POST /api/policy/reload enforces fail-closed auth, reloads denylist into /api/mask, and preserves strict policy", async () => {
+    const { mkdtempSync, rmSync, writeFileSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+
+    const prevEnv = process.env.PASTEGUARD_POLICY_TOKEN;
+    delete process.env.PASTEGUARD_POLICY_TOKEN;
+    const dir = mkdtempSync(join(tmpdir(), "pasteguard-api-reload-"));
+    const cfgPath = join(dir, "config.yaml");
+
+    try {
+      const unconfigured = await app.request("/api/policy/reload", { method: "POST" });
+      expect(unconfigured.status).toBe(403);
+
+      testConfig.server.policy_token = "reload-secret-token";
+      const crossSite = await app.request("/api/policy/reload", {
+        method: "POST",
+        headers: {
+          Origin: "https://evil.example",
+          Authorization: "Bearer reload-secret-token",
+        },
+      });
+      expect(crossSite.status).toBe(403);
+
+      const unauthorized = await app.request("/api/policy/reload", { method: "POST" });
+      expect(unauthorized.status).toBe(401);
+
+      writeFileSync(
+        cfgPath,
+        `
+mode: mask
+providers: {}
+server:
+  policy_token: reload-secret-token
+pii_detection:
+  detector_url: http://localhost:5002
+  strict_all_prices: false
+masking:
+  denylist:
+    - pattern: "测试新增供应商丙"
+      type: SUPPLIER_NAME
+      regex: false
+`,
+      );
+
+      realConfig.setRuntimeStrictAllPrices(true);
+      const reloadApp = new Hono();
+      reloadApp.route(
+        "/api",
+        createApiRoutes(
+          () => ({ detectPII: mockDetectPII }),
+          () => {
+            const reloaded = realConfig.loadConfig(cfgPath);
+            testConfig.masking = reloaded.masking;
+            return reloaded;
+          },
+        ),
+      );
+
+      const okRes = await reloadApp.request("/api/policy/reload", {
+        method: "POST",
+        headers: { Authorization: "Bearer reload-secret-token" },
+      });
+      expect(okRes.status).toBe(200);
+      expect(await okRes.json()).toEqual({
+        ok: true,
+        reloaded: true,
+        denylist_count: 1,
+        allowlist_count: 1,
+        entities_count: 18,
+        strict_all_prices: true,
+      });
+
+      const policyRes = await reloadApp.request("/api/policy");
+      expect(policyRes.status).toBe(200);
+      expect(await policyRes.json()).toMatchObject({
+        strict_all_prices: true,
+        denylist_count: 1,
+        allowlist_count: 1,
+      });
+
+      const maskRes = await reloadApp.request("/api/mask", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text: "请核对测试新增供应商丙的报价" }),
+      });
+      expect(maskRes.status).toBe(200);
+      const maskBody = (await maskRes.json()) as { masked: string };
+      expect(maskBody.masked).not.toContain("测试新增供应商丙");
+      expect(maskBody.masked).toContain("[[SUPPLIER_NAME_");
+
+      // Invalid reload preserves previous working config and hides disk error details
+      const failApp = new Hono();
+      failApp.route(
+        "/api",
+        createApiRoutes(
+          () => ({ detectPII: mockDetectPII }),
+          () => {
+            throw new Error("/secret/path/config.yaml failed");
+          },
+        ),
+      );
+      const failRes = await failApp.request("/api/policy/reload", {
+        method: "POST",
+        headers: { Authorization: "Bearer reload-secret-token" },
+      });
+      expect(failRes.status).toBe(500);
+      const failBody = (await failRes.json()) as { error: { message: string; type: string } };
+      expect(failBody.error).toEqual({
+        message: "Failed to reload configuration",
+        type: "config_reload_error",
+      });
+      expect(testConfig.masking.denylist).toHaveLength(1);
+    } finally {
+      if (prevEnv !== undefined) process.env.PASTEGUARD_POLICY_TOKEN = prevEnv;
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
