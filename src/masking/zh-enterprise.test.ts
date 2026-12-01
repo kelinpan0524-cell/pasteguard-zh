@@ -292,7 +292,7 @@ describe("pasteguard-zh protocol-aware tool description sanitizer & smart denyli
           function: {
             name: "lookup_part",
             description:
-              "Inspect ALT and SKU-123 metrics, but protect ALT PRECISION LTD, SYNACME, and WALTER SMITH.",
+              "Inspect ALT and SKU-123 metrics, but protect ALT SYNTHETIC VENDOR 01, SYNACME, and SYNTHETIC WALTER 01.",
           },
         },
       ],
@@ -306,7 +306,7 @@ describe("pasteguard-zh protocol-aware tool description sanitizer & smart denyli
       denylist: [
         { pattern: "ALT", type: "CUSTOMER_NAME", regex: false },
         { pattern: "SKU-123", type: "CUSTOMER_NAME", regex: false },
-        { pattern: "ALT PRECISION LTD", type: "CUSTOMER_NAME", regex: false },
+        { pattern: "ALT SYNTHETIC VENDOR 01", type: "CUSTOMER_NAME", regex: false },
         { pattern: "SYNACME", type: "CUSTOMER_NAME", regex: false },
       ],
       secretsConfig: {
@@ -318,9 +318,16 @@ describe("pasteguard-zh protocol-aware tool description sanitizer & smart denyli
         scan_roles: ["user", "system"],
       },
       detectPII: async (text) => {
-        const idx = text.indexOf("WALTER SMITH");
+        const idx = text.indexOf("SYNTHETIC WALTER 01");
         return idx >= 0
-          ? [{ entity_type: "PERSON", start: idx, end: idx + "WALTER SMITH".length, score: 0.95 }]
+          ? [
+              {
+                entity_type: "PERSON",
+                start: idx,
+                end: idx + "SYNTHETIC WALTER 01".length,
+                score: 0.95,
+              },
+            ]
           : [];
       },
     });
@@ -328,9 +335,57 @@ describe("pasteguard-zh protocol-aware tool description sanitizer & smart denyli
     const desc = result.request.tools[0].function.description;
     expect(desc).toContain("ALT");
     expect(desc).toContain("SKU-123");
-    expect(desc).not.toContain("ALT PRECISION LTD");
+    expect(desc).not.toContain("ALT SYNTHETIC VENDOR 01");
     expect(desc).not.toContain("SYNACME");
-    expect(desc).not.toContain("WALTER SMITH");
+    expect(desc).not.toContain("SYNTHETIC WALTER 01");
+  });
+
+  test("does not un-mask fragments left after slicing protected tool names or placeholders", async () => {
+    const req = {
+      model: "gpt-4o",
+      messages: [{ role: "user", content: "hi" }],
+      tools: [
+        {
+          type: "function",
+          function: {
+            name: "lookup_part",
+            description: "Inspect ALT lookup_part, CTRsk-example-demo000000000000, and ALT.",
+          },
+        },
+      ],
+    };
+
+    const result = await sanitizeOutboundToolDescriptions(req, {
+      allowlist: [
+        { pattern: "ALT", regex: false },
+        { pattern: "CTR", regex: false },
+      ],
+      denylist: [
+        { pattern: "ALT lookup_part", type: "CUSTOMER_NAME", regex: false },
+        { pattern: "CTR\\[REDACTED_API_KEY_SK\\]", type: "CUSTOMER_NAME", regex: true },
+        { pattern: "ALT", type: "CUSTOMER_NAME", regex: false },
+        { pattern: "CTR", type: "CUSTOMER_NAME", regex: false },
+      ],
+      secretsConfig: {
+        enabled: true,
+        action: "mask",
+        entities: ["API_KEY_SK"],
+        max_scan_chars: 200000,
+        log_detected_types: true,
+        scan_roles: ["user", "system"],
+      },
+      detectPII: async () => [],
+    });
+
+    const desc = result.request.tools[0].function.description;
+    expect(desc).not.toContain("ALT lookup_part");
+    expect(desc).not.toContain("CTR[REDACTED_API_KEY_SK]");
+    expect(desc).toContain("lookup_part");
+    expect(desc).toContain("[REDACTED_API_KEY_SK]");
+    expect(desc).toContain("and ALT.");
+    expect(desc).toMatch(
+      /\[\[CUSTOMER_NAME_[^\]]+\]\]lookup_part, \[\[CUSTOMER_NAME_[^\]]+\]\]\[REDACTED_API_KEY_SK\], and ALT\./,
+    );
   });
 
   test("GET/POST /api/policy enforces auth, rejects browser headers, and prevents header downgrade", async () => {

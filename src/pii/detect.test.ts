@@ -411,7 +411,7 @@ describe("PIIDetector", () => {
       const config = getConfig();
       const previousAllowlist = config.masking.allowlist;
       const previousDenylist = config.masking.denylist;
-      const msg = "Compare CTR, ALT, SKU-42, ALT PRECISION LTD, and CTR Logistics";
+      const msg = "Compare CTR, ALT, SKU-42, ALT SYNTHETIC VENDOR 01, and CTR SYNTHETIC CARRIER 01";
       config.masking.allowlist = [
         { pattern: "CTR", regex: false },
         { pattern: "ALT", regex: false },
@@ -421,8 +421,8 @@ describe("PIIDetector", () => {
         { pattern: "(?<![A-Za-z0-9])CTR(?![A-Za-z0-9])", type: "CUSTOMER_NAME", regex: true },
         { pattern: "ALT", type: "CUSTOMER_NAME", regex: false },
         { pattern: "SKU-42", type: "CUSTOMER_NAME", regex: false },
-        { pattern: "ALT PRECISION LTD", type: "CUSTOMER_NAME", regex: false },
-        { pattern: "CTR Logistics", type: "CUSTOMER_NAME", regex: false },
+        { pattern: "ALT SYNTHETIC VENDOR 01", type: "CUSTOMER_NAME", regex: false },
+        { pattern: "CTR SYNTHETIC CARRIER 01", type: "CUSTOMER_NAME", regex: false },
       ];
       mockDetector({ [msg]: [] });
 
@@ -434,7 +434,7 @@ describe("PIIDetector", () => {
         );
 
         const maskedTexts = result.spanEntities[0].map((e) => msg.slice(e.start, e.end));
-        expect(maskedTexts).toEqual(["ALT PRECISION LTD", "CTR Logistics"]);
+        expect(maskedTexts).toEqual(["ALT SYNTHETIC VENDOR 01", "CTR SYNTHETIC CARRIER 01"]);
       } finally {
         config.masking.allowlist = previousAllowlist;
         config.masking.denylist = previousDenylist;
@@ -721,19 +721,19 @@ describe("PIIDetector", () => {
     });
 
     test("does not let short ASCII allowlist literals un-mask longer detected entities", () => {
-      const text = "WALTER SMITH at FIRST PRECISION LTD bought ELECTRIC MOTOR CO";
+      const text = "SYNTHETIC WALTER 01 at FIRST SYNTHETIC CORP 01 bought ELECTRIC SYNTHETIC CO 01";
       const entities = [
-        { entity_type: "PERSON", start: 0, end: "WALTER SMITH".length, score: 0.9 },
+        { entity_type: "PERSON", start: 0, end: "SYNTHETIC WALTER 01".length, score: 0.9 },
         {
           entity_type: "UNLISTED_ORG",
-          start: text.indexOf("FIRST PRECISION LTD"),
-          end: text.indexOf("FIRST PRECISION LTD") + "FIRST PRECISION LTD".length,
+          start: text.indexOf("FIRST SYNTHETIC CORP 01"),
+          end: text.indexOf("FIRST SYNTHETIC CORP 01") + "FIRST SYNTHETIC CORP 01".length,
           score: 0.92,
         },
         {
           entity_type: "UNLISTED_ORG",
-          start: text.indexOf("ELECTRIC MOTOR CO"),
-          end: text.indexOf("ELECTRIC MOTOR CO") + "ELECTRIC MOTOR CO".length,
+          start: text.indexOf("ELECTRIC SYNTHETIC CO 01"),
+          end: text.indexOf("ELECTRIC SYNTHETIC CO 01") + "ELECTRIC SYNTHETIC CO 01".length,
           score: 0.92,
         },
       ];
@@ -764,13 +764,13 @@ describe("PIIDetector", () => {
 
   describe("filterExactAllowlistedEntities", () => {
     test("only un-masks denylist matches that match an allowlist literal or anchored regex in full", () => {
-      const text = "CTR, ALT, SKU-123, ALT PRECISION LTD, CTR Logistics";
+      const text = "CTR, ALT, SKU-123, ALT SYNTHETIC VENDOR 01, CTR SYNTHETIC CARRIER 01";
       const denylisted = [
         { entity_type: "CUSTOMER_NAME", start: 0, end: 3, score: 1 },
         { entity_type: "CUSTOMER_NAME", start: 5, end: 8, score: 1 },
         { entity_type: "CUSTOMER_NAME", start: 10, end: 17, score: 1 },
-        { entity_type: "CUSTOMER_NAME", start: 19, end: 36, score: 1 },
-        { entity_type: "CUSTOMER_NAME", start: 38, end: 51, score: 1 },
+        { entity_type: "CUSTOMER_NAME", start: 19, end: 42, score: 1 },
+        { entity_type: "CUSTOMER_NAME", start: 44, end: 68, score: 1 },
       ];
       const allowlist = [
         { pattern: "CTR", regex: false },
@@ -781,9 +781,22 @@ describe("PIIDetector", () => {
       const result = filterExactAllowlistedEntities(text, denylisted, allowlist);
 
       expect(result.map((e) => text.slice(e.start, e.end))).toEqual([
-        "ALT PRECISION LTD",
-        "CTR Logistics",
+        "ALT SYNTHETIC VENDOR 01",
+        "CTR SYNTHETIC CARRIER 01",
       ]);
+    });
+
+    test("does not un-mask exact allowlist literals when adjacent to ASCII alphanumeric characters", () => {
+      const text = "SALT and ALT";
+      const denylisted = [
+        { entity_type: "CUSTOMER_NAME", start: 1, end: 4, score: 1 },
+        { entity_type: "CUSTOMER_NAME", start: 9, end: 12, score: 1 },
+      ];
+      const allowlist = [{ pattern: "ALT", regex: false }];
+
+      const result = filterExactAllowlistedEntities(text, denylisted, allowlist);
+
+      expect(result).toEqual([{ entity_type: "CUSTOMER_NAME", start: 1, end: 4, score: 1 }]);
     });
   });
 
@@ -837,6 +850,20 @@ describe("PIIDetector", () => {
       );
 
       expect(result).toEqual([{ entity_type: "PROJECT_NAME", start: 29, end: 37, score: 1 }]);
+    });
+
+    test("checks allowlist before slicing placeholders so partial fragments like ALT[[ORG_1]] stay masked", () => {
+      const result = findDenylistedEntities(
+        "ALT[[ORG_1]] and ALT",
+        [
+          { pattern: "ALT\\[\\[ORG_1\\]\\]", type: "CUSTOMER_NAME", regex: true },
+          { pattern: "ALT", type: "CUSTOMER_NAME", regex: false },
+        ],
+        ["[[ORG_1]]"],
+        [{ pattern: "ALT", regex: false }],
+      );
+
+      expect(result).toEqual([{ entity_type: "CUSTOMER_NAME", start: 0, end: 3, score: 1 }]);
     });
   });
 

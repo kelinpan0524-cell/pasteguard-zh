@@ -596,16 +596,16 @@ describe("POST /api/mask", () => {
       { pattern: "(?<![A-Za-z0-9])ALT(?![A-Za-z0-9])", type: "CUSTOMER_NAME", regex: true },
       { pattern: "CTR", type: "CUSTOMER_NAME", regex: false },
       { pattern: "SKU-123", type: "CUSTOMER_NAME", regex: false },
-      { pattern: "ALT PRECISION LTD", type: "CUSTOMER_NAME", regex: false },
+      { pattern: "ALT SYNTHETIC VENDOR 01", type: "CUSTOMER_NAME", regex: false },
       { pattern: "SYNACME", type: "CUSTOMER_NAME", regex: false },
     ];
-    const input = "Check ALT, CTR, SKU-123, ALT PRECISION LTD, SYNACME, WALTER SMITH";
-    const personStart = input.indexOf("WALTER SMITH");
+    const input = "Check ALT, CTR, SKU-123, ALT SYNTHETIC VENDOR 01, SYNACME, SYNTHETIC WALTER 01";
+    const personStart = input.indexOf("SYNTHETIC WALTER 01");
     mockDetectPII.mockResolvedValueOnce([
       {
         entity_type: "PERSON",
         start: personStart,
-        end: personStart + "WALTER SMITH".length,
+        end: personStart + "SYNTHETIC WALTER 01".length,
         score: 0.95,
       },
     ]);
@@ -621,9 +621,9 @@ describe("POST /api/mask", () => {
     expect(body.masked).toContain("ALT");
     expect(body.masked).toContain("CTR");
     expect(body.masked).toContain("SKU-123");
-    expect(body.masked).not.toContain("ALT PRECISION LTD");
+    expect(body.masked).not.toContain("ALT SYNTHETIC VENDOR 01");
     expect(body.masked).not.toContain("SYNACME");
-    expect(body.masked).not.toContain("WALTER SMITH");
+    expect(body.masked).not.toContain("SYNTHETIC WALTER 01");
   });
 });
 

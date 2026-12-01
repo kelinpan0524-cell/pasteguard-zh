@@ -3,7 +3,6 @@ import { HEALTH_CHECK_TIMEOUT_MS } from "../constants/timeouts";
 import type { RequestExtractor } from "../masking/types";
 import {
   filterAllowlistedEntities,
-  filterExactAllowlistedEntities,
   findDenylistedEntities,
   mergeDenylistEntities,
   type PIIEntity,
@@ -128,21 +127,22 @@ export class PIIDetector {
         continue;
       }
 
-      const denylistedEntities = filterExactAllowlistedEntities(
+      const denylistedEntities = findDenylistedEntities(
         span.text,
-        findDenylistedEntities(span.text, denylist, knownPlaceholders),
+        denylist,
+        knownPlaceholders,
         allowlist,
       );
       const detectedEntities = config.pii_detection.enabled
         ? await this.detectPII(span.text, options)
         : [];
+      const filteredEntities = filterAllowlistedEntities(span.text, detectedEntities, allowlist);
       const uncoveredEntities = subtractPlaceholderOverlaps(
         span.text,
-        detectedEntities,
+        filteredEntities,
         knownPlaceholders,
       );
-      const filteredEntities = filterAllowlistedEntities(span.text, uncoveredEntities, allowlist);
-      spanEntities.push(mergeDenylistEntities(filteredEntities, denylistedEntities));
+      spanEntities.push(mergeDenylistEntities(uncoveredEntities, denylistedEntities));
     }
 
     const allEntities = spanEntities.flat();

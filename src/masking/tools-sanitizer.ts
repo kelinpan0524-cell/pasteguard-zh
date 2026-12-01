@@ -19,7 +19,6 @@
 import type { AllowlistPattern, DenylistPattern, SecretsDetectionConfig } from "../config";
 import {
   filterAllowlistedEntities,
-  filterExactAllowlistedEntities,
   findDenylistedEntities,
   mergeDenylistEntities,
   type PIIEntity,
@@ -159,19 +158,18 @@ async function sanitizeDescription(text: string, state: SanitizeState): Promise<
   const toolNameSpans = findProtectedToolNameSpans(out, state.protectedToolNames);
 
   const detectedPII = state.detectPII ? await state.detectPII(out) : [];
-  const uncoveredPII = subtractProtectedSpans(
-    subtractPlaceholderOverlaps(out, detectedPII, knownPlaceholders),
+  const filteredPII = subtractProtectedSpans(
+    subtractPlaceholderOverlaps(
+      out,
+      filterAllowlistedEntities(out, detectedPII, state.allowlist),
+      knownPlaceholders,
+    ),
     toolNameSpans,
   );
-  const filteredPII = filterAllowlistedEntities(out, uncoveredPII, state.allowlist);
 
-  const denylisted = filterExactAllowlistedEntities(
-    out,
-    subtractProtectedSpans(
-      findDenylistedEntities(out, state.denylist, knownPlaceholders),
-      toolNameSpans,
-    ),
-    state.allowlist,
+  const denylisted = subtractProtectedSpans(
+    findDenylistedEntities(out, state.denylist, knownPlaceholders, state.allowlist),
+    toolNameSpans,
   );
 
   const entitiesToMask = mergeDenylistEntities(filteredPII, denylisted);

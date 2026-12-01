@@ -123,6 +123,7 @@ export function findDenylistedEntities(
   text: string,
   denylist: DenylistPattern[],
   knownPlaceholders: readonly string[] = [],
+  allowlist: AllowlistPattern[] = [],
 ): PIIEntity[] {
   if (denylist.length === 0 || !text) return [];
 
@@ -131,7 +132,8 @@ export function findDenylistedEntities(
       ? findRegexMatches(text, pattern, type, Boolean(case_insensitive))
       : findLiteralMatches(text, pattern, type),
   );
-  return subtractPlaceholderOverlaps(text, matches, knownPlaceholders);
+  const filtered = filterExactAllowlistedEntities(text, matches, allowlist);
+  return subtractPlaceholderOverlaps(text, filtered, knownPlaceholders);
 }
 
 // Additive merge: a denylist match extends coverage but never shrinks an overlapping detector span; overlaps become their union and the detector type wins.
@@ -169,6 +171,13 @@ function isAsciiAlnum(char: string | undefined): boolean {
   return char !== undefined && ASCII_ALNUM_RE.test(char);
 }
 
+function hasAsciiTokenBoundaries(text: string, start: number, end: number): boolean {
+  if (start >= end) return false;
+  const leftOk = !isAsciiAlnum(text[start]) || start === 0 || !isAsciiAlnum(text[start - 1]);
+  const rightOk = !isAsciiAlnum(text[end - 1]) || end === text.length || !isAsciiAlnum(text[end]);
+  return leftOk && rightOk;
+}
+
 function containsBoundedLiteral(haystack: string, needle: string): boolean {
   if (!needle) return false;
   if (haystack === needle) return true;
@@ -199,6 +208,7 @@ export function filterAllowlistedEntities(
   if (allowlist.length === 0) return entities;
 
   return entities.filter((entity) => {
+    if (!hasAsciiTokenBoundaries(text, entity.start, entity.end)) return true;
     const detectedText = text.slice(entity.start, entity.end);
     return !allowlist.some(({ pattern, regex }) => {
       if (regex) {
@@ -218,6 +228,7 @@ export function filterExactAllowlistedEntities(
   if (allowlist.length === 0) return entities;
 
   return entities.filter((entity) => {
+    if (!hasAsciiTokenBoundaries(text, entity.start, entity.end)) return true;
     const detectedText = text.slice(entity.start, entity.end);
     return !allowlist.some(({ pattern, regex }) => {
       if (regex) {

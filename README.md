@@ -52,7 +52,7 @@ docker run --rm -p 127.0.0.1:3000:3000 -v "$(pwd)/config.example.yaml:/pasteguar
   注意：请求中的凭据已永久拦截为 [REDACTED_API_KEY_SK]，不会还原。
 ```
 
-> **覆盖范围说明**：脱敏仅作用于已配置 `scan_roles` 的消息正文以及工具协议定义的 `description` 字段；`masking.allowlist` 仅按整词/词边界豁免并精确覆盖同词条 `denylist` 命中，绝不因短词子串误放行更长实体（例如放行 `ALT` 不会漏放 `WALTER SMITH` 或 `ALT PRECISION LTD`）；工具参数中的 `enum` / `const` / `default` / `examples`（为避免破坏结构化调用触发上游 400）按设计保留原样，请勿在工具枚举或默认值中放置客户名或凭据。
+> **覆盖范围说明**：脱敏仅作用于已配置 `scan_roles` 的消息正文以及工具协议定义的 `description` 字段；`masking.allowlist` 仅按整词/词边界豁免并精确覆盖同词条 `denylist` 命中，绝不因短词子串误放行更长实体（例如放行 `ALT` 不会漏放 `SYNTHETIC WALTER 01` 或 `ALT SYNTHETIC VENDOR 01`）；工具参数中的 `enum` / `const` / `default` / `examples`（为避免破坏结构化调用触发上游 400）按设计保留原样，请勿在工具枚举或默认值中放置客户名或凭据。
 >
 > 仓库已接入 CI 持续验证：TypeScript 校验与单测（`tsc` + `biome` + `bun test`，推荐 Bun 1.3.14+ / `oven/bun:1-slim`）、Python 检测器多版本检查（`ruff` + `pyright` + `pytest`，覆盖 Python 3.11 / 3.12 / 3.14）以及 Docker 真实 ONNX 双语冒烟测试。
 
