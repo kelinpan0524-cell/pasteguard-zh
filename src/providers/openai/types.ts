@@ -34,6 +34,7 @@ export const OpenAIMessageSchema = z
   .object({
     role: z.enum(["system", "developer", "user", "assistant", "tool", "function"]),
     content: OpenAIMessageContentSchema.optional(),
+    reasoning_content: z.string().nullable().optional(),
   })
   .passthrough();
 

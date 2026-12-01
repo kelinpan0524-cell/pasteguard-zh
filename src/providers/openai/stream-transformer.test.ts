@@ -726,4 +726,79 @@ describe("createUnmaskingStream", () => {
     expect(events.map((event) => event.id)).toEqual(["chunk-arguments", "chunk-arguments"]);
     expect(output).not.toContain("chunk-late-usage");
   });
+
+  test("restores split placeholders inside streaming delta.reasoning_content without dropping content or tool_calls", async () => {
+    const context = createMaskingContext();
+    context.mapping["[[PERSON_1]]"] = "Alice";
+    context.mapping["[[EMAIL_ADDRESS_1]]"] = "alice@acme.example";
+
+    const chunks = [
+      createSSEEvent({
+        id: "chunk-r1",
+        object: "chat.completion.chunk",
+        created: 1,
+        model: "deepseek-reasoner",
+        choices: [
+          { index: 0, delta: { reasoning_content: "Checking [[PER" }, finish_reason: null },
+        ],
+      }),
+      createSSEEvent({
+        id: "chunk-r2",
+        object: "chat.completion.chunk",
+        created: 2,
+        model: "deepseek-reasoner",
+        choices: [
+          {
+            index: 0,
+            delta: {
+              reasoning_content: "SON_1]] record; ",
+              content: "Hi [[PER",
+            },
+            finish_reason: null,
+          },
+        ],
+      }),
+      createSSEEvent({
+        id: "chunk-r3",
+        object: "chat.completion.chunk",
+        created: 3,
+        model: "deepseek-reasoner",
+        choices: [
+          {
+            index: 0,
+            delta: {
+              reasoning_content: "contact [[EMAIL_ADDRESS_1]]",
+              content: "SON_1]]!",
+              tool_calls: [
+                { index: 0, function: { arguments: '{"email":"[[EMAIL_ADDRESS_1]]"}' } },
+              ],
+            },
+            finish_reason: "tool_calls",
+          },
+        ],
+      }),
+      "data: [DONE]\n\n",
+    ];
+
+    const output = await consumeStream(
+      createUnmaskingStream(createSSEStream(chunks), context, defaultConfig),
+    );
+    const events = parseJsonEvents(output);
+    const reasoningJoined = events
+      .flatMap((e) => e.choices)
+      .map((c) => c.delta.reasoning_content)
+      .filter((v): v is string => typeof v === "string")
+      .join("");
+    const contentJoined = events
+      .flatMap((e) => e.choices)
+      .map((c) => c.delta.content)
+      .filter((v): v is string => typeof v === "string")
+      .join("");
+
+    expect(reasoningJoined).toBe("Checking Alice record; contact alice@acme.example");
+    expect(contentJoined).toBe("Hi Alice!");
+    expect(collectToolArguments(events, 0, 0)).toBe('{"email":"alice@acme.example"}');
+    expect(output).not.toContain("[[PERSON_1]]");
+    expect(output).not.toContain("[[EMAIL_ADDRESS_1]]");
+  });
 });

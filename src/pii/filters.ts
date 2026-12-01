@@ -10,6 +10,34 @@ export interface PIIEntity {
 
 // Denylist matches are exact (operator-configured), so they carry full confidence.
 const DENYLIST_MATCH_SCORE = 1;
+export const LOCAL_PROFILE_PATH_ENTITY_TYPE = "LOCAL_PROFILE_PATH";
+const LOCAL_PROFILE_PATH_RE =
+  /(?:~|(?:\/[A-Za-z0-9._-]+){1,16})\/\.hermes\/profiles\/[A-Za-z0-9_-](?:[A-Za-z0-9._-]{0,62}[A-Za-z0-9_-])?(?=\/)/g;
+
+/**
+ * Detect local agent profile path prefixes up to `<home>/.hermes/profiles/<profile>`
+ * as single atomic reversible spans so denylist/detector entities cannot split or
+ * overwrite the local profile directory segment.
+ */
+export function findLocalProfilePathEntities(
+  text: string,
+  knownPlaceholders: readonly string[] = [],
+): PIIEntity[] {
+  if (!text?.includes("/.hermes/profiles/")) return [];
+
+  const matches: PIIEntity[] = [];
+  for (const match of text.matchAll(LOCAL_PROFILE_PATH_RE)) {
+    if (match.index === undefined || match[0].length === 0) continue;
+    if (match[0].includes("..")) continue;
+    matches.push({
+      entity_type: LOCAL_PROFILE_PATH_ENTITY_TYPE,
+      start: match.index,
+      end: match.index + match[0].length,
+      score: DENYLIST_MATCH_SCORE,
+    });
+  }
+  return subtractPlaceholderOverlaps(text, matches, knownPlaceholders);
+}
 
 function findLiteralMatches(text: string, pattern: string, type: string): PIIEntity[] {
   const matches: PIIEntity[] = [];

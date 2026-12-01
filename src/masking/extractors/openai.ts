@@ -340,10 +340,7 @@ export const openaiExtractor: RequestExtractor<OpenAIRequest, OpenAIResponse> = 
           partIndex: 0,
           role: msg.role,
         });
-        continue;
-      }
-
-      if (Array.isArray(msg.content)) {
+      } else if (Array.isArray(msg.content)) {
         for (let partIdx = 0; partIdx < msg.content.length; partIdx++) {
           const part = msg.content[partIdx] as OpenAIContentPart;
           if (part.type === "text" && typeof part.text === "string") {
@@ -357,40 +354,61 @@ export const openaiExtractor: RequestExtractor<OpenAIRequest, OpenAIResponse> = 
           }
         }
       }
+
+      if (typeof msg.reasoning_content === "string" && msg.reasoning_content.length > 0) {
+        spans.push({
+          text: msg.reasoning_content,
+          path: `messages[${msgIdx}].reasoning_content`,
+          messageIndex: msgIdx,
+          partIndex: -1,
+          role: msg.role,
+        });
+      }
     }
 
     return spans;
   },
 
   applyMasked(request: OpenAIRequest, maskedSpans: MaskedSpan[]): OpenAIRequest {
-    const lookup = new Map<string, string>();
+    const byPath = new Map<string, string>();
+    const byIndex = new Map<string, string>();
     for (const span of maskedSpans) {
-      lookup.set(`${span.messageIndex}:${span.partIndex}`, span.maskedText);
+      if (span.path) {
+        byPath.set(span.path, span.maskedText);
+      }
+      byIndex.set(`${span.messageIndex}:${span.partIndex}`, span.maskedText);
     }
 
     const maskedMessages = request.messages.map((msg, msgIdx) => {
-      if (typeof msg.content === "string") {
-        const key = `${msgIdx}:0`;
-        const masked = lookup.get(key);
-        if (masked !== undefined) {
-          return { ...msg, content: masked };
-        }
-        return msg;
-      }
+      let nextMsg = msg;
 
-      if (Array.isArray(msg.content)) {
+      if (typeof msg.content === "string") {
+        const masked = byPath.get(`messages[${msgIdx}].content`) ?? byIndex.get(`${msgIdx}:0`);
+        if (masked !== undefined) {
+          nextMsg = { ...nextMsg, content: masked };
+        }
+      } else if (Array.isArray(msg.content)) {
         const transformedContent = msg.content.map((part: OpenAIContentPart, partIdx: number) => {
-          const key = `${msgIdx}:${partIdx}`;
-          const masked = lookup.get(key);
+          const masked =
+            byPath.get(`messages[${msgIdx}].content[${partIdx}].text`) ??
+            byIndex.get(`${msgIdx}:${partIdx}`);
           if (part.type === "text" && masked !== undefined) {
             return { ...part, text: masked };
           }
           return part;
         });
-        return { ...msg, content: transformedContent };
+        nextMsg = { ...nextMsg, content: transformedContent };
       }
 
-      return msg;
+      if (typeof msg.reasoning_content === "string") {
+        const maskedReasoning =
+          byPath.get(`messages[${msgIdx}].reasoning_content`) ?? byIndex.get(`${msgIdx}:-1`);
+        if (maskedReasoning !== undefined) {
+          nextMsg = { ...nextMsg, reasoning_content: maskedReasoning };
+        }
+      }
+
+      return nextMsg;
     });
 
     return { ...request, messages: maskedMessages };
@@ -405,12 +423,16 @@ export const openaiExtractor: RequestExtractor<OpenAIRequest, OpenAIResponse> = 
       ...response,
       choices: response.choices.map((choice) => {
         const toolCalls = choice.message.tool_calls;
+        const reasoningContent = choice.message.reasoning_content;
 
         return {
           ...choice,
           message: {
             ...choice.message,
             content: unmaskContent(choice.message.content, context, formatValue),
+            ...(typeof reasoningContent === "string"
+              ? { reasoning_content: restorePlaceholders(reasoningContent, context, formatValue) }
+              : {}),
             ...(Array.isArray(toolCalls)
               ? { tool_calls: unmaskToolCalls(toolCalls, context, formatValue) }
               : {}),

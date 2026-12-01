@@ -26,6 +26,7 @@ import {
   mergeDenylistEntities,
   subtractPlaceholderOverlaps,
 } from "../pii/detect";
+import { findLocalProfilePathEntities, subtractProtectedSpans } from "../pii/filters";
 import { mask as maskPII } from "../pii/mask";
 import { detectSecrets } from "../secrets/detect";
 import { maskSecrets } from "../secrets/mask";
@@ -219,19 +220,29 @@ async function maskHandler(c: Context, getDetector: DetectorProvider) {
         ...Object.keys(context.mapping),
         ...(context.irreversiblePlaceholders ?? []),
       ];
+      const profilePathEntities = findLocalProfilePathEntities(maskedText, knownPhs);
       const filteredEntities = filterAllowlistedEntities(
         maskedText,
         piiEntities,
         config.masking.allowlist,
       );
-      const uncoveredEntities = subtractPlaceholderOverlaps(maskedText, filteredEntities, knownPhs);
-      const denylistedEntities = findDenylistedEntities(
-        maskedText,
-        config.masking.denylist,
-        knownPhs,
-        config.masking.allowlist,
+      const uncoveredEntities = subtractProtectedSpans(
+        subtractPlaceholderOverlaps(maskedText, filteredEntities, knownPhs),
+        profilePathEntities,
       );
-      const entitiesToMask = mergeDenylistEntities(uncoveredEntities, denylistedEntities);
+      const denylistedEntities = subtractProtectedSpans(
+        findDenylistedEntities(
+          maskedText,
+          config.masking.denylist,
+          knownPhs,
+          config.masking.allowlist,
+        ),
+        profilePathEntities,
+      );
+      const entitiesToMask = mergeDenylistEntities(
+        mergeDenylistEntities(uncoveredEntities, denylistedEntities),
+        profilePathEntities,
+      );
 
       const keysBefore = new Set(Object.keys(context.mapping));
       const irrevBefore = new Set(context.irreversiblePlaceholders ?? []);

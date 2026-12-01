@@ -49,6 +49,7 @@ export function createUnmaskingStream(
   const encoder = new TextEncoder();
   let lineBuffer = "";
   const restorer = new StreamRestorer({ piiContext, secretsContext, config });
+  const reasoningRestorer = new StreamRestorer({ piiContext, secretsContext, config });
   const argumentChannelsByPosition = new Map<string, ToolArgumentChannel>();
   const formatValue = createRestoreFormatter(config);
   const formatArgumentValue = (original: string) =>
@@ -230,6 +231,25 @@ export function createUnmaskingStream(
         }
       }
 
+      function flushReasoning() {
+        const flushed = reasoningRestorer.flush();
+
+        if (flushed) {
+          enqueueEvent({
+            id: `flush-reasoning-${Date.now()}`,
+            object: "chat.completion.chunk",
+            created: Math.floor(Date.now() / 1000),
+            choices: [
+              {
+                index: 0,
+                delta: { reasoning_content: flushed },
+                finish_reason: null,
+              },
+            ],
+          });
+        }
+      }
+
       function flushContent() {
         const flushed = restorer.flush();
 
@@ -261,6 +281,7 @@ export function createUnmaskingStream(
         if (data !== undefined) {
           if (data === "[DONE]") {
             flushArgumentChannels();
+            flushReasoning();
             flushContent();
             terminated = true;
             controller.enqueue(encoder.encode("data: [DONE]\n\n"));
@@ -270,14 +291,33 @@ export function createUnmaskingStream(
           try {
             const parsed = JSON.parse(data);
             const hasRestoredToolArguments = isRecord(parsed) && restoreToolArguments(parsed);
-            const content = parsed.choices?.[0]?.delta?.content;
+            const delta =
+              isRecord(parsed) &&
+              Array.isArray(parsed.choices) &&
+              isRecord(parsed.choices[0]) &&
+              isRecord(parsed.choices[0].delta)
+                ? parsed.choices[0].delta
+                : undefined;
+            const reasoning = delta?.reasoning_content;
+            const content = delta?.content;
 
-            if (typeof content === "string" && content !== "") {
+            let touchedTextDelta = false;
+            let hasVisibleTextDelta = false;
+
+            if (delta && typeof reasoning === "string" && reasoning !== "") {
+              touchedTextDelta = true;
+              const restoredReasoning = reasoningRestorer.restoreChunk(reasoning);
+              delta.reasoning_content = restoredReasoning;
+              if (restoredReasoning) hasVisibleTextDelta = true;
+            }
+
+            if (delta && typeof content === "string" && content !== "") {
+              touchedTextDelta = true;
               const text = restorer.restoreChunk(content);
-              parsed.choices[0].delta.content = text;
-
-              if (text || hasRestoredToolArguments) enqueueEvent(parsed);
-            } else if (Array.isArray(content)) {
+              delta.content = text;
+              if (text) hasVisibleTextDelta = true;
+            } else if (delta && Array.isArray(content)) {
+              touchedTextDelta = true;
               const processedContent = content.flatMap((part: OpenAIContentPart) => {
                 if (part.type !== "text" || typeof part.text !== "string") {
                   return [part];
@@ -292,8 +332,12 @@ export function createUnmaskingStream(
                 return [{ ...part, text }];
               });
 
-              parsed.choices[0].delta.content = processedContent;
-              if (processedContent.length > 0 || hasRestoredToolArguments) enqueueEvent(parsed);
+              delta.content = processedContent;
+              if (processedContent.length > 0) hasVisibleTextDelta = true;
+            }
+
+            if (touchedTextDelta) {
+              if (hasVisibleTextDelta || hasRestoredToolArguments) enqueueEvent(parsed);
             } else if (hasRestoredToolArguments) {
               enqueueEvent(parsed);
             } else {
@@ -321,6 +365,7 @@ export function createUnmaskingStream(
 
             if (!terminated) {
               flushArgumentChannels();
+              flushReasoning();
               flushContent();
             }
             controller.close();
