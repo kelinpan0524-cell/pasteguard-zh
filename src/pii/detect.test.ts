@@ -760,6 +760,28 @@ describe("PIIDetector", () => {
 
       expect(result).toEqual([{ entity_type: "PERSON", start: 6, end: 8, score: 0.8 }]);
     });
+
+    test("treats underscore as part of an ASCII word in literal and regex allowlist matching", () => {
+      const text = "REF_PART-ABC REF_SKU-123 PART-ABC SKU-123";
+      const entities = [
+        { entity_type: "CUSTOMER_NAME", start: 4, end: 12, score: 0.9 },
+        { entity_type: "CUSTOMER_NAME", start: 17, end: 24, score: 0.9 },
+        { entity_type: "CUSTOMER_NAME", start: 25, end: 33, score: 0.9 },
+        { entity_type: "CUSTOMER_NAME", start: 34, end: 41, score: 0.9 },
+      ];
+      const allowlist = [
+        { pattern: "\\bPART-[A-Za-z0-9_-]{3,}\\b", regex: true },
+        { pattern: "SKU-123", regex: false },
+        { pattern: "has REF_Claude inside", regex: false },
+      ];
+
+      const result = filterAllowlistedEntities(text, entities, allowlist);
+      expect(result.map((e) => text.slice(e.start, e.end))).toEqual(["PART-ABC", "SKU-123"]);
+
+      const underText = "Claude";
+      const underEntities = [{ entity_type: "PERSON", start: 0, end: 6, score: 0.9 }];
+      expect(filterAllowlistedEntities(underText, underEntities, allowlist)).toHaveLength(1);
+    });
   });
 
   describe("filterExactAllowlistedEntities", () => {
@@ -797,6 +819,30 @@ describe("PIIDetector", () => {
       const result = filterExactAllowlistedEntities(text, denylisted, allowlist);
 
       expect(result).toEqual([{ entity_type: "CUSTOMER_NAME", start: 1, end: 4, score: 1 }]);
+    });
+
+    test("treats underscore as a word character so REF_PART-ABC and REF_SKU-123 are not un-masked", () => {
+      const text = "REF_PART-ABC, REF_SKU-123, PART-ABC_1, PART-ABC, SKU-123";
+      const partInRef = text.indexOf("PART-ABC", 0);
+      const skuInRef = text.indexOf("SKU-123", 0);
+      const partWithSuffix = text.indexOf("PART-ABC_1");
+      const standalonePart = text.lastIndexOf("PART-ABC");
+      const standaloneSku = text.lastIndexOf("SKU-123");
+      const denylisted = [
+        { entity_type: "CUSTOMER_NAME", start: partInRef, end: partInRef + 8, score: 1 },
+        { entity_type: "CUSTOMER_NAME", start: skuInRef, end: skuInRef + 7, score: 1 },
+        { entity_type: "CUSTOMER_NAME", start: partWithSuffix, end: partWithSuffix + 8, score: 1 },
+        { entity_type: "CUSTOMER_NAME", start: standalonePart, end: standalonePart + 8, score: 1 },
+        { entity_type: "CUSTOMER_NAME", start: standaloneSku, end: standaloneSku + 7, score: 1 },
+      ];
+      const allowlist = [
+        { pattern: "\\bPART-[A-Za-z0-9_-]{3,}\\b", regex: true },
+        { pattern: "SKU-123", regex: false },
+      ];
+
+      const result = filterExactAllowlistedEntities(text, denylisted, allowlist);
+
+      expect(result).toEqual(denylisted.slice(0, 3));
     });
   });
 

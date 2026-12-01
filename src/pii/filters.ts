@@ -165,16 +165,17 @@ export function mergeDenylistEntities(detected: PIIEntity[], denylisted: PIIEnti
   return result.map((r) => r.e);
 }
 
-const ASCII_ALNUM_RE = /^[A-Za-z0-9]$/;
+const ASCII_WORD_RE = /^[A-Za-z0-9_]$/;
 
-function isAsciiAlnum(char: string | undefined): boolean {
-  return char !== undefined && ASCII_ALNUM_RE.test(char);
+function isAsciiWordChar(char: string | undefined): boolean {
+  return char !== undefined && ASCII_WORD_RE.test(char);
 }
 
 function hasAsciiTokenBoundaries(text: string, start: number, end: number): boolean {
   if (start >= end) return false;
-  const leftOk = !isAsciiAlnum(text[start]) || start === 0 || !isAsciiAlnum(text[start - 1]);
-  const rightOk = !isAsciiAlnum(text[end - 1]) || end === text.length || !isAsciiAlnum(text[end]);
+  const leftOk = !isAsciiWordChar(text[start]) || start === 0 || !isAsciiWordChar(text[start - 1]);
+  const rightOk =
+    !isAsciiWordChar(text[end - 1]) || end === text.length || !isAsciiWordChar(text[end]);
   return leftOk && rightOk;
 }
 
@@ -183,14 +184,15 @@ function containsBoundedLiteral(haystack: string, needle: string): boolean {
   if (haystack === needle) return true;
   if (needle.length >= haystack.length) return false;
 
-  const checkLeftBoundary = isAsciiAlnum(needle[0]);
-  const checkRightBoundary = isAsciiAlnum(needle[needle.length - 1]);
+  const checkLeftBoundary = isAsciiWordChar(needle[0]);
+  const checkRightBoundary = isAsciiWordChar(needle[needle.length - 1]);
 
   let index = haystack.indexOf(needle);
   while (index !== -1) {
-    const leftOk = !checkLeftBoundary || index === 0 || !isAsciiAlnum(haystack[index - 1]);
+    const leftOk = !checkLeftBoundary || index === 0 || !isAsciiWordChar(haystack[index - 1]);
     const end = index + needle.length;
-    const rightOk = !checkRightBoundary || end === haystack.length || !isAsciiAlnum(haystack[end]);
+    const rightOk =
+      !checkRightBoundary || end === haystack.length || !isAsciiWordChar(haystack[end]);
     if (leftOk && rightOk) {
       return true;
     }

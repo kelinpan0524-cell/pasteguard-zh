@@ -349,7 +349,8 @@ describe("pasteguard-zh protocol-aware tool description sanitizer & smart denyli
           type: "function",
           function: {
             name: "lookup_part",
-            description: "Inspect ALT lookup_part, CTRsk-example-demo000000000000, and ALT.",
+            description:
+              "Inspect ALT lookup_part, CTRsk-example-demo000000000000, REF_PART-ABC, and ALT or PART-ABC.",
           },
         },
       ],
@@ -359,10 +360,12 @@ describe("pasteguard-zh protocol-aware tool description sanitizer & smart denyli
       allowlist: [
         { pattern: "ALT", regex: false },
         { pattern: "CTR", regex: false },
+        { pattern: "\\bPART-[A-Za-z0-9_-]{3,}\\b", regex: true },
       ],
       denylist: [
         { pattern: "ALT lookup_part", type: "CUSTOMER_NAME", regex: false },
         { pattern: "CTR\\[REDACTED_API_KEY_SK\\]", type: "CUSTOMER_NAME", regex: true },
+        { pattern: "PART-ABC", type: "CUSTOMER_NAME", regex: false },
         { pattern: "ALT", type: "CUSTOMER_NAME", regex: false },
         { pattern: "CTR", type: "CUSTOMER_NAME", regex: false },
       ],
@@ -380,11 +383,13 @@ describe("pasteguard-zh protocol-aware tool description sanitizer & smart denyli
     const desc = result.request.tools[0].function.description;
     expect(desc).not.toContain("ALT lookup_part");
     expect(desc).not.toContain("CTR[REDACTED_API_KEY_SK]");
+    expect(desc).not.toContain("REF_PART-ABC");
     expect(desc).toContain("lookup_part");
     expect(desc).toContain("[REDACTED_API_KEY_SK]");
-    expect(desc).toContain("and ALT.");
+    expect(desc).toContain("REF_[[CUSTOMER_NAME_");
+    expect(desc).toContain("and ALT or PART-ABC.");
     expect(desc).toMatch(
-      /\[\[CUSTOMER_NAME_[^\]]+\]\]lookup_part, \[\[CUSTOMER_NAME_[^\]]+\]\]\[REDACTED_API_KEY_SK\], and ALT\./,
+      /\[\[CUSTOMER_NAME_[^\]]+\]\]lookup_part, \[\[CUSTOMER_NAME_[^\]]+\]\]\[REDACTED_API_KEY_SK\], REF_\[\[CUSTOMER_NAME_[^\]]+\]\], and ALT or PART-ABC\./,
     );
   });
 
