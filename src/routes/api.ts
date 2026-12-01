@@ -219,16 +219,19 @@ async function maskHandler(c: Context, getDetector: DetectorProvider) {
         ...Object.keys(context.mapping),
         ...(context.irreversiblePlaceholders ?? []),
       ];
-      const uncoveredEntities = subtractPlaceholderOverlaps(maskedText, piiEntities, knownPhs);
       const filteredEntities = filterAllowlistedEntities(
         maskedText,
-        uncoveredEntities,
+        piiEntities,
         config.masking.allowlist,
       );
-      const entitiesToMask = mergeDenylistEntities(
-        filteredEntities,
-        findDenylistedEntities(maskedText, config.masking.denylist, knownPhs),
+      const uncoveredEntities = subtractPlaceholderOverlaps(maskedText, filteredEntities, knownPhs);
+      const denylistedEntities = findDenylistedEntities(
+        maskedText,
+        config.masking.denylist,
+        knownPhs,
+        config.masking.allowlist,
       );
+      const entitiesToMask = mergeDenylistEntities(uncoveredEntities, denylistedEntities);
 
       const keysBefore = new Set(Object.keys(context.mapping));
       const irrevBefore = new Set(context.irreversiblePlaceholders ?? []);

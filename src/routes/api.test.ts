@@ -585,6 +585,69 @@ describe("POST /api/mask", () => {
       strictAllPrices: true,
     });
   });
+
+  test("allowlist overrides exact denylist hits without leaking longer entities", async () => {
+    testConfig.masking.allowlist = [
+      { pattern: "ALT", regex: false },
+      { pattern: "CTR", regex: false },
+      { pattern: "SKU-\\d+", regex: true },
+      { pattern: "\\bPART-[A-Za-z0-9_-]{3,}\\b", regex: true },
+    ];
+    testConfig.masking.denylist = [
+      { pattern: "(?<![A-Za-z0-9])ALT(?![A-Za-z0-9])", type: "CUSTOMER_NAME", regex: true },
+      { pattern: "CTR", type: "CUSTOMER_NAME", regex: false },
+      { pattern: "SKU-123", type: "CUSTOMER_NAME", regex: false },
+      { pattern: "PART-ABC", type: "CUSTOMER_NAME", regex: false },
+      { pattern: "ALT SYNTHETIC VENDOR 01", type: "CUSTOMER_NAME", regex: false },
+      { pattern: "SYNACME", type: "CUSTOMER_NAME", regex: false },
+    ];
+    const input =
+      "Check ALT, CTR, SKU-123, PART-ABC, REF_PART-ABC, ALT SYNTHETIC VENDOR 01, SYNACME, SYNTHETIC WALTER 01";
+    const personStart = input.indexOf("SYNTHETIC WALTER 01");
+    mockDetectPII.mockResolvedValueOnce([
+      {
+        entity_type: "PERSON",
+        start: personStart,
+        end: personStart + "SYNTHETIC WALTER 01".length,
+        score: 0.95,
+      },
+    ]);
+
+    const res = await app.request("/api/mask", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text: input }),
+    });
+
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { masked: string };
+    expect(body.masked).toContain("ALT");
+    expect(body.masked).toContain("CTR");
+    expect(body.masked).toContain("SKU-123");
+    expect(body.masked).toMatch(/\bPART-ABC\b/);
+    expect(body.masked).toContain("REF_[[CUSTOMER_NAME_");
+    expect(body.masked).not.toContain("REF_PART-ABC");
+    expect(body.masked).not.toContain("ALT SYNTHETIC VENDOR 01");
+    expect(body.masked).not.toContain("SYNACME");
+    expect(body.masked).not.toContain("SYNTHETIC WALTER 01");
+  });
+
+  test("treats underscore as a word char for literal-only allowlist SKU-123 in REF_SKU-123", async () => {
+    testConfig.masking.allowlist = [{ pattern: "SKU-123", regex: false }];
+    testConfig.masking.denylist = [{ pattern: "SKU-123", type: "CUSTOMER_NAME", regex: false }];
+
+    const res = await app.request("/api/mask", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text: "Check REF_SKU-123 and SKU-123" }),
+    });
+
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { masked: string };
+    expect(body.masked).toContain("REF_[[CUSTOMER_NAME_");
+    expect(body.masked).not.toContain("REF_SKU-123");
+    expect(body.masked).toMatch(/ and SKU-123$/);
+  });
 });
 
 describe("GET/POST /api/policy security", () => {

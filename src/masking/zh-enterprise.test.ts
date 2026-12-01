@@ -284,6 +284,150 @@ describe("pasteguard-zh protocol-aware tool description sanitizer & smart denyli
     expect(restoredDesc).not.toContain("sk-proj-SyntheticSecret1234567890");
   });
 
+  test("tool descriptions honor exact allowlist over denylist without substring leaks", async () => {
+    const req = {
+      tools: [
+        {
+          type: "function",
+          function: {
+            name: "lookup_part",
+            description:
+              "Inspect ALT and SKU-123 metrics, but protect ALT SYNTHETIC VENDOR 01, SYNACME, and SYNTHETIC WALTER 01.",
+          },
+        },
+      ],
+    };
+
+    const result = await sanitizeOutboundToolDescriptions(req, {
+      allowlist: [
+        { pattern: "ALT", regex: false },
+        { pattern: "SKU-\\d+", regex: true },
+      ],
+      denylist: [
+        { pattern: "ALT", type: "CUSTOMER_NAME", regex: false },
+        { pattern: "SKU-123", type: "CUSTOMER_NAME", regex: false },
+        { pattern: "ALT SYNTHETIC VENDOR 01", type: "CUSTOMER_NAME", regex: false },
+        { pattern: "SYNACME", type: "CUSTOMER_NAME", regex: false },
+      ],
+      secretsConfig: {
+        enabled: true,
+        action: "mask",
+        entities: ["API_KEY_SK"],
+        max_scan_chars: 200000,
+        log_detected_types: true,
+        scan_roles: ["user", "system"],
+      },
+      detectPII: async (text) => {
+        const idx = text.indexOf("SYNTHETIC WALTER 01");
+        return idx >= 0
+          ? [
+              {
+                entity_type: "PERSON",
+                start: idx,
+                end: idx + "SYNTHETIC WALTER 01".length,
+                score: 0.95,
+              },
+            ]
+          : [];
+      },
+    });
+
+    const desc = result.request.tools[0].function.description;
+    expect(desc).toContain("ALT");
+    expect(desc).toContain("SKU-123");
+    expect(desc).not.toContain("ALT SYNTHETIC VENDOR 01");
+    expect(desc).not.toContain("SYNACME");
+    expect(desc).not.toContain("SYNTHETIC WALTER 01");
+  });
+
+  test("does not un-mask fragments left after slicing protected tool names or placeholders", async () => {
+    const req = {
+      model: "gpt-4o",
+      messages: [{ role: "user", content: "hi" }],
+      tools: [
+        {
+          type: "function",
+          function: {
+            name: "lookup_part",
+            description:
+              "Inspect ALT lookup_part, CTRsk-example-demo000000000000, REF_PART-ABC, and ALT or PART-ABC.",
+          },
+        },
+      ],
+    };
+
+    const result = await sanitizeOutboundToolDescriptions(req, {
+      allowlist: [
+        { pattern: "ALT", regex: false },
+        { pattern: "CTR", regex: false },
+        { pattern: "\\bPART-[A-Za-z0-9_-]{3,}\\b", regex: true },
+      ],
+      denylist: [
+        { pattern: "ALT lookup_part", type: "CUSTOMER_NAME", regex: false },
+        { pattern: "CTR\\[REDACTED_API_KEY_SK\\]", type: "CUSTOMER_NAME", regex: true },
+        { pattern: "PART-ABC", type: "CUSTOMER_NAME", regex: false },
+        { pattern: "ALT", type: "CUSTOMER_NAME", regex: false },
+        { pattern: "CTR", type: "CUSTOMER_NAME", regex: false },
+      ],
+      secretsConfig: {
+        enabled: true,
+        action: "mask",
+        entities: ["API_KEY_SK"],
+        max_scan_chars: 200000,
+        log_detected_types: true,
+        scan_roles: ["user", "system"],
+      },
+      detectPII: async () => [],
+    });
+
+    const desc = result.request.tools[0].function.description;
+    expect(desc).not.toContain("ALT lookup_part");
+    expect(desc).not.toContain("CTR[REDACTED_API_KEY_SK]");
+    expect(desc).not.toContain("REF_PART-ABC");
+    expect(desc).toContain("lookup_part");
+    expect(desc).toContain("[REDACTED_API_KEY_SK]");
+    expect(desc).toContain("REF_[[CUSTOMER_NAME_");
+    expect(desc).toContain("and ALT or PART-ABC.");
+    expect(desc).toMatch(
+      /\[\[CUSTOMER_NAME_[^\]]+\]\]lookup_part, \[\[CUSTOMER_NAME_[^\]]+\]\]\[REDACTED_API_KEY_SK\], REF_\[\[CUSTOMER_NAME_[^\]]+\]\], and ALT or PART-ABC\./,
+    );
+  });
+
+  test("treats underscore as a word char for literal-only allowlist SKU-123 in tool descriptions", async () => {
+    const req = {
+      model: "gpt-4o",
+      messages: [{ role: "user", content: "hi" }],
+      tools: [
+        {
+          type: "function",
+          function: {
+            name: "lookup_sku",
+            description: "Inspect REF_SKU-123 and SKU-123.",
+          },
+        },
+      ],
+    };
+
+    const result = await sanitizeOutboundToolDescriptions(req, {
+      allowlist: [{ pattern: "SKU-123", regex: false }],
+      denylist: [{ pattern: "SKU-123", type: "CUSTOMER_NAME", regex: false }],
+      secretsConfig: {
+        enabled: false,
+        action: "mask",
+        entities: [],
+        max_scan_chars: 200000,
+        log_detected_types: true,
+        scan_roles: ["user", "system"],
+      },
+      detectPII: async () => [],
+    });
+
+    const desc = result.request.tools[0].function.description;
+    expect(desc).toContain("REF_[[CUSTOMER_NAME_");
+    expect(desc).not.toContain("REF_SKU-123");
+    expect(desc).toMatch(/ and SKU-123\.$/);
+  });
+
   test("GET/POST /api/policy enforces auth, rejects browser headers, and prevents header downgrade", async () => {
     const routes = createApiRoutes();
     const r0 = await routes.request("/policy");

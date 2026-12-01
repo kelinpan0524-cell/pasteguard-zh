@@ -11,6 +11,7 @@ import {
 
 export {
   filterAllowlistedEntities,
+  filterExactAllowlistedEntities,
   findDenylistedEntities,
   mergeDenylistEntities,
   type PIIEntity,
@@ -126,17 +127,22 @@ export class PIIDetector {
         continue;
       }
 
-      const denylistedEntities = findDenylistedEntities(span.text, denylist, knownPlaceholders);
+      const denylistedEntities = findDenylistedEntities(
+        span.text,
+        denylist,
+        knownPlaceholders,
+        allowlist,
+      );
       const detectedEntities = config.pii_detection.enabled
         ? await this.detectPII(span.text, options)
         : [];
+      const filteredEntities = filterAllowlistedEntities(span.text, detectedEntities, allowlist);
       const uncoveredEntities = subtractPlaceholderOverlaps(
         span.text,
-        detectedEntities,
+        filteredEntities,
         knownPlaceholders,
       );
-      const filteredEntities = filterAllowlistedEntities(span.text, uncoveredEntities, allowlist);
-      spanEntities.push(mergeDenylistEntities(filteredEntities, denylistedEntities));
+      spanEntities.push(mergeDenylistEntities(uncoveredEntities, denylistedEntities));
     }
 
     const allEntities = spanEntities.flat();
