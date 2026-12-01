@@ -890,4 +890,33 @@ masking:
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("POST /api/mask protects ~/.hermes/profiles/<name> as single reversible LOCAL_PROFILE_PATH without denylist splitting", async () => {
+    testConfig.masking.denylist = [
+      { pattern: "\\bacme\\b", type: "CUSTOMER_NAME", regex: true, case_insensitive: true },
+    ];
+    mockDetectPII.mockResolvedValueOnce([
+      { entity_type: "PERSON", start: 12, end: 17, score: 0.99 },
+    ]);
+
+    const res = await app.request("/api/mask", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        text: "Read /Users/alice/.hermes/profiles/acme/cache/documents/spec.pdf for Acme Corp",
+      }),
+    });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      masked: string;
+      context: Record<string, string>;
+    };
+    expect(body.masked).toMatch(
+      /^Read \[\[LOCAL_PROFILE_PATH_[0-9a-f]+\]\]\/cache\/documents\/spec\.pdf for \[\[CUSTOMER_NAME_[0-9a-f]+\]\] Corp$/,
+    );
+    expect(body.masked).not.toContain("alice");
+    expect(body.masked).not.toContain("/acme/");
+    expect(Object.values(body.context)).toContain("/Users/alice/.hermes/profiles/acme");
+    expect(Object.values(body.context)).toContain("Acme");
+  });
 });

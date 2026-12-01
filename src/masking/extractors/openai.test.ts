@@ -664,4 +664,103 @@ describe("OpenAI Text Extractor", () => {
       expect(part.custom_field).toBe("preserved");
     });
   });
+
+  describe("reasoning_content support", () => {
+    test("extracts, masks, and restores assistant reasoning_content alongside content", () => {
+      const request = createRequest([
+        { role: "user", content: "Check invoice for Alice" },
+        {
+          role: "assistant",
+          content: "Calling tool for Alice",
+          reasoning_content: "Thinking: contact alice@acme.example next.",
+        },
+      ]);
+
+      const spans = openaiExtractor.extractTexts(request);
+      expect(spans).toEqual([
+        {
+          text: "Check invoice for Alice",
+          path: "messages[0].content",
+          messageIndex: 0,
+          partIndex: 0,
+          role: "user",
+        },
+        {
+          text: "Calling tool for Alice",
+          path: "messages[1].content",
+          messageIndex: 1,
+          partIndex: 0,
+          role: "assistant",
+        },
+        {
+          text: "Thinking: contact alice@acme.example next.",
+          path: "messages[1].reasoning_content",
+          messageIndex: 1,
+          partIndex: -1,
+          role: "assistant",
+        },
+      ]);
+
+      const masked = openaiExtractor.applyMasked(request, [
+        {
+          path: "messages[0].content",
+          maskedText: "Check invoice for [[PERSON_1]]",
+          messageIndex: 0,
+          partIndex: 0,
+        },
+        {
+          path: "messages[1].content",
+          maskedText: "Calling tool for [[PERSON_1]]",
+          messageIndex: 1,
+          partIndex: 0,
+        },
+        {
+          path: "messages[1].reasoning_content",
+          maskedText: "Thinking: contact [[EMAIL_ADDRESS_1]] next.",
+          messageIndex: 1,
+          partIndex: -1,
+        },
+      ]);
+
+      expect(masked.messages[1].content).toBe("Calling tool for [[PERSON_1]]");
+      expect(masked.messages[1].reasoning_content).toBe(
+        "Thinking: contact [[EMAIL_ADDRESS_1]] next.",
+      );
+
+      const response: OpenAIResponse = {
+        id: "resp_think_1",
+        object: "chat.completion",
+        created: 123,
+        model: "deepseek-reasoner",
+        choices: [
+          {
+            index: 0,
+            message: {
+              role: "assistant",
+              content: "Done for [[PERSON_1]]",
+              reasoning_content: "Verified [[EMAIL_ADDRESS_1]] in tool output.",
+            },
+            finish_reason: "stop",
+          },
+        ],
+      };
+      const context: PlaceholderContext = {
+        mapping: {
+          "[[PERSON_1]]": "Alice",
+          "[[EMAIL_ADDRESS_1]]": "alice@acme.example",
+        },
+        reverseMapping: {
+          Alice: "[[PERSON_1]]",
+          "alice@acme.example": "[[EMAIL_ADDRESS_1]]",
+        },
+        counters: { PERSON: 1, EMAIL_ADDRESS: 1 },
+      };
+
+      const unmasked = openaiExtractor.unmaskResponse(response, context);
+      expect(unmasked.choices[0].message.content).toBe("Done for Alice");
+      expect(unmasked.choices[0].message.reasoning_content).toBe(
+        "Verified alice@acme.example in tool output.",
+      );
+    });
+  });
 });

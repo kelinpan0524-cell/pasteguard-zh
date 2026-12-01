@@ -956,4 +956,42 @@ describe("PIIDetector", () => {
       ]);
     });
   });
+
+  describe("local profile path protection", () => {
+    test("protects local .hermes/profiles/<name> prefix as LOCAL_PROFILE_PATH and prevents case-insensitive denylist corruption while still masking prose", async () => {
+      const config = getConfig();
+      const previousEnabled = config.pii_detection.enabled;
+      const previousDenylist = config.masking.denylist;
+      config.pii_detection.enabled = true;
+      config.masking.denylist = [
+        { pattern: "\\bacme\\b", type: "CUSTOMER_NAME", regex: true, case_insensitive: true },
+      ];
+      mockDetector({
+        alice: [{ entity_type: "PERSON", start: 12, end: 17, score: 0.99 }],
+      });
+
+      const content =
+        "Read /Users/alice/.hermes/profiles/acme/cache/documents/contract.pdf for Acme Corp";
+
+      try {
+        const detector = new PIIDetector();
+        const request = createRequest([{ role: "user", content }]);
+        const result = await detector.analyzeRequest(request, openaiExtractor);
+
+        expect(result.hasPII).toBe(true);
+        const entities = result.spanEntities[0];
+        const profileEntity = entities.find((e) => e.entity_type === "LOCAL_PROFILE_PATH");
+        expect(profileEntity).toBeDefined();
+        expect(content.slice(profileEntity?.start, profileEntity?.end)).toBe(
+          "/Users/alice/.hermes/profiles/acme",
+        );
+        const customerEntities = entities.filter((e) => e.entity_type === "CUSTOMER_NAME");
+        expect(customerEntities).toHaveLength(1);
+        expect(content.slice(customerEntities[0].start, customerEntities[0].end)).toBe("Acme");
+      } finally {
+        config.pii_detection.enabled = previousEnabled;
+        config.masking.denylist = previousDenylist;
+      }
+    });
+  });
 });

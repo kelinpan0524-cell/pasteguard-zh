@@ -4,15 +4,19 @@ import type { RequestExtractor } from "../masking/types";
 import {
   filterAllowlistedEntities,
   findDenylistedEntities,
+  findLocalProfilePathEntities,
   mergeDenylistEntities,
   type PIIEntity,
   subtractPlaceholderOverlaps,
+  subtractProtectedSpans,
 } from "./filters";
 
 export {
   filterAllowlistedEntities,
   filterExactAllowlistedEntities,
   findDenylistedEntities,
+  findLocalProfilePathEntities,
+  LOCAL_PROFILE_PATH_ENTITY_TYPE,
   mergeDenylistEntities,
   type PIIEntity,
   subtractPlaceholderOverlaps,
@@ -97,8 +101,10 @@ export class PIIDetector {
   ): Promise<PIIDetectionResult> {
     const startTime = Date.now();
     const config = getConfig();
+    const spans = extractor.extractTexts(request);
+    const hasProfilePath = spans.some((span) => span.text.includes("/.hermes/profiles/"));
 
-    if (!config.pii_detection.enabled && config.masking.denylist.length === 0) {
+    if (!config.pii_detection.enabled && config.masking.denylist.length === 0 && !hasProfilePath) {
       return {
         hasPII: false,
         spanEntities: [],
@@ -106,9 +112,6 @@ export class PIIDetector {
         scanTimeMs: 0,
       };
     }
-
-    // Extract all text spans from request
-    const spans = extractor.extractTexts(request);
 
     // Detect PII for each span independently
     const scanRoles = new Set(config.pii_detection.scan_roles);
@@ -127,22 +130,21 @@ export class PIIDetector {
         continue;
       }
 
-      const denylistedEntities = findDenylistedEntities(
-        span.text,
-        denylist,
-        knownPlaceholders,
-        allowlist,
+      const profilePathEntities = findLocalProfilePathEntities(span.text, knownPlaceholders);
+      const denylistedEntities = subtractProtectedSpans(
+        findDenylistedEntities(span.text, denylist, knownPlaceholders, allowlist),
+        profilePathEntities,
       );
       const detectedEntities = config.pii_detection.enabled
         ? await this.detectPII(span.text, options)
         : [];
       const filteredEntities = filterAllowlistedEntities(span.text, detectedEntities, allowlist);
-      const uncoveredEntities = subtractPlaceholderOverlaps(
-        span.text,
-        filteredEntities,
-        knownPlaceholders,
+      const uncoveredEntities = subtractProtectedSpans(
+        subtractPlaceholderOverlaps(span.text, filteredEntities, knownPlaceholders),
+        profilePathEntities,
       );
-      spanEntities.push(mergeDenylistEntities(uncoveredEntities, denylistedEntities));
+      const merged = mergeDenylistEntities(uncoveredEntities, denylistedEntities);
+      spanEntities.push(mergeDenylistEntities(merged, profilePathEntities));
     }
 
     const allEntities = spanEntities.flat();
