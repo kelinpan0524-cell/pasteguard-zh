@@ -393,6 +393,41 @@ describe("pasteguard-zh protocol-aware tool description sanitizer & smart denyli
     );
   });
 
+  test("treats underscore as a word char for literal-only allowlist SKU-123 in tool descriptions", async () => {
+    const req = {
+      model: "gpt-4o",
+      messages: [{ role: "user", content: "hi" }],
+      tools: [
+        {
+          type: "function",
+          function: {
+            name: "lookup_sku",
+            description: "Inspect REF_SKU-123 and SKU-123.",
+          },
+        },
+      ],
+    };
+
+    const result = await sanitizeOutboundToolDescriptions(req, {
+      allowlist: [{ pattern: "SKU-123", regex: false }],
+      denylist: [{ pattern: "SKU-123", type: "CUSTOMER_NAME", regex: false }],
+      secretsConfig: {
+        enabled: false,
+        action: "mask",
+        entities: [],
+        max_scan_chars: 200000,
+        log_detected_types: true,
+        scan_roles: ["user", "system"],
+      },
+      detectPII: async () => [],
+    });
+
+    const desc = result.request.tools[0].function.description;
+    expect(desc).toContain("REF_[[CUSTOMER_NAME_");
+    expect(desc).not.toContain("REF_SKU-123");
+    expect(desc).toMatch(/ and SKU-123\.$/);
+  });
+
   test("GET/POST /api/policy enforces auth, rejects browser headers, and prevents header downgrade", async () => {
     const routes = createApiRoutes();
     const r0 = await routes.request("/policy");

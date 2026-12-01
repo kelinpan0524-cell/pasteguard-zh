@@ -631,6 +631,23 @@ describe("POST /api/mask", () => {
     expect(body.masked).not.toContain("SYNACME");
     expect(body.masked).not.toContain("SYNTHETIC WALTER 01");
   });
+
+  test("treats underscore as a word char for literal-only allowlist SKU-123 in REF_SKU-123", async () => {
+    testConfig.masking.allowlist = [{ pattern: "SKU-123", regex: false }];
+    testConfig.masking.denylist = [{ pattern: "SKU-123", type: "CUSTOMER_NAME", regex: false }];
+
+    const res = await app.request("/api/mask", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text: "Check REF_SKU-123 and SKU-123" }),
+    });
+
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { masked: string };
+    expect(body.masked).toContain("REF_[[CUSTOMER_NAME_");
+    expect(body.masked).not.toContain("REF_SKU-123");
+    expect(body.masked).toMatch(/ and SKU-123$/);
+  });
 });
 
 describe("GET/POST /api/policy security", () => {
