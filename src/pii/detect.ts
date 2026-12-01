@@ -3,6 +3,7 @@ import { HEALTH_CHECK_TIMEOUT_MS } from "../constants/timeouts";
 import type { RequestExtractor } from "../masking/types";
 import {
   filterAllowlistedEntities,
+  filterExactAllowlistedEntities,
   findDenylistedEntities,
   mergeDenylistEntities,
   type PIIEntity,
@@ -11,6 +12,7 @@ import {
 
 export {
   filterAllowlistedEntities,
+  filterExactAllowlistedEntities,
   findDenylistedEntities,
   mergeDenylistEntities,
   type PIIEntity,
@@ -126,7 +128,11 @@ export class PIIDetector {
         continue;
       }
 
-      const denylistedEntities = findDenylistedEntities(span.text, denylist, knownPlaceholders);
+      const denylistedEntities = filterExactAllowlistedEntities(
+        span.text,
+        findDenylistedEntities(span.text, denylist, knownPlaceholders),
+        allowlist,
+      );
       const detectedEntities = config.pii_detection.enabled
         ? await this.detectPII(span.text, options)
         : [];

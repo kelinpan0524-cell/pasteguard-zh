@@ -5,6 +5,7 @@ import type { RequestExtractor, TextSpan } from "../masking/types";
 import type { OpenAIMessage, OpenAIRequest } from "../providers/openai/types";
 import {
   filterAllowlistedEntities,
+  filterExactAllowlistedEntities,
   findDenylistedEntities,
   mergeDenylistEntities,
   PIIDetector,
@@ -405,6 +406,40 @@ describe("PIIDetector", () => {
         config.masking.denylist = previousDenylist;
       }
     });
+
+    test("allows exact allowlist entries to override matching denylist entries without un-masking longer names", async () => {
+      const config = getConfig();
+      const previousAllowlist = config.masking.allowlist;
+      const previousDenylist = config.masking.denylist;
+      const msg = "Compare CTR, ALT, SKU-42, ALT PRECISION LTD, and CTR Logistics";
+      config.masking.allowlist = [
+        { pattern: "CTR", regex: false },
+        { pattern: "ALT", regex: false },
+        { pattern: "SKU-\\d+", regex: true },
+      ];
+      config.masking.denylist = [
+        { pattern: "(?<![A-Za-z0-9])CTR(?![A-Za-z0-9])", type: "CUSTOMER_NAME", regex: true },
+        { pattern: "ALT", type: "CUSTOMER_NAME", regex: false },
+        { pattern: "SKU-42", type: "CUSTOMER_NAME", regex: false },
+        { pattern: "ALT PRECISION LTD", type: "CUSTOMER_NAME", regex: false },
+        { pattern: "CTR Logistics", type: "CUSTOMER_NAME", regex: false },
+      ];
+      mockDetector({ [msg]: [] });
+
+      try {
+        const detector = new PIIDetector();
+        const result = await detector.analyzeRequest(
+          createRequest([{ role: "user", content: msg }]),
+          openaiExtractor,
+        );
+
+        const maskedTexts = result.spanEntities[0].map((e) => msg.slice(e.start, e.end));
+        expect(maskedTexts).toEqual(["ALT PRECISION LTD", "CTR Logistics"]);
+      } finally {
+        config.masking.allowlist = previousAllowlist;
+        config.masking.denylist = previousDenylist;
+      }
+    });
   });
 
   describe("detectPII", () => {
@@ -683,6 +718,72 @@ describe("PIIDetector", () => {
       const result = filterAllowlistedEntities(text, entities, allowlist);
 
       expect(result).toHaveLength(1);
+    });
+
+    test("does not let short ASCII allowlist literals un-mask longer detected entities", () => {
+      const text = "WALTER SMITH at FIRST PRECISION LTD bought ELECTRIC MOTOR CO";
+      const entities = [
+        { entity_type: "PERSON", start: 0, end: "WALTER SMITH".length, score: 0.9 },
+        {
+          entity_type: "UNLISTED_ORG",
+          start: text.indexOf("FIRST PRECISION LTD"),
+          end: text.indexOf("FIRST PRECISION LTD") + "FIRST PRECISION LTD".length,
+          score: 0.92,
+        },
+        {
+          entity_type: "UNLISTED_ORG",
+          start: text.indexOf("ELECTRIC MOTOR CO"),
+          end: text.indexOf("ELECTRIC MOTOR CO") + "ELECTRIC MOTOR CO".length,
+          score: 0.92,
+        },
+      ];
+      const allowlist = [
+        { pattern: "ALT", regex: false },
+        { pattern: "IR", regex: false },
+        { pattern: "CTR", regex: false },
+      ];
+
+      const result = filterAllowlistedEntities(text, entities, allowlist);
+
+      expect(result).toHaveLength(3);
+    });
+
+    test("does not un-mask partial mid-word ASCII fragments inside an allowlist sentence", () => {
+      const text = "Check ud and Claude";
+      const entities = [
+        { entity_type: "PERSON", start: 6, end: 8, score: 0.8 },
+        { entity_type: "PERSON", start: 13, end: 19, score: 0.9 },
+      ];
+      const allowlist = [{ pattern: "You are Claude Code", regex: false }];
+
+      const result = filterAllowlistedEntities(text, entities, allowlist);
+
+      expect(result).toEqual([{ entity_type: "PERSON", start: 6, end: 8, score: 0.8 }]);
+    });
+  });
+
+  describe("filterExactAllowlistedEntities", () => {
+    test("only un-masks denylist matches that match an allowlist literal or anchored regex in full", () => {
+      const text = "CTR, ALT, SKU-123, ALT PRECISION LTD, CTR Logistics";
+      const denylisted = [
+        { entity_type: "CUSTOMER_NAME", start: 0, end: 3, score: 1 },
+        { entity_type: "CUSTOMER_NAME", start: 5, end: 8, score: 1 },
+        { entity_type: "CUSTOMER_NAME", start: 10, end: 17, score: 1 },
+        { entity_type: "CUSTOMER_NAME", start: 19, end: 36, score: 1 },
+        { entity_type: "CUSTOMER_NAME", start: 38, end: 51, score: 1 },
+      ];
+      const allowlist = [
+        { pattern: "CTR", regex: false },
+        { pattern: "ALT", regex: false },
+        { pattern: "SKU-\\d+", regex: true },
+      ];
+
+      const result = filterExactAllowlistedEntities(text, denylisted, allowlist);
+
+      expect(result.map((e) => text.slice(e.start, e.end))).toEqual([
+        "ALT PRECISION LTD",
+        "CTR Logistics",
+      ]);
     });
   });
 

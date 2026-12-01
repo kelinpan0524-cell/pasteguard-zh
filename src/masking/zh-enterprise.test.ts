@@ -284,6 +284,55 @@ describe("pasteguard-zh protocol-aware tool description sanitizer & smart denyli
     expect(restoredDesc).not.toContain("sk-proj-SyntheticSecret1234567890");
   });
 
+  test("tool descriptions honor exact allowlist over denylist without substring leaks", async () => {
+    const req = {
+      tools: [
+        {
+          type: "function",
+          function: {
+            name: "lookup_part",
+            description:
+              "Inspect ALT and SKU-123 metrics, but protect ALT PRECISION LTD, SYNACME, and WALTER SMITH.",
+          },
+        },
+      ],
+    };
+
+    const result = await sanitizeOutboundToolDescriptions(req, {
+      allowlist: [
+        { pattern: "ALT", regex: false },
+        { pattern: "SKU-\\d+", regex: true },
+      ],
+      denylist: [
+        { pattern: "ALT", type: "CUSTOMER_NAME", regex: false },
+        { pattern: "SKU-123", type: "CUSTOMER_NAME", regex: false },
+        { pattern: "ALT PRECISION LTD", type: "CUSTOMER_NAME", regex: false },
+        { pattern: "SYNACME", type: "CUSTOMER_NAME", regex: false },
+      ],
+      secretsConfig: {
+        enabled: true,
+        action: "mask",
+        entities: ["API_KEY_SK"],
+        max_scan_chars: 200000,
+        log_detected_types: true,
+        scan_roles: ["user", "system"],
+      },
+      detectPII: async (text) => {
+        const idx = text.indexOf("WALTER SMITH");
+        return idx >= 0
+          ? [{ entity_type: "PERSON", start: idx, end: idx + "WALTER SMITH".length, score: 0.95 }]
+          : [];
+      },
+    });
+
+    const desc = result.request.tools[0].function.description;
+    expect(desc).toContain("ALT");
+    expect(desc).toContain("SKU-123");
+    expect(desc).not.toContain("ALT PRECISION LTD");
+    expect(desc).not.toContain("SYNACME");
+    expect(desc).not.toContain("WALTER SMITH");
+  });
+
   test("GET/POST /api/policy enforces auth, rejects browser headers, and prevents header downgrade", async () => {
     const routes = createApiRoutes();
     const r0 = await routes.request("/policy");

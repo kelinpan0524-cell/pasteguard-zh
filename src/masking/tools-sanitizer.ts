@@ -19,6 +19,7 @@
 import type { AllowlistPattern, DenylistPattern, SecretsDetectionConfig } from "../config";
 import {
   filterAllowlistedEntities,
+  filterExactAllowlistedEntities,
   findDenylistedEntities,
   mergeDenylistEntities,
   type PIIEntity,
@@ -164,9 +165,13 @@ async function sanitizeDescription(text: string, state: SanitizeState): Promise<
   );
   const filteredPII = filterAllowlistedEntities(out, uncoveredPII, state.allowlist);
 
-  const denylisted = subtractProtectedSpans(
-    findDenylistedEntities(out, state.denylist, knownPlaceholders),
-    toolNameSpans,
+  const denylisted = filterExactAllowlistedEntities(
+    out,
+    subtractProtectedSpans(
+      findDenylistedEntities(out, state.denylist, knownPlaceholders),
+      toolNameSpans,
+    ),
+    state.allowlist,
   );
 
   const entitiesToMask = mergeDenylistEntities(filteredPII, denylisted);

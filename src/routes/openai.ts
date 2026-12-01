@@ -290,6 +290,7 @@ async function sendToOpenAI(c: Context, originalRequest: OpenAIRequest, opts: Op
         pii: toPIILogData(piiResult),
         secrets: toSecretsLogData(secretsResult),
         maskedContent,
+        statusCode: 200,
       }),
       c.req.header("User-Agent") || null,
     );
@@ -359,6 +360,7 @@ async function sendToLocal(c: Context, originalRequest: OpenAIRequest, opts: Loc
         pii: toPIILogData(piiResult),
         secrets: toSecretsLogData(secretsResult),
         maskedContent,
+        statusCode: 200,
       }),
       c.req.header("User-Agent") || null,
     );

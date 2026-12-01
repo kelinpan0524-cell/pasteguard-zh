@@ -585,6 +585,46 @@ describe("POST /api/mask", () => {
       strictAllPrices: true,
     });
   });
+
+  test("allowlist overrides exact denylist hits without leaking longer entities", async () => {
+    testConfig.masking.allowlist = [
+      { pattern: "ALT", regex: false },
+      { pattern: "CTR", regex: false },
+      { pattern: "SKU-\\d+", regex: true },
+    ];
+    testConfig.masking.denylist = [
+      { pattern: "(?<![A-Za-z0-9])ALT(?![A-Za-z0-9])", type: "CUSTOMER_NAME", regex: true },
+      { pattern: "CTR", type: "CUSTOMER_NAME", regex: false },
+      { pattern: "SKU-123", type: "CUSTOMER_NAME", regex: false },
+      { pattern: "ALT PRECISION LTD", type: "CUSTOMER_NAME", regex: false },
+      { pattern: "SYNACME", type: "CUSTOMER_NAME", regex: false },
+    ];
+    const input = "Check ALT, CTR, SKU-123, ALT PRECISION LTD, SYNACME, WALTER SMITH";
+    const personStart = input.indexOf("WALTER SMITH");
+    mockDetectPII.mockResolvedValueOnce([
+      {
+        entity_type: "PERSON",
+        start: personStart,
+        end: personStart + "WALTER SMITH".length,
+        score: 0.95,
+      },
+    ]);
+
+    const res = await app.request("/api/mask", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text: input }),
+    });
+
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { masked: string };
+    expect(body.masked).toContain("ALT");
+    expect(body.masked).toContain("CTR");
+    expect(body.masked).toContain("SKU-123");
+    expect(body.masked).not.toContain("ALT PRECISION LTD");
+    expect(body.masked).not.toContain("SYNACME");
+    expect(body.masked).not.toContain("WALTER SMITH");
+  });
 });
 
 describe("GET/POST /api/policy security", () => {

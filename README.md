@@ -52,9 +52,9 @@ docker run --rm -p 127.0.0.1:3000:3000 -v "$(pwd)/config.example.yaml:/pasteguar
   注意：请求中的凭据已永久拦截为 [REDACTED_API_KEY_SK]，不会还原。
 ```
 
-> **覆盖范围说明**：脱敏仅作用于已配置 `scan_roles` 的消息正文以及工具协议定义的 `description` 字段；显式加入 `masking.allowlist` 的内容，以及工具参数中的 `enum` / `const` / `default` / `examples`（为避免破坏结构化调用触发上游 400）按设计保留原样，请勿在工具枚举或默认值中放置客户名或凭据。
+> **覆盖范围说明**：脱敏仅作用于已配置 `scan_roles` 的消息正文以及工具协议定义的 `description` 字段；`masking.allowlist` 仅按整词/词边界豁免并精确覆盖同词条 `denylist` 命中，绝不因短词子串误放行更长实体（例如放行 `ALT` 不会漏放 `WALTER SMITH` 或 `ALT PRECISION LTD`）；工具参数中的 `enum` / `const` / `default` / `examples`（为避免破坏结构化调用触发上游 400）按设计保留原样，请勿在工具枚举或默认值中放置客户名或凭据。
 >
-> 仓库当前本地实测验证：**TypeScript `556/556` 通过**（`tsc` + `biome` + `bun test`）、**Python 检测器 `111/111` 通过**（`ruff` + `pyright` 3.11/3.12/3.14 + `pytest` + 真实 ONNX 双语冒烟）。
+> 仓库已接入 CI 持续验证：TypeScript 校验与单测（`tsc` + `biome` + `bun test`，推荐 Bun 1.3.14+ / `oven/bun:1-slim`）、Python 检测器多版本检查（`ruff` + `pyright` + `pytest`，覆盖 Python 3.11 / 3.12 / 3.14）以及 Docker 真实 ONNX 双语冒烟测试。
 
 ---
 
@@ -84,7 +84,7 @@ PasteGuard-ZH 把「发云端保护」和「回包可读性」分得很清楚：
 - **中文业务规则与多行表格引擎**：支持 GB 32100 统一社会信用代码、GB 11643 身份证、上下文锚定银行账号、BOM 成本/采购进价/核定底价、薪资奖金、未收录中英文公司名、电商店铺、座机、详细地址、带业务词防误杀的中文人名，以及 Markdown / TSV / RFC-4180 多行引号 CSV 表格列精准识别。
 - **稳定哈希代号（Prompt Caching 友好）**：开启 `masking.placeholder_mode: stable_hash` 后，同一敏感实体在多轮对话里映射为固定密钥哈希代号，避免云端前缀变化导致 Prompt Caching 失效。
 - **协议级 Agent / MCP 工具说明脱敏（零 400 报错）**：默认 `mask_tool_descriptions: true`，仅遍历协议定义的工具 `description` 与 JSON Schema `description`（绝不触碰 `enum`、`const`、`default`、`examples`），走常规密钥 + PII/企业规则 + 词表管线并与主消息共用还原上下文；自动掩盖本机 `~/.hermes/profiles/<name>` 路径（无论是否带尾斜杠），仅豁免已注册的精确工具名；`mask` 与 `route` 双模式全覆盖，并同步对 OpenAI / Anthropic / Responses / Codex 历史工具参数重遮蔽。
-- **防降级策略热切换与内置看板**：支持 `GET/POST /api/policy` 与单次请求头 `X-PasteGuard-Strict-Prices: 1`；管理员开启严格模式后，客户端请求头或请求体**只能升级、绝不能降级**。
+- **防降级策略热切换、配置热重载与内置看板**：支持 `GET/POST /api/policy`、鉴权热重载 `POST /api/policy/reload`（修改 `config.yaml` 与词表后免重启秒级生效）以及单次请求头 `X-PasteGuard-Strict-Prices: 1`；管理员开启严格模式后，客户端请求头或请求体**只能升级、绝不能降级**。
 
 ---
 
@@ -152,14 +152,23 @@ client = OpenAI(base_url="http://127.0.0.1:3000/openai/v1")
 # Chat Completions 与 Responses API 均自动经过脱敏与流式还原
 ```
 
+如果本地 Agent / CLI 同时使用 Codex 与 OpenAI 兼容通道（例如 DeepSeek），只需在环境变量中覆盖对应地址并把本地回环地址放进 `NO_PROXY`：
+
+```bash
+# 本机原生运行示例（:3100；若走 Docker 则改为 :3000）
+HERMES_CODEX_BASE_URL=http://127.0.0.1:3100/codex
+DEEPSEEK_BASE_URL=http://127.0.0.1:3100/openai/v1
+NO_PROXY=localhost,127.0.0.1
+```
+
 ---
 
 ## 内置看板与安全策略
 
 - **可视化审计看板（Dashboard）**：默认关闭；在 `config.yaml` 设置 `dashboard.enabled: true` 并配置 `dashboard.auth` 后，访问 `http://127.0.0.1:3000/dashboard`（本机原生中文模板为 `:3100`）可查看每次请求的脱敏实体统计与脱敏后正文（支持 SQLite / Postgres，可设 `logging.log_masked_content: false` 关闭正文留存）。
-- **`/api/policy` Fail-Closed 鉴权**：
+- **`/api/policy` 与 `/api/policy/reload` Fail-Closed 鉴权**：
   - 拒绝任何带 `Origin` 请求头或 `Sec-Fetch-Site: cross-site` 的浏览器请求（返回 `403` 且不附带 CORS）。
-  - `POST /api/policy` 必须配置 `server.policy_token`（或环境变量 `PASTEGUARD_POLICY_TOKEN`）或 `dashboard.auth`，两者均未配置时默认 **fail-closed 返回 `403`**。
+  - `POST /api/policy` 与 `POST /api/policy/reload` 均必须配置 `server.policy_token`（或环境变量 `PASTEGUARD_POLICY_TOKEN`）或 `dashboard.auth`，两者均未配置时默认 **fail-closed 返回 `403`**（后者支持修改 `config.yaml` 后免重启热重载）。
   - 鉴权采用恒定时间比较（SHA-256 + `timingSafeEqual`）。
 - **示例配置模板**：
   - [`config.zh-enterprise.example.yaml`](config.zh-enterprise.example.yaml)（推荐：中文企业三档 + 稳定哈希 + 工具说明脱敏）
@@ -213,8 +222,8 @@ uv lock --check
 - **35MB AstrLink Guard int8 ONNX default detector** ([QuantumNous/astrlink-guard](https://huggingface.co/QuantumNous/astrlink-guard), Apache-2.0): zero PyTorch, ~6–15ms CPU inference, unconditional SHA-256 verification on all 4 model files, and token-level sliding windowing.
 - **18 default entities + Chinese 3-tier business rules**: GB 32100 USCC tax codes, GB 11643 resident IDs, context-anchored bank accounts, BOM/purchase/floor costs, salaries, unlisted CN/EN company names, store names, landlines, addresses, and Markdown/TSV/RFC-4180 multiline CSV table columns, plus optional strict price/margin mode (`strict_all_prices`).
 - **Secrets-only irreversible default**: only secret types (`SecretEntityTypes` + `COMMON_SECRET`) are permanently replaced with `[REDACTED_<TYPE>]` and never stored in restore maps; all other sensitive entities are masked outbound (with optional `stable_hash` placeholders preserving Prompt Caching) and automatically restored in streaming/JSON responses.
-- **Protocol-safe Agent/MCP tool-description sanitizer**: walks only protocol-defined `description` fields (never `enum`/`const`/`default`/`examples`), masks local `~/.hermes/profiles/<name>` paths, and runs descriptions through the full secrets + PII/enterprise/denylist pipeline in both `mask` and `route` modes.
-- **Hardened `/api/policy` & built-in Dashboard**: rejects browser `Origin`/`Sec-Fetch-Site: cross-site` requests, requires timing-safe `server.policy_token` (`PASTEGUARD_POLICY_TOKEN`) or `dashboard.auth` (fail-closed 403 otherwise), and prevents per-request downgrade of admin-enforced strict price mode.
+- **Protocol-safe Agent/MCP tool-description sanitizer & safe allowlist precedence**: walks only protocol-defined `description` fields (never `enum`/`const`/`default`/`examples`), masks local `~/.hermes/profiles/<name>` paths, runs descriptions through the full secrets + PII/enterprise/denylist pipeline in both `mask` and `route` modes, and lets `allowlist` override exact matching `denylist` entries without substring over-exemption.
+- **Hardened `/api/policy`, `/api/policy/reload` & built-in Dashboard**: rejects browser `Origin`/`Sec-Fetch-Site: cross-site` requests, requires timing-safe `server.policy_token` (`PASTEGUARD_POLICY_TOKEN`) or `dashboard.auth` (fail-closed 403 otherwise), supports zero-downtime config/wordlist hot-reload, and prevents per-request downgrade of admin-enforced strict price mode.
 - **Live Landing Page & Interactive Demo**: [https://kelinpan0524-cell.github.io/pasteguard-zh/](https://kelinpan0524-cell.github.io/pasteguard-zh/)
 
 </details>

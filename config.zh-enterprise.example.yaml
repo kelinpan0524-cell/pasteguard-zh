@@ -7,8 +7,8 @@ server:
   host: 127.0.0.1
   port: 3100
   request_timeout: 600
-  # POST /api/policy 鉴权令牌（也可通过环境变量 PASTEGUARD_POLICY_TOKEN 或 dashboard.auth 提供；
-  # 若均未配置则默认 fail-closed 拒绝所有策略修改请求）
+  # POST /api/policy 与 POST /api/policy/reload 鉴权令牌（也可通过环境变量 PASTEGUARD_POLICY_TOKEN 或 dashboard.auth 提供；
+  # 两者均未配置时默认 fail-closed 拒绝所有策略修改与热重载请求）
   # policy_token: ${PASTEGUARD_POLICY_TOKEN}
 
 providers:
@@ -33,11 +33,15 @@ masking:
     - COMMON_SECRET
   # 仅对 tools 协议定义的自然语言 description 走常规密钥+PII/企业规则+词表脱敏，并隐藏本机 profile 路径；绝不改写工具名、参数键、enum/const/default/examples
   mask_tool_descriptions: true
+  # 白名单优先于同词条 denylist 精确豁免，且不会按子串误放行更长实体（如放行 ALT 不会漏放 WALTER SMITH 或 ALT PRECISION LTD）
   allowlist:
     - pattern: "SKU-[A-Za-z0-9_-]{3,}"
       regex: true
     - pattern: "\\bPART-[A-Za-z0-9_-]{3,}\\b"
       regex: true
+    # 若业务术语（如 CTR / ALT）同时出现在外部同步的 denylist 中，可加在此处精确豁免
+    # - pattern: "CTR"
+    #   regex: false
   denylist:
     # 示例如下（真实客户/供应商/店铺词表请放仓库外私有文件或通过工具生成）：
     - pattern: "示例客户有限公司"
@@ -47,7 +51,7 @@ masking:
       type: CUSTOMER_NAME
       regex: true
       case_insensitive: true
-    # 2~4 字母纯大写缩写客户码建议保持 case_insensitive: false，避免误伤普通英文词
+    # 2~4 字母纯大写缩写客户码建议保持 case_insensitive: false，避免误伤普通英文词；高歧义词可加入上方 allowlist 精确豁免
     - pattern: "(?<![A-Za-z0-9])ALT(?![A-Za-z0-9])"
       type: CUSTOMER_NAME
       regex: true

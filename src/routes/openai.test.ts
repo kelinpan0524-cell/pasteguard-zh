@@ -138,6 +138,10 @@ describe("POST /openai/v1/chat/completions", () => {
           for (const name of Object.keys(rejectedHeaders)) {
             expect(upstream?.headers.get(name)).toBeNull();
           }
+          expect(mockLogRequest).toHaveBeenLastCalledWith(
+            expect.objectContaining({ provider: "openai", statusCode: 200 }),
+            null,
+          );
         }
       }
     },
@@ -530,6 +534,10 @@ describe("POST /openai/v1/chat/completions", () => {
       (messages[1].tool_calls as Array<{ function: { arguments: string } }>)[0].function.arguments,
     ).toBe(`{"email":"${email}","key":"[REDACTED_API_KEY_SK]"}`);
     expect(JSON.stringify(upstreamBody)).not.toContain(secret);
+    expect(mockLogRequest).toHaveBeenLastCalledWith(
+      expect.objectContaining({ provider: "local", statusCode: 200 }),
+      null,
+    );
   });
 });
 

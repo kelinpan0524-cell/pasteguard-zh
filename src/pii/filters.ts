@@ -163,6 +163,34 @@ export function mergeDenylistEntities(detected: PIIEntity[], denylisted: PIIEnti
   return result.map((r) => r.e);
 }
 
+const ASCII_ALNUM_RE = /^[A-Za-z0-9]$/;
+
+function isAsciiAlnum(char: string | undefined): boolean {
+  return char !== undefined && ASCII_ALNUM_RE.test(char);
+}
+
+function containsBoundedLiteral(haystack: string, needle: string): boolean {
+  if (!needle) return false;
+  if (haystack === needle) return true;
+  if (needle.length >= haystack.length) return false;
+
+  const checkLeftBoundary = isAsciiAlnum(needle[0]);
+  const checkRightBoundary = isAsciiAlnum(needle[needle.length - 1]);
+
+  let index = haystack.indexOf(needle);
+  while (index !== -1) {
+    const leftOk = !checkLeftBoundary || index === 0 || !isAsciiAlnum(haystack[index - 1]);
+    const end = index + needle.length;
+    const rightOk = !checkRightBoundary || end === haystack.length || !isAsciiAlnum(haystack[end]);
+    if (leftOk && rightOk) {
+      return true;
+    }
+    index = haystack.indexOf(needle, index + 1);
+  }
+
+  return false;
+}
+
 export function filterAllowlistedEntities(
   text: string,
   entities: PIIEntity[],
@@ -177,7 +205,25 @@ export function filterAllowlistedEntities(
         // Anchor to the whole entity so a partial match can't un-mask a larger detected span.
         return new RegExp(`^(?:${pattern})$`).test(detectedText);
       }
-      return pattern.includes(detectedText) || detectedText.includes(pattern);
+      return detectedText === pattern || containsBoundedLiteral(pattern, detectedText);
+    });
+  });
+}
+
+export function filterExactAllowlistedEntities(
+  text: string,
+  entities: PIIEntity[],
+  allowlist: AllowlistPattern[],
+): PIIEntity[] {
+  if (allowlist.length === 0) return entities;
+
+  return entities.filter((entity) => {
+    const detectedText = text.slice(entity.start, entity.end);
+    return !allowlist.some(({ pattern, regex }) => {
+      if (regex) {
+        return new RegExp(`^(?:${pattern})$`).test(detectedText);
+      }
+      return detectedText === pattern;
     });
   });
 }

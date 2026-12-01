@@ -292,6 +292,7 @@ async function sendToLocal(c: Context, originalRequest: AnthropicRequest, opts: 
         pii: toPIILogData(piiResult),
         secrets: toSecretsLogData(secretsResult),
         maskedContent,
+        statusCode: 200,
       }),
       c.req.header("User-Agent") || null,
     );
@@ -343,6 +344,7 @@ async function sendToAnthropic(c: Context, request: AnthropicRequest, opts: Send
         pii: toPIILogData(piiResult),
         secrets: toSecretsLogData(secretsResult),
         maskedContent,
+        statusCode: 200,
       }),
       c.req.header("User-Agent") || null,
     );

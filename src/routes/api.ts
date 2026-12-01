@@ -21,6 +21,7 @@ import { logRequest, normalizeRequestSource } from "../logging/logger";
 import { createPlaceholderContext, type PlaceholderContext } from "../masking/context";
 import {
   filterAllowlistedEntities,
+  filterExactAllowlistedEntities,
   findDenylistedEntities,
   getPIIDetector,
   mergeDenylistEntities,
@@ -225,10 +226,12 @@ async function maskHandler(c: Context, getDetector: DetectorProvider) {
         uncoveredEntities,
         config.masking.allowlist,
       );
-      const entitiesToMask = mergeDenylistEntities(
-        filteredEntities,
+      const denylistedEntities = filterExactAllowlistedEntities(
+        maskedText,
         findDenylistedEntities(maskedText, config.masking.denylist, knownPhs),
+        config.masking.allowlist,
       );
+      const entitiesToMask = mergeDenylistEntities(filteredEntities, denylistedEntities);
 
       const keysBefore = new Set(Object.keys(context.mapping));
       const irrevBefore = new Set(context.irreversiblePlaceholders ?? []);

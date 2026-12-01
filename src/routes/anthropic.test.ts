@@ -116,6 +116,10 @@ describe("POST /anthropic/v1/messages", () => {
       for (const name of Object.keys(rejectedHeaders)) {
         expect(upstreamHeaders.get(name)).toBeNull();
       }
+      expect(mockLogRequest).toHaveBeenLastCalledWith(
+        expect.objectContaining({ provider: "anthropic", statusCode: 200 }),
+        null,
+      );
     }
   });
 
@@ -191,6 +195,10 @@ describe("POST /anthropic/v1/messages", () => {
     for (const name of ["x-api-key", "cookie", "x-client-metadata"]) {
       expect(upstream?.headers.get(name)).toBeNull();
     }
+    expect(mockLogRequest).toHaveBeenLastCalledWith(
+      expect.objectContaining({ provider: "local", statusCode: 200 }),
+      null,
+    );
   });
 
   test("remasks known PII in assistant tool-use history before forwarding", async () => {
