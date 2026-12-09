@@ -4,6 +4,7 @@
 
 import { type AnthropicProviderConfig, getConfig } from "../../config";
 import { ProviderError } from "../errors";
+import { fetchWithTransientRetry } from "../fetch-retry";
 import { buildUpstreamHeaders } from "../forwarded-headers";
 import type { AnthropicRequest, AnthropicResponse } from "./types";
 
@@ -42,7 +43,7 @@ export async function callAnthropic(
   }
 
   const timeoutMs = getConfig().server.request_timeout * 1000;
-  const response = await fetch(`${baseUrl}/v1/messages`, {
+  const response = await fetchWithTransientRetry(`${baseUrl}/v1/messages`, {
     method: "POST",
     headers,
     body: JSON.stringify(request),

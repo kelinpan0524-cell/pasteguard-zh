@@ -539,6 +539,75 @@ describe("POST /openai/v1/chat/completions", () => {
       null,
     );
   });
+
+  test("retries transient upstream TLS handshake error and succeeds", async () => {
+    config.mode = "mask";
+    config.providers.openai.api_key = "configured-key";
+    let attempts = 0;
+    globalThis.fetch = (async () => {
+      attempts++;
+      if (attempts === 1) {
+        throw Object.assign(new Error("unknown certificate verification error"), {
+          code: "UNKNOWN_CERTIFICATE_VERIFICATION_ERROR",
+        });
+      }
+      return Response.json({
+        id: "chatcmpl-retry",
+        object: "chat.completion",
+        created: 1,
+        model: "gpt-4o",
+        choices: [
+          { index: 0, message: { role: "assistant", content: "recovered" }, finish_reason: "stop" },
+        ],
+      });
+    }) as unknown as typeof fetch;
+
+    const response = await app.request("/openai/v1/chat/completions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: "gpt-4o",
+        messages: [{ role: "user", content: "hello" }],
+      }),
+    });
+
+    expect(attempts).toBe(2);
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as { choices: Array<{ message: { content: string } }> };
+    expect(body.choices[0].message.content).toBe("recovered");
+    expect(mockLogRequest).toHaveBeenLastCalledWith(
+      expect.objectContaining({ provider: "openai", statusCode: 200 }),
+      null,
+    );
+  });
+
+  test("returns 502 after exhausting retries on persistent upstream TLS error", async () => {
+    config.mode = "mask";
+    config.providers.openai.api_key = "configured-key";
+    let attempts = 0;
+    globalThis.fetch = (async () => {
+      attempts++;
+      throw Object.assign(new Error("unknown certificate verification error"), {
+        code: "UNKNOWN_CERTIFICATE_VERIFICATION_ERROR",
+      });
+    }) as unknown as typeof fetch;
+
+    const response = await app.request("/openai/v1/chat/completions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: "gpt-4o",
+        messages: [{ role: "user", content: "hello" }],
+      }),
+    });
+
+    expect(attempts).toBe(3);
+    expect(response.status).toBe(502);
+    expect(mockLogRequest).toHaveBeenLastCalledWith(
+      expect.objectContaining({ provider: "openai", statusCode: 502 }),
+      null,
+    );
+  });
 });
 
 describe("Zod schema preserves unknown fields", () => {
