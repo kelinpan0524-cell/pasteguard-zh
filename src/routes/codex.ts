@@ -22,6 +22,7 @@ import {
 } from "../privacy/pipeline";
 import { createResponsesUnmaskingStream } from "../protocols/responses/stream-transformer";
 import { ProviderError } from "../providers/errors";
+import { fetchWithTransientRetry } from "../providers/fetch-retry";
 import { buildUpstreamHeaders, forwardClientHeaders } from "../providers/forwarded-headers";
 import type { SecretsProcessResult } from "../secrets/request";
 import {
@@ -141,7 +142,7 @@ async function callCodex(
   const upstreamHeaders = buildUpstreamHeaders(headers);
   upstreamHeaders.set("X-Forwarded-Host", headers.host || "");
 
-  const response = await fetch(endpoint, {
+  const response = await fetchWithTransientRetry(endpoint, {
     method: "POST",
     headers: upstreamHeaders,
     body: JSON.stringify(request),

@@ -26,6 +26,7 @@ import {
 } from "../privacy/pipeline";
 import { createResponsesUnmaskingStream } from "../protocols/responses/stream-transformer";
 import { ProviderError } from "../providers/errors";
+import { fetchWithTransientRetry } from "../providers/fetch-retry";
 import { buildUpstreamHeaders } from "../providers/forwarded-headers";
 import type { SecretsProcessResult } from "../secrets/request";
 import {
@@ -241,12 +242,15 @@ async function callOpenAIResponses(
     timeoutMs > 0 ? AbortSignal.timeout(timeoutMs) : undefined,
   ].filter((signal): signal is AbortSignal => Boolean(signal));
   const signal = signals.length > 1 ? AbortSignal.any(signals) : signals[0];
-  const response = await fetch(`${provider.base_url.replace(/\/$/, "")}/responses${query}`, {
-    method: "POST",
-    headers: buildUpstreamHeaders(clientHeaders, provider.api_key),
-    body: JSON.stringify(request),
-    signal,
-  });
+  const response = await fetchWithTransientRetry(
+    `${provider.base_url.replace(/\/$/, "")}/responses${query}`,
+    {
+      method: "POST",
+      headers: buildUpstreamHeaders(clientHeaders, provider.api_key),
+      body: JSON.stringify(request),
+      signal,
+    },
+  );
 
   if (!response.ok) {
     throw new ProviderError(response.status, response.statusText, await response.text());

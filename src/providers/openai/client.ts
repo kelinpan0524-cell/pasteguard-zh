@@ -4,6 +4,7 @@
 
 import { getConfig, type OpenAIProviderConfig } from "../../config";
 import { ProviderError } from "../errors";
+import { fetchWithTransientRetry } from "../fetch-retry";
 import { buildUpstreamHeaders } from "../forwarded-headers";
 import type { OpenAIRequest, OpenAIResponse } from "./types";
 
@@ -56,7 +57,7 @@ export async function callOpenAI(
   }
 
   const timeoutMs = getConfig().server.request_timeout * 1000;
-  const response = await fetch(endpoint, {
+  const response = await fetchWithTransientRetry(endpoint, {
     method: "POST",
     headers: buildUpstreamHeaders(clientHeaders, config.api_key),
     body: JSON.stringify(body),
