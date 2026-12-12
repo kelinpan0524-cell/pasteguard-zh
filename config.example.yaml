@@ -90,6 +90,15 @@ pii_detection:
 
   score_threshold: 0.7  # Minimum confidence score (0.0 - 1.0)
 
+  # In-memory hash-only LRU cache for raw detector outputs (never stores plaintext).
+  # Set cache_max_entries or cache_ttl_seconds to 0 to disable caching.
+  cache_max_entries: 2048
+  cache_ttl_seconds: 600
+
+  # Max unique spans sent per sequential POST /analyze/batch call (1 = single /analyze calls).
+  # Automatically falls back to /analyze if an older detector returns 404/405.
+  batch_size: 32
+
   # Entity types to return (all 18 default entities)
   entities:
     - PERSON

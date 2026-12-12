@@ -168,6 +168,9 @@ const PIIDetectionSchema = z.object({
   phone_regions: PhoneRegionsSchema,
   score_threshold: z.coerce.number().min(0).max(1).default(0.7),
   strict_all_prices: z.boolean().optional(),
+  cache_max_entries: z.coerce.number().int().min(0).max(50000).optional(),
+  cache_ttl_seconds: z.coerce.number().int().min(0).max(86400).optional(),
+  batch_size: z.coerce.number().int().min(1).max(128).optional(),
   entities: z
     .array(z.string())
     .default([
@@ -392,6 +395,11 @@ export function loadConfig(configPath?: string): Config {
 let configInstance: Config | null = null;
 let loadedConfigPath: string | undefined;
 let runtimeStrictAllPrices: boolean | null = null;
+let configRevision = 0;
+
+export function getConfigRevision(): number {
+  return configRevision;
+}
 
 export function getConfig(): Config {
   if (!configInstance) {
@@ -407,12 +415,14 @@ export function reloadConfig(configPath?: string): Config {
   const loaded = loadConfigWithPath(targetPath);
   configInstance = loaded.config;
   loadedConfigPath = loaded.resolvedPath;
+  configRevision += 1;
   return configInstance;
 }
 
 export function setConfigForTest(config: Config | null, configPath?: string): void {
   configInstance = config;
   loadedConfigPath = configPath !== undefined ? resolve(configPath) : undefined;
+  configRevision += 1;
 }
 
 export function setRuntimeStrictAllPrices(value: boolean | null): void {

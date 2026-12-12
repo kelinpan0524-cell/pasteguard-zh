@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, mock, test } from "bun:test";
-import { getConfig } from "../config";
+import { getConfig, setConfigForTest } from "../config";
 import { openaiExtractor } from "../masking/extractors/openai";
 import type { RequestExtractor, TextSpan } from "../masking/types";
 import type { OpenAIMessage, OpenAIRequest } from "../providers/openai/types";
@@ -7,12 +7,28 @@ import {
   filterAllowlistedEntities,
   filterExactAllowlistedEntities,
   findDenylistedEntities,
+  MAX_BATCH_CHARS,
   mergeDenylistEntities,
   PIIDetector,
   subtractPlaceholderOverlaps,
 } from "./detect";
 
 const originalFetch = globalThis.fetch;
+
+function matchMockEntities(
+  text: string,
+  responses: Record<
+    string,
+    Array<{ entity_type: string; start: number; end: number; score: number }>
+  >,
+) {
+  for (const [key, entities] of Object.entries(responses)) {
+    if (text.includes(key)) {
+      return entities;
+    }
+  }
+  return [];
+}
 
 function mockDetector(
   responses: Record<
@@ -29,21 +45,24 @@ function mockDetector(
       return new Response("OK", { status: 200 });
     }
 
-    if (urlStr.includes("/analyze") && init?.body) {
+    if (urlStr.endsWith("/analyze/batch") && init?.body) {
+      const body = JSON.parse(init.body as string) as { texts: string[]; [k: string]: unknown };
+      const results = body.texts.map((text) => {
+        analyzeRequests.push({ ...body, text });
+        return matchMockEntities(text, responses);
+      });
+      return new Response(JSON.stringify(results), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+
+    if (urlStr.endsWith("/analyze") && init?.body) {
       const body = JSON.parse(init.body as string);
       analyzeRequests.push(body);
       const text = body.text as string;
 
-      for (const [key, entities] of Object.entries(responses)) {
-        if (text.includes(key)) {
-          return new Response(JSON.stringify(entities), {
-            status: 200,
-            headers: { "Content-Type": "application/json" },
-          });
-        }
-      }
-
-      return new Response(JSON.stringify([]), {
+      return new Response(JSON.stringify(matchMockEntities(text, responses)), {
         status: 200,
         headers: { "Content-Type": "application/json" },
       });
@@ -152,6 +171,10 @@ describe("PIIDetector", () => {
     });
 
     test("scans spans sequentially to avoid detector-side inference queue timeouts", async () => {
+      const config = getConfig();
+      const previousBatchSize = config.pii_detection.batch_size;
+      config.pii_detection.batch_size = 1;
+
       const analyzeRequests: string[] = [];
       let inFlight = 0;
       let maxInFlight = 0;
@@ -159,7 +182,7 @@ describe("PIIDetector", () => {
       globalThis.fetch = mock(async (url: string | URL | Request, init?: RequestInit) => {
         const urlStr = url.toString();
 
-        if (urlStr.includes("/analyze") && init?.body) {
+        if (urlStr.endsWith("/analyze") && init?.body) {
           const body = JSON.parse(init.body as string);
           analyzeRequests.push(body.text);
           inFlight++;
@@ -175,18 +198,22 @@ describe("PIIDetector", () => {
         return originalFetch(url, init);
       }) as unknown as typeof fetch;
 
-      const detector = new PIIDetector();
-      const spans: TextSpan[] = [
-        { text: "first", path: "0", messageIndex: 0, partIndex: 0, role: "user" },
-        { text: "second", path: "1", messageIndex: 1, partIndex: 0, role: "user" },
-        { text: "third", path: "2", messageIndex: 2, partIndex: 0, role: "user" },
-      ];
+      try {
+        const detector = new PIIDetector();
+        const spans: TextSpan[] = [
+          { text: "first", path: "0", messageIndex: 0, partIndex: 0, role: "user" },
+          { text: "second", path: "1", messageIndex: 1, partIndex: 0, role: "user" },
+          { text: "third", path: "2", messageIndex: 2, partIndex: 0, role: "user" },
+        ];
 
-      const result = await detector.analyzeRequest(spans, spanExtractor);
+        const result = await detector.analyzeRequest(spans, spanExtractor);
 
-      expect(result.hasPII).toBe(false);
-      expect(analyzeRequests).toEqual(["first", "second", "third"]);
-      expect(maxInFlight).toBe(1);
+        expect(result.hasPII).toBe(false);
+        expect(analyzeRequests).toEqual(["first", "second", "third"]);
+        expect(maxInFlight).toBe(1);
+      } finally {
+        config.pii_detection.batch_size = previousBatchSize;
+      }
     });
 
     test("honors explicit scan_roles override", async () => {
@@ -991,6 +1018,459 @@ describe("PIIDetector", () => {
       } finally {
         config.pii_detection.enabled = previousEnabled;
         config.masking.denylist = previousDenylist;
+      }
+    });
+  });
+
+  describe("batching and hash-only LRU cache", () => {
+    test("reuses cached detector outputs across multi-turn requests and isolates mutations", async () => {
+      let httpCalls = 0;
+      const batchPayloads: string[][] = [];
+      const singlePayloads: string[] = [];
+
+      globalThis.fetch = mock(async (url: string | URL | Request, init?: RequestInit) => {
+        const urlStr = url.toString();
+        if (urlStr.endsWith("/analyze/batch") && init?.body) {
+          httpCalls++;
+          const body = JSON.parse(init.body as string) as { texts: string[] };
+          batchPayloads.push(body.texts);
+          return new Response(
+            JSON.stringify(
+              body.texts.map((t) =>
+                t.includes("alice@example.com")
+                  ? [{ entity_type: "EMAIL_ADDRESS", start: 0, end: 17, score: 0.99 }]
+                  : [],
+              ),
+            ),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (urlStr.endsWith("/analyze") && init?.body) {
+          httpCalls++;
+          const body = JSON.parse(init.body as string) as { text: string };
+          singlePayloads.push(body.text);
+          return new Response(JSON.stringify([]), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return originalFetch(url, init);
+      }) as unknown as typeof fetch;
+
+      const detector = new PIIDetector();
+      const turn1 = createRequest([
+        { role: "user", content: "alice@example.com sent a file" },
+        { role: "user", content: "follow up without pii" },
+      ]);
+      const r1 = await detector.analyzeRequest(turn1, openaiExtractor);
+      expect(httpCalls).toBe(1);
+      expect(batchPayloads).toEqual([["alice@example.com sent a file", "follow up without pii"]]);
+      expect(r1.spanEntities[0]).toHaveLength(1);
+
+      // Mutate returned entity to verify cache returns defensive copies
+      r1.spanEntities[0][0].entity_type = "TAMPERED";
+
+      // Turn 2 adds only one new message: history hits cache, only new message calls /analyze
+      const turn2 = createRequest([
+        { role: "user", content: "alice@example.com sent a file" },
+        { role: "user", content: "follow up without pii" },
+        { role: "user", content: "brand new third turn" },
+      ]);
+      const r2 = await detector.analyzeRequest(turn2, openaiExtractor);
+      expect(httpCalls).toBe(2);
+      expect(singlePayloads).toEqual(["brand new third turn"]);
+      expect(r2.spanEntities[0][0].entity_type).toBe("EMAIL_ADDRESS");
+      expect(r2.spanEntities[2]).toHaveLength(0);
+    });
+
+    test("isolates cache entries by strictAllPrices, detector params, and clears on config revision", async () => {
+      const analyzeRequests = mockDetector({
+        "price 100": [{ entity_type: "COST_FLOOR", start: 0, end: 9, score: 0.95 }],
+      });
+      const detector = new PIIDetector();
+
+      await detector.detectPII("price 100", { strictAllPrices: false });
+      await detector.detectPII("price 100", { strictAllPrices: false });
+      expect(analyzeRequests).toHaveLength(1);
+
+      // Different strictAllPrices option must miss cache
+      await detector.detectPII("price 100", { strictAllPrices: true });
+      expect(analyzeRequests).toHaveLength(2);
+
+      // Config reload / setConfigForTest bumps revision and invalidates cache
+      const current = getConfig();
+      setConfigForTest(current);
+      await detector.detectPII("price 100", { strictAllPrices: false });
+      expect(analyzeRequests).toHaveLength(3);
+    });
+
+    test("applies live allowlist and denylist changes even when raw detector output hits cache", async () => {
+      const config = getConfig();
+      const prevAllow = config.masking.allowlist;
+      const prevDeny = config.masking.denylist;
+      const analyzeRequests = mockDetector({
+        "Bob Smith": [{ entity_type: "PERSON", start: 0, end: 9, score: 0.95 }],
+      });
+
+      try {
+        const detector = new PIIDetector();
+        const req = createRequest([{ role: "user", content: "Bob Smith works at Acme" }]);
+
+        const first = await detector.analyzeRequest(req, openaiExtractor);
+        expect(analyzeRequests).toHaveLength(1);
+        expect(first.spanEntities[0].map((e) => e.entity_type)).toEqual(["PERSON"]);
+
+        // Add allowlist for Bob Smith + denylist for Acme without touching detector
+        config.masking.allowlist = [...prevAllow, { pattern: "Bob Smith", regex: false }];
+        config.masking.denylist = [{ pattern: "Acme", type: "ORG_NAME", regex: false }];
+
+        const second = await detector.analyzeRequest(req, openaiExtractor);
+        expect(analyzeRequests).toHaveLength(1); // detector cache hit
+        expect(second.spanEntities[0].map((e) => e.entity_type)).toEqual(["ORG_NAME"]);
+      } finally {
+        config.masking.allowlist = prevAllow;
+        config.masking.denylist = prevDeny;
+      }
+    });
+
+    test("enforces LRU max entries, TTL expiration, and within-request dedup when cache disabled", async () => {
+      const config = getConfig();
+      const prevMax = config.pii_detection.cache_max_entries;
+      const prevTtl = config.pii_detection.cache_ttl_seconds;
+      const analyzeRequests = mockDetector({});
+
+      try {
+        config.pii_detection.cache_max_entries = 2;
+        config.pii_detection.cache_ttl_seconds = 60;
+        const detector = new PIIDetector();
+
+        await detector.detectPII("alpha");
+        await detector.detectPII("beta");
+        await detector.detectPII("alpha"); // refreshes alpha recency
+        await detector.detectPII("gamma"); // evicts beta
+        expect(analyzeRequests).toHaveLength(3);
+
+        await detector.detectPII("alpha"); // still cached
+        expect(analyzeRequests).toHaveLength(3);
+        await detector.detectPII("beta"); // evicted -> re-fetched
+        expect(analyzeRequests).toHaveLength(4);
+
+        // Disable cross-request cache; within-request duplicate spans still deduplicate
+        config.pii_detection.cache_max_entries = 0;
+        const dupReq = createRequest([
+          { role: "user", content: "repeated span" },
+          { role: "user", content: "repeated span" },
+        ]);
+        await detector.analyzeRequest(dupReq, openaiExtractor);
+        expect(analyzeRequests).toHaveLength(5);
+        await detector.analyzeRequest(dupReq, openaiExtractor);
+        expect(analyzeRequests).toHaveLength(6);
+      } finally {
+        config.pii_detection.cache_max_entries = prevMax;
+        config.pii_detection.cache_ttl_seconds = prevTtl;
+      }
+    });
+
+    test("chunks batches sequentially by batch_size and MAX_BATCH_CHARS with maxInFlight=1", async () => {
+      const config = getConfig();
+      const prevBatch = config.pii_detection.batch_size;
+      config.pii_detection.batch_size = 2;
+
+      const callShapes: Array<{ endpoint: string; count: number }> = [];
+      let inFlight = 0;
+      let maxInFlight = 0;
+
+      globalThis.fetch = mock(async (url: string | URL | Request, init?: RequestInit) => {
+        const urlStr = url.toString();
+        inFlight++;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        inFlight--;
+
+        if (urlStr.endsWith("/analyze/batch") && init?.body) {
+          const body = JSON.parse(init.body as string) as { texts: string[] };
+          callShapes.push({ endpoint: "batch", count: body.texts.length });
+          return new Response(JSON.stringify(body.texts.map(() => [])), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        if (urlStr.endsWith("/analyze") && init?.body) {
+          callShapes.push({ endpoint: "single", count: 1 });
+          return new Response(JSON.stringify([]), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return originalFetch(url, init);
+      }) as unknown as typeof fetch;
+
+      try {
+        const detector = new PIIDetector();
+        const huge = "x".repeat(MAX_BATCH_CHARS + 10);
+        const spans: TextSpan[] = [
+          { text: "one", path: "0", messageIndex: 0, partIndex: 0, role: "user" },
+          { text: "two", path: "1", messageIndex: 1, partIndex: 0, role: "user" },
+          { text: huge, path: "2", messageIndex: 2, partIndex: 0, role: "user" },
+          { text: "four", path: "3", messageIndex: 3, partIndex: 0, role: "user" },
+        ];
+        await detector.analyzeRequest(spans, spanExtractor);
+
+        expect(maxInFlight).toBe(1);
+        expect(callShapes).toEqual([
+          { endpoint: "batch", count: 2 },
+          { endpoint: "single", count: 1 },
+          { endpoint: "single", count: 1 },
+        ]);
+      } finally {
+        config.pii_detection.batch_size = prevBatch;
+      }
+    });
+
+    test("falls back seamlessly to /analyze when /analyze/batch returns 404 or 405", async () => {
+      for (const unsupportedStatus of [404, 405]) {
+        let batchAttempts = 0;
+        const singleTexts: string[] = [];
+
+        globalThis.fetch = mock(async (url: string | URL | Request, init?: RequestInit) => {
+          const urlStr = url.toString();
+          if (urlStr.endsWith("/analyze/batch")) {
+            batchAttempts++;
+            return new Response("Not Found", { status: unsupportedStatus });
+          }
+          if (urlStr.endsWith("/analyze") && init?.body) {
+            const body = JSON.parse(init.body as string) as { text: string };
+            singleTexts.push(body.text);
+            return new Response(JSON.stringify([]), {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            });
+          }
+          return originalFetch(url, init);
+        }) as unknown as typeof fetch;
+
+        const detector = new PIIDetector();
+        await detector.analyzeRequest(
+          createRequest([
+            { role: "user", content: "msg-a" },
+            { role: "user", content: "msg-b" },
+          ]),
+          openaiExtractor,
+        );
+        // Subsequent request remembers unsupported URL and skips /analyze/batch probe
+        await detector.analyzeRequest(
+          createRequest([
+            { role: "user", content: "msg-c" },
+            { role: "user", content: "msg-d" },
+          ]),
+          openaiExtractor,
+        );
+
+        expect(batchAttempts).toBe(1);
+        expect(singleTexts).toEqual(["msg-a", "msg-b", "msg-c", "msg-d"]);
+      }
+    });
+
+    test("fails closed on /analyze/batch 500 or length-mismatched response without fallback or caching", async () => {
+      // 500 error must throw, never fall back to /analyze
+      let singleCalled = false;
+      globalThis.fetch = mock(async (url: string | URL | Request) => {
+        const urlStr = url.toString();
+        if (urlStr.endsWith("/analyze/batch")) {
+          return new Response("boom", { status: 500, statusText: "Internal Server Error" });
+        }
+        if (urlStr.endsWith("/analyze")) {
+          singleCalled = true;
+        }
+        return originalFetch(url);
+      }) as unknown as typeof fetch;
+
+      const detector = new PIIDetector();
+      await expect(
+        detector.analyzeRequest(
+          createRequest([
+            { role: "user", content: "fail-1" },
+            { role: "user", content: "fail-2" },
+          ]),
+          openaiExtractor,
+        ),
+      ).rejects.toThrow("Detector API error: 500 Internal Server Error - boom");
+      expect(singleCalled).toBe(false);
+
+      // Mismatched batch array length must fail closed
+      globalThis.fetch = mock(async (url: string | URL | Request) => {
+        if (url.toString().endsWith("/analyze/batch")) {
+          return new Response(JSON.stringify([[]]), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return originalFetch(url);
+      }) as unknown as typeof fetch;
+
+      await expect(
+        detector.analyzeRequest(
+          createRequest([
+            { role: "user", content: "fail-1" },
+            { role: "user", content: "fail-2" },
+          ]),
+          openaiExtractor,
+        ),
+      ).rejects.toThrow("invalid /analyze/batch response format");
+    });
+
+    test("prevents stale in-flight responses from overwriting post-reload cache or batch support state", async () => {
+      let releaseStaleSingle: (() => void) | undefined;
+      let releaseStaleBatch404: (() => void) | undefined;
+      let singleCalls = 0;
+      let batchCalls = 0;
+
+      globalThis.fetch = mock(async (url: string | URL | Request, init?: RequestInit) => {
+        const urlStr = url.toString();
+        if (urlStr.endsWith("/analyze") && init?.body) {
+          singleCalls++;
+          const callNum = singleCalls;
+          if (callNum === 1) {
+            // Stale pre-reload request resolves AFTER the post-reload request finishes
+            await new Promise<void>((resolve) => {
+              releaseStaleSingle = resolve;
+            });
+            return new Response(JSON.stringify([]), {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            });
+          }
+          return new Response(
+            JSON.stringify([{ entity_type: "PERSON", start: 0, end: 5, score: 0.95 }]),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+
+        if (urlStr.endsWith("/analyze/batch") && init?.body) {
+          batchCalls++;
+          const body = JSON.parse(init.body as string) as { texts: string[] };
+          if (batchCalls === 1) {
+            await new Promise<void>((resolve) => {
+              releaseStaleBatch404 = resolve;
+            });
+            return new Response("Not Found", { status: 404 });
+          }
+          return new Response(JSON.stringify(body.texts.map(() => [])), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+
+        return originalFetch(url, init);
+      }) as unknown as typeof fetch;
+
+      const detector = new PIIDetector();
+      // Start stale single request under revision R0
+      const staleSinglePromise = detector.detectPII("Alice Smith");
+      // Config reloads -> revision R1
+      setConfigForTest(getConfig());
+      // Post-reload request populates R1 cache with 1 entity
+      const freshEntities = await detector.detectPII("Alice Smith");
+      expect(freshEntities).toHaveLength(1);
+      // Now let stale R0 response finish; it must NOT overwrite R1 cache
+      releaseStaleSingle?.();
+      expect(await staleSinglePromise).toEqual([]);
+      expect(await detector.detectPII("Alice Smith")).toHaveLength(1);
+      expect(singleCalls).toBe(2);
+
+      // Same guard for stale /analyze/batch 404 arriving after reload
+      const staleBatchPromise = detector.analyzeRequest(
+        createRequest([
+          { role: "user", content: "old-a" },
+          { role: "user", content: "old-b" },
+        ]),
+        openaiExtractor,
+      );
+      setConfigForTest(getConfig());
+      await detector.analyzeRequest(
+        createRequest([
+          { role: "user", content: "new-a" },
+          { role: "user", content: "new-b" },
+        ]),
+        openaiExtractor,
+      );
+      releaseStaleBatch404?.();
+      await staleBatchPromise;
+
+      // Subsequent post-reload request must still use /analyze/batch (not downgraded by stale 404)
+      const batchCallsBefore = batchCalls;
+      await detector.analyzeRequest(
+        createRequest([
+          { role: "user", content: "new-c" },
+          { role: "user", content: "new-d" },
+        ]),
+        openaiExtractor,
+      );
+      expect(batchCalls).toBe(batchCallsBefore + 1);
+    });
+
+    test("scales batch request timeout by batch length while preserving fail-closed timeout", async () => {
+      const config = getConfig();
+      const previousTimeout = config.pii_detection.detector_timeout;
+      const originalTimeout = AbortSignal.timeout;
+      const recordedTimeouts: number[] = [];
+
+      config.pii_detection.detector_timeout = 2;
+      AbortSignal.timeout = mock((ms: number) => {
+        recordedTimeouts.push(ms);
+        return originalTimeout(ms);
+      }) as unknown as typeof AbortSignal.timeout;
+
+      globalThis.fetch = mock(async (url: string | URL | Request, init?: RequestInit) => {
+        if (url.toString().endsWith("/analyze/batch") && init?.body) {
+          const body = JSON.parse(init.body as string) as { texts: string[] };
+          return new Response(JSON.stringify(body.texts.map(() => [])), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return originalFetch(url, init);
+      }) as unknown as typeof fetch;
+
+      try {
+        const detector = new PIIDetector();
+        await detector.analyzeRequest(
+          createRequest([
+            { role: "user", content: "t-1" },
+            { role: "user", content: "t-2" },
+            { role: "user", content: "t-3" },
+          ]),
+          openaiExtractor,
+        );
+        // 3 texts in one batch with detector_timeout=2s -> 6000ms budget
+        expect(recordedTimeouts).toEqual([6000]);
+
+        // Disabling timeout (0) keeps signal undefined for batch too
+        config.pii_detection.detector_timeout = 0;
+        let observedSignal: AbortSignal | null | undefined = null;
+        globalThis.fetch = mock(async (url: string | URL | Request, init?: RequestInit) => {
+          if (url.toString().endsWith("/analyze/batch") && init?.body) {
+            observedSignal = init.signal;
+            const body = JSON.parse(init.body as string) as { texts: string[] };
+            return new Response(JSON.stringify(body.texts.map(() => [])), {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            });
+          }
+          return originalFetch(url, init);
+        }) as unknown as typeof fetch;
+
+        await detector.analyzeRequest(
+          createRequest([
+            { role: "user", content: "t-4" },
+            { role: "user", content: "t-5" },
+          ]),
+          openaiExtractor,
+        );
+        expect(observedSignal).toBeUndefined();
+      } finally {
+        config.pii_detection.detector_timeout = previousTimeout;
+        AbortSignal.timeout = originalTimeout;
       }
     });
   });
