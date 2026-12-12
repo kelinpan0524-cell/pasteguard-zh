@@ -152,3 +152,78 @@ def test_utf16_offsets_with_astral_char(client):
     u16 = text.encode("utf-16-le")
     sliced = u16[email["start"] * 2 : email["end"] * 2].decode("utf-16-le")
     assert sliced == "mail@x.com"
+
+
+def test_analyze_batch_matches_single_and_deduplicates(client, monkeypatch):
+    semantic_calls: list[str] = []
+
+    def counting_semantic(text, score_threshold=0.0):
+        semantic_calls.append(text)
+        spans = []
+        i = text.find("Mario Rossi")
+        if i >= 0 and score_threshold <= 0.95:
+            spans.append(Span(PERSON, i, i + len("Mario Rossi"), 0.95))
+        return spans
+
+    monkeypatch.setattr(appmod, "detect_semantic", counting_semantic)
+
+    texts = [
+        "Hi 😀 mail@x.com",
+        "Mario Rossi paid IBAN IT60X0542811101000000123456",
+        "",
+        "Hi 😀 mail@x.com",
+    ]
+    r = client.post("/analyze/batch", json={"texts": texts, "score_threshold": 0.7})
+    assert r.status_code == 200
+    batch_body = r.json()
+    assert len(batch_body) == len(texts)
+
+    # Identical entries match while semantic inference runs once per unique text.
+    assert batch_body[0] == batch_body[3]
+    assert batch_body[2] == []
+    assert len(semantic_calls) == 2
+
+    # Offsets and entities match single /analyze exactly
+    for idx, text in enumerate(texts):
+        single = client.post("/analyze", json={"text": text, "score_threshold": 0.7})
+        assert single.status_code == 200
+        assert batch_body[idx] == single.json()
+
+
+def test_analyze_batch_empty_and_size_limit(client):
+    empty = client.post("/analyze/batch", json={"texts": []})
+    assert empty.status_code == 200
+    assert empty.json() == []
+
+    too_many = client.post("/analyze/batch", json={"texts": ["x"] * (appmod.MAX_BATCH_TEXTS + 1)})
+    assert too_many.status_code == 422
+
+
+def test_quiet_access_log_filter(monkeypatch):
+    import logging
+
+    flt = appmod._QuietSuccessAccessLogFilter()
+    monkeypatch.delenv("DETECTOR_ACCESS_LOG", raising=False)
+
+    def _record(method: str, path: str, status: int) -> logging.LogRecord:
+        return logging.LogRecord(
+            name="uvicorn.access",
+            level=logging.INFO,
+            pathname=__file__,
+            lineno=1,
+            msg='%s - "%s %s HTTP/%s" %d',
+            args=("127.0.0.1:50000", method, path, "1.1", status),
+            exc_info=None,
+        )
+
+    assert flt.filter(_record("POST", "/analyze", 200)) is False
+    assert flt.filter(_record("POST", "/analyze/batch", 200)) is False
+    assert flt.filter(_record("GET", "/health", 200)) is False
+    # Non-200 errors and unknown paths are always preserved
+    assert flt.filter(_record("POST", "/analyze", 422)) is True
+    assert flt.filter(_record("POST", "/analyze/batch", 500)) is True
+    assert flt.filter(_record("GET", "/other", 200)) is True
+
+    # Opt-in env restores full access logging
+    monkeypatch.setenv("DETECTOR_ACCESS_LOG", "1")
+    assert flt.filter(_record("POST", "/analyze", 200)) is True

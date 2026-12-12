@@ -65,6 +65,11 @@ pii_detection:
     - CN
     - US
   score_threshold: 0.7
+  # 原始检测结果内存 LRU 缓存（仅存 SHA-256 哈希键与实体偏移，绝不留存明文；设 0 关闭）
+  cache_max_entries: 2048
+  cache_ttl_seconds: 600
+  # 单次串行批量调用 POST /analyze/batch 的最大去重文本数（1-128，旧版检测器返回 404/405 自动降级单条 /analyze）
+  batch_size: 32
   # 三档策略开关：false = 三档均衡（公开售价/毛利率/ACOS 在主体遮净后放行分析）；
   # true = 严格全价格遮断（可通过鉴权后的 POST /api/policy 热切换；请求头 X-PasteGuard-Strict-Prices: 1 仅可单次从均衡升级到严格，管理员开启严格后无法被请求头降级）
   strict_all_prices: false
