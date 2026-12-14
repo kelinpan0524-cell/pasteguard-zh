@@ -182,3 +182,13 @@ dashboard:
   # auth:
   #   username: admin
   #   password: ${DASHBOARD_PASSWORD}
+
+# Server-side conversation state for POST /api/mask (disabled by default)
+# Keeps placeholder mappings and counters in memory across requests sharing the
+# same `conversation_id`. Disabled by default because it retains PII mappings in
+# memory; when disabled, `conversation_id` is ignored and masking stays stateless.
+# Note: /api/mask has no authentication, so use random unguessable IDs (e.g. UUIDv4).
+conversation_persistence:
+  enabled: false
+  ttl_hours: 24
+  max_conversations: 10000

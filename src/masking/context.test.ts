@@ -185,6 +185,36 @@ describe("replaceWithPlaceholders", () => {
 
     expect(result).toBe("[[A_1]][[B_1]]");
   });
+
+  test("records newly created, reused, and irreversible placeholders in usedPlaceholders", () => {
+    const ctx = createPlaceholderContext();
+    const firstUsed = new Set<string>();
+    replaceWithPlaceholders(
+      "Alice and secret",
+      [
+        { start: 0, end: 5, type: "PERSON" },
+        { start: 10, end: 16, type: "COMMON_SECRET" },
+      ],
+      ctx,
+      (item: TestItem) => item.type,
+      (type, c) => incrementAndGenerate(type, c, testPlaceholder),
+      simpleResolveConflicts,
+      { nonRestorableTypes: new Set(["COMMON_SECRET"]), usedPlaceholders: firstUsed },
+    );
+    expect([...firstUsed]).toEqual(["[[PERSON_1]]", "[REDACTED_COMMON_SECRET]"]);
+
+    const secondUsed = new Set<string>();
+    replaceWithPlaceholders(
+      "Alice again",
+      [{ start: 0, end: 5, type: "PERSON" }],
+      ctx,
+      (item: TestItem) => item.type,
+      (type, c) => incrementAndGenerate(type, c, testPlaceholder),
+      simpleResolveConflicts,
+      { usedPlaceholders: secondUsed },
+    );
+    expect([...secondUsed]).toEqual(["[[PERSON_1]]"]);
+  });
 });
 
 describe("restorePlaceholders", () => {

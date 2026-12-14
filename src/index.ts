@@ -2,7 +2,7 @@ import { Hono } from "hono";
 import { createMiddleware } from "hono/factory";
 import { HTTPException } from "hono/http-exception";
 import { logger } from "hono/logger";
-import { getConfig } from "./config";
+import { getConfig, resolveServerIdleTimeout } from "./config";
 import { getLogger } from "./logging/logger";
 import { browserAccessMiddleware } from "./middleware/browser-access";
 import { getPIIDetector } from "./pii/detect";
@@ -85,10 +85,12 @@ app.onError((err, c) => {
 
 const port = config.server.port;
 const host = config.server.host;
+const idleTimeout = resolveServerIdleTimeout(config.server.request_timeout);
 
 export default {
   port,
   hostname: host,
+  idleTimeout,
   fetch: app.fetch,
 };
 

@@ -121,3 +121,10 @@ logging:
 
 dashboard:
   enabled: false
+
+# 独立接口 POST /api/mask 的服务端会话记忆（默认关闭，开启后在内存保留该会话占位符映射；
+# /api/mask 无额外鉴权，请务必使用随机不可猜测的 UUID 作为 conversation_id）
+conversation_persistence:
+  enabled: false
+  ttl_hours: 24
+  max_conversations: 10000

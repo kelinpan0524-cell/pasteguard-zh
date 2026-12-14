@@ -7,7 +7,9 @@ import {
   getEffectivePolicyToken,
   getEffectiveStrictAllPrices,
   loadConfig,
+  MAX_BUN_IDLE_TIMEOUT_SECONDS,
   reloadConfig,
+  resolveServerIdleTimeout,
   setConfigForTest,
   setRuntimeStrictAllPrices,
 } from "./config";
@@ -798,5 +800,71 @@ masking:
       setConfigForTest(baselineConfig);
       cleanupConfig(path);
     }
+  });
+
+  test("defaults conversation_persistence to disabled with 24h TTL and 10000 cap", () => {
+    const path = writeConfig(`
+mode: mask
+providers:
+  openai: {}
+  anthropic: {}
+pii_detection:
+  detector_url: http://localhost:5002
+`);
+    try {
+      const config = loadConfig(path);
+      expect(config.conversation_persistence).toEqual({
+        enabled: false,
+        ttl_hours: 24,
+        max_conversations: 10000,
+      });
+    } finally {
+      cleanupConfig(path);
+    }
+  });
+
+  test("accepts custom conversation_persistence config and rejects non-positive limits", () => {
+    const validPath = writeConfig(`
+mode: mask
+providers:
+  openai: {}
+  anthropic: {}
+pii_detection:
+  detector_url: http://localhost:5002
+conversation_persistence:
+  enabled: true
+  ttl_hours: 12
+  max_conversations: 500
+`);
+    const invalidPath = writeConfig(`
+mode: mask
+providers:
+  openai: {}
+  anthropic: {}
+pii_detection:
+  detector_url: http://localhost:5002
+conversation_persistence:
+  enabled: true
+  ttl_hours: 0
+`);
+    try {
+      const config = loadConfig(validPath);
+      expect(config.conversation_persistence).toEqual({
+        enabled: true,
+        ttl_hours: 12,
+        max_conversations: 500,
+      });
+      expect(() => loadConfig(invalidPath)).toThrow("Invalid configuration");
+    } finally {
+      cleanupConfig(validPath);
+      cleanupConfig(invalidPath);
+    }
+  });
+
+  test("resolveServerIdleTimeout caps Bun idleTimeout at 255s and disables on 0", () => {
+    expect(resolveServerIdleTimeout(600)).toBe(MAX_BUN_IDLE_TIMEOUT_SECONDS);
+    expect(resolveServerIdleTimeout(180)).toBe(180);
+    expect(resolveServerIdleTimeout(0)).toBe(0);
+    expect(resolveServerIdleTimeout(-10)).toBe(0);
   });
 });

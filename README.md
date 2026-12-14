@@ -140,9 +140,13 @@ bun run src/index.ts
 | 客户端 / 协议 | PasteGuard-ZH 地址（Docker `:3000` / 本机 `:3100`） | 原上游地址 |
 | --- | --- | --- |
 | OpenAI Chat / Responses | `http://127.0.0.1:3000/openai/v1`（本机 `:3100`） | `https://api.openai.com/v1` |
-| Anthropic Messages | `http://127.0.0.1:3000/anthropic`（本机 `:3100`） | `https://api.anthropic.com` |
+| Anthropic Messages（含 `count_tokens`） | `http://127.0.0.1:3000/anthropic`（本机 `:3100`） | `https://api.anthropic.com` |
 | Codex CLI | `http://127.0.0.1:3000/codex`（本机 `:3100`） | `https://chatgpt.com/backend-api/codex` |
-| 独立脱敏 API | `POST http://127.0.0.1:3000/api/mask`（本机 `:3100`） | — |
+| 独立脱敏 API（支持可选 `conversation_id`） | `POST http://127.0.0.1:3000/api/mask`（本机 `:3100`） | — |
+
+> **客户端适用边界（特别说明：Google Antigravity / OAuth 版 Gemini CLI）**：
+> - **支持自动脱敏与流式还原**：所有允许自定义 `Base URL` 的 OpenAI / Anthropic / Codex 客户端与 Agent（如 Codex CLI、Claude Code、Hermes、Cursor、Python/JS SDK），以及通过官方浏览器插件调用 `/api/mask` 的网页端对话（ChatGPT / Claude / 网页版 Gemini）。
+> - **不支持自动透明脱敏还原**：**Google Antigravity** 以及使用 Google 账号 OAuth 登录的 Gemini CLI——此类客户端走谷歌内部加密通道与内置登录态，不开放自定义代理 `Base URL`，因此**无法**通过挂接 PasteGuard-ZH 实现「原样输入、网关后台自动脱敏并自动还原」。在 Antigravity 中处理真实客户、成本或合同时，请先在本地完成脱敏再输入（例如整份文档先做离线脱敏，零散文本调用本机 `POST /api/mask` 脱敏，或配合 Antigravity 的 `PreInvocation` 钩子做发前防误发拦截）。
 
 ```python
 from openai import OpenAI
@@ -223,7 +227,8 @@ uv lock --check
 - **18 default entities + Chinese 3-tier business rules**: GB 32100 USCC tax codes, GB 11643 resident IDs, context-anchored bank accounts, BOM/purchase/floor costs, salaries, unlisted CN/EN company names, store names, landlines, addresses, and Markdown/TSV/RFC-4180 multiline CSV table columns, plus optional strict price/margin mode (`strict_all_prices`).
 - **Secrets-only irreversible default**: only secret types (`SecretEntityTypes` + `COMMON_SECRET`) are permanently replaced with `[REDACTED_<TYPE>]` and never stored in restore maps; all other sensitive entities are masked outbound (with optional `stable_hash` placeholders preserving Prompt Caching) and automatically restored in streaming/JSON responses.
 - **Protocol-safe Agent/MCP tool-description sanitizer & safe allowlist precedence**: walks only protocol-defined `description` fields (never `enum`/`const`/`default`/`examples`), masks local `~/.hermes/profiles/<name>` paths, runs descriptions through the full secrets + PII/enterprise/denylist pipeline in both `mask` and `route` modes, and lets `allowlist` override exact matching `denylist` entries without substring over-exemption.
-- **Hardened `/api/policy`, `/api/policy/reload` & built-in Dashboard**: rejects browser `Origin`/`Sec-Fetch-Site: cross-site` requests, requires timing-safe `server.policy_token` (`PASTEGUARD_POLICY_TOKEN`) or `dashboard.auth` (fail-closed 403 otherwise), supports zero-downtime config/wordlist hot-reload, and prevents per-request downgrade of admin-enforced strict price mode.
+- **Hardened `/api/policy`, `/api/policy/reload`, `count_tokens`, `conversation_id` & built-in Dashboard**: rejects browser `Origin`/`Sec-Fetch-Site: cross-site` requests, requires timing-safe `server.policy_token` (`PASTEGUARD_POLICY_TOKEN`) or `dashboard.auth` (fail-closed 403 otherwise), masks `POST /anthropic/v1/messages/count_tokens`, supports opt-in `conversation_id` persistence on `POST /api/mask`, raises Bun `idleTimeout` (up to 255s) for slow reasoning models, and supports zero-downtime config/wordlist hot-reload.
+- **Client compatibility boundary**: automatic transparent mask-and-restore requires clients that accept a custom `Base URL` (OpenAI / Anthropic / Codex / MCP agents) or the browser extension via `/api/mask` (ChatGPT / Claude / Gemini web). **Google Antigravity** and Google-OAuth Gemini CLI use closed Google endpoints without custom Base URL support, so they cannot perform automatic transparent masking/restoration and require local pre-masking (e.g. `POST /api/mask`, offline document redaction, or pre-invocation block hooks).
 - **Live Landing Page & Interactive Demo**: [https://kelinpan0524-cell.github.io/pasteguard-zh/](https://kelinpan0524-cell.github.io/pasteguard-zh/)
 
 </details>

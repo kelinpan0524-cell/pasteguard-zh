@@ -235,6 +235,15 @@ const SecretsDetectionSchema = z.object({
   scan_roles: scanRolesField,
 });
 
+const ConversationPersistenceSchema = z.object({
+  // Disabled by default: the server retains PII mappings in memory while
+  // enabled. When disabled, `conversation_id` is ignored and masking stays
+  // stateless.
+  enabled: z.boolean().default(false),
+  ttl_hours: z.coerce.number().int().min(1).default(24),
+  max_conversations: z.coerce.number().int().min(1).default(10000),
+});
+
 const ConfigSchema = z
   .object({
     mode: z.enum(["route", "mask"]).default("route"),
@@ -252,6 +261,7 @@ const ConfigSchema = z
     logging: LoggingSchema.prefault({}),
     dashboard: DashboardSchema.prefault({}),
     secrets_detection: SecretsDetectionSchema.prefault({}),
+    conversation_persistence: ConversationPersistenceSchema.prefault({}),
   })
   .refine(
     (config) => {
@@ -288,7 +298,22 @@ export type MaskingConfig = z.infer<typeof MaskingSchema>;
 export type AllowlistPattern = z.infer<typeof AllowlistPatternSchema>;
 export type DenylistPattern = z.infer<typeof DenylistPatternSchema>;
 export type SecretsDetectionConfig = z.infer<typeof SecretsDetectionSchema>;
+export type ConversationPersistenceConfig = z.infer<typeof ConversationPersistenceSchema>;
 export type ServerConfig = z.infer<typeof ServerSchema>;
+
+// Bun.serve caps idleTimeout at 255 seconds; 0 disables the idle timeout.
+export const MAX_BUN_IDLE_TIMEOUT_SECONDS = 255;
+
+/**
+ * Derives a safe Bun HTTP idleTimeout (seconds) from server.request_timeout.
+ * Prevents Bun's 10s default from cutting off slow reasoning / streaming LLMs.
+ */
+export function resolveServerIdleTimeout(requestTimeoutSeconds: number): number {
+  if (!Number.isFinite(requestTimeoutSeconds) || requestTimeoutSeconds <= 0) {
+    return 0;
+  }
+  return Math.min(Math.floor(requestTimeoutSeconds), MAX_BUN_IDLE_TIMEOUT_SECONDS);
+}
 
 /**
  * Replaces ${VAR} and ${VAR:-default} patterns with environment variable values

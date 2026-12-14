@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, mock, test } from "bun:test";
 import { Hono } from "hono";
 import { getConfig } from "../config";
+import { getLogger, Logger, normalizeRequestSource } from "../logging/logger";
 import { filterAllowlistedEntities, type PIIDetectionResult, PIIDetector } from "../pii/detect";
 import { AnthropicRequestSchema } from "../providers/anthropic/types";
 
@@ -24,7 +25,10 @@ mock.module("../pii/detect", () => ({
 }));
 
 mock.module("../logging/logger", () => ({
+  getLogger,
+  Logger,
   logRequest: mockLogRequest,
+  normalizeRequestSource,
 }));
 
 const { anthropicRoutes } = await import("./anthropic");
@@ -657,6 +661,69 @@ describe("POST /anthropic/v1/messages", () => {
     });
 
     expect(res.status).toBe(400);
+  });
+});
+
+describe("POST /anthropic/v1/messages/count_tokens", () => {
+  const secret = "sk-proj-abc123def456ghi789jkl012mno345pqr678stu901vwx";
+
+  async function count(extraHeaders: Record<string, string> = {}) {
+    const upstream: Request[] = [];
+    globalThis.fetch = (async (target: string | URL | Request, init?: RequestInit) => {
+      upstream.push(target instanceof Request ? target : new Request(target, init));
+      return Response.json({ input_tokens: 7 });
+    }) as typeof fetch;
+    const response = await app.request("/anthropic/v1/messages/count_tokens", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...extraHeaders },
+      body: JSON.stringify({
+        model: "claude-test",
+        messages: [{ role: "user", content: `key ${secret}` }],
+      }),
+    });
+    return { response, upstream };
+  }
+
+  test("masks secrets before forwarding", async () => {
+    config.mode = "mask";
+    config.secrets_detection.action = "mask";
+
+    const { response, upstream } = await count();
+
+    expect(await response.json()).toEqual({ input_tokens: 7 });
+    expect(response.headers.get("X-PasteGuard-Secrets-Masked")).toBe("true");
+    expect(await upstream[0].text()).not.toContain(secret);
+  });
+
+  test("forwards strict_all_prices escalation header into privacy pipeline", async () => {
+    config.mode = "mask";
+    config.secrets_detection.action = "mask";
+
+    const { response } = await count({ "X-PasteGuard-Strict-Prices": "1" });
+
+    expect(response.status).toBe(200);
+    expect(mockAnalyzeRequest).toHaveBeenCalled();
+    const callArgs = mockAnalyzeRequest.mock.calls[0] as unknown[];
+    expect(callArgs[3]).toEqual({ strictAllPrices: true });
+  });
+
+  test("does not forward blocked secrets", async () => {
+    config.mode = "mask";
+    config.secrets_detection.action = "block";
+
+    const { response, upstream } = await count();
+
+    expect(response.status).toBe(400);
+    expect(upstream).toHaveLength(0);
+  });
+
+  test("does not forward in route mode", async () => {
+    config.mode = "route";
+
+    const { response, upstream } = await count();
+
+    expect(response.status).toBe(404);
+    expect(upstream).toHaveLength(0);
   });
 });
 

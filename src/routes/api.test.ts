@@ -1,27 +1,30 @@
 import { afterAll, afterEach, beforeAll, describe, expect, mock, test } from "bun:test";
 import { Hono } from "hono";
+import { getLogger, Logger, normalizeRequestSource } from "../logging/logger";
+import { getConversationStore } from "../masking/conversation-store";
 import type { PIIEntity } from "../pii/detect";
 
 const mockDetectPII = mock<(text: string) => Promise<PIIEntity[]>>(() => Promise.resolve([]));
 
 // Mock the logger to avoid database operations
 mock.module("../logging/logger", () => ({
+  getLogger,
+  Logger,
   logRequest: mock(() => {}),
-  normalizeRequestSource: mock((provider: string, sourceHeader?: string | null) =>
-    provider === "api" && sourceHeader === "browser-extension" ? "browser_extension" : provider,
-  ),
+  normalizeRequestSource,
 }));
 
 // Enable every secret type so the ordering test doesn't depend on the ambient config.
 const realConfig = await import("../config");
 const origGetConfig = realConfig.getConfig;
 const baseConfig = origGetConfig();
-const testConfig = {
+const testConfig: import("../config").Config = {
   ...baseConfig,
   server: { ...baseConfig.server },
   dashboard: { ...baseConfig.dashboard },
   // Pin detection on so the detector mock is consumed regardless of config.yaml.
   pii_detection: { ...baseConfig.pii_detection, enabled: true, strict_all_prices: false },
+  conversation_persistence: { ...baseConfig.conversation_persistence },
   masking: {
     ...baseConfig.masking,
     secrets_irreversible: true,
@@ -31,18 +34,7 @@ const testConfig = {
   secrets_detection: {
     ...baseConfig.secrets_detection,
     enabled: true,
-    entities: [
-      "OPENSSH_PRIVATE_KEY",
-      "PEM_PRIVATE_KEY",
-      "API_KEY_SK",
-      "API_KEY_AWS",
-      "API_KEY_GITHUB",
-      "JWT_TOKEN",
-      "BEARER_TOKEN",
-      "ENV_PASSWORD",
-      "ENV_SECRET",
-      "CONNECTION_STRING",
-    ],
+    entities: [...realConfig.SecretEntityTypes],
   },
 };
 let useTestConfig = true;
@@ -74,6 +66,8 @@ afterEach(() => {
   delete testConfig.server.policy_token;
   delete testConfig.dashboard.auth;
   testConfig.pii_detection.strict_all_prices = false;
+  testConfig.conversation_persistence = { ...baseConfig.conversation_persistence };
+  getConversationStore().clear();
   testConfig.masking = {
     ...originalMasking,
     allowlist: [...originalMasking.allowlist],
@@ -918,5 +912,235 @@ masking:
     expect(body.masked).not.toContain("/acme/");
     expect(Object.values(body.context)).toContain("/Users/alice/.hermes/profiles/acme");
     expect(Object.values(body.context)).toContain("Acme");
+  });
+
+  describe("conversation_id persistence", () => {
+    test("ignores conversation_id when conversation_persistence is disabled", async () => {
+      testConfig.conversation_persistence.enabled = false;
+      mockDetectPII.mockResolvedValueOnce([
+        { entity_type: "EMAIL_ADDRESS", start: 8, end: 24, score: 0.9 },
+      ]);
+      mockDetectPII.mockResolvedValueOnce([
+        { entity_type: "EMAIL_ADDRESS", start: 8, end: 24, score: 0.9 },
+      ]);
+
+      const first = await app.request("/api/mask", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text: "Contact john@example.com", conversation_id: "conv-off" }),
+      });
+      const second = await app.request("/api/mask", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text: "Contact jane@example.com", conversation_id: "conv-off" }),
+      });
+
+      expect(first.status).toBe(200);
+      expect(second.status).toBe(200);
+      const secondBody = (await second.json()) as {
+        masked: string;
+        context: Record<string, string>;
+        counters: Record<string, number>;
+      };
+      expect(secondBody.masked).toBe("Contact [[EMAIL_ADDRESS_1]]");
+      expect(secondBody.context).toEqual({ "[[EMAIL_ADDRESS_1]]": "jane@example.com" });
+      expect(secondBody.counters).toEqual({ EMAIL_ADDRESS: 1 });
+    });
+
+    test("reuses placeholders and continues counters across requests with same conversation_id", async () => {
+      testConfig.conversation_persistence.enabled = true;
+      mockDetectPII.mockResolvedValueOnce([
+        { entity_type: "EMAIL_ADDRESS", start: 8, end: 24, score: 0.9 },
+      ]);
+      mockDetectPII.mockResolvedValueOnce([
+        { entity_type: "EMAIL_ADDRESS", start: 5, end: 21, score: 0.9 },
+        { entity_type: "EMAIL_ADDRESS", start: 26, end: 42, score: 0.9 },
+      ]);
+
+      const first = await app.request("/api/mask", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text: "Contact john@example.com", conversation_id: "conv-1" }),
+      });
+      expect(first.status).toBe(200);
+      const firstBody = (await first.json()) as {
+        masked: string;
+        context: Record<string, string>;
+        counters: Record<string, number>;
+        entities: { type: string; placeholder: string }[];
+      };
+      expect(firstBody.masked).toBe("Contact [[EMAIL_ADDRESS_1]]");
+      expect(firstBody.entities).toEqual([
+        { type: "EMAIL_ADDRESS", placeholder: "[[EMAIL_ADDRESS_1]]" },
+      ]);
+
+      const second = await app.request("/api/mask", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          text: "Also jane@example.com and john@example.com",
+          conversation_id: "conv-1",
+        }),
+      });
+      expect(second.status).toBe(200);
+      const secondBody = (await second.json()) as {
+        masked: string;
+        context: Record<string, string>;
+        counters: Record<string, number>;
+        entities: { type: string; placeholder: string }[];
+      };
+      expect(secondBody.masked).toBe("Also [[EMAIL_ADDRESS_2]] and [[EMAIL_ADDRESS_1]]");
+      expect(secondBody.context).toEqual({
+        "[[EMAIL_ADDRESS_1]]": "john@example.com",
+        "[[EMAIL_ADDRESS_2]]": "jane@example.com",
+      });
+      expect(secondBody.counters).toEqual({ EMAIL_ADDRESS: 2 });
+      expect(secondBody.entities).toEqual([
+        { type: "EMAIL_ADDRESS", placeholder: "[[EMAIL_ADDRESS_1]]" },
+        { type: "EMAIL_ADDRESS", placeholder: "[[EMAIL_ADDRESS_2]]" },
+      ]);
+    });
+
+    test("startFrom only raises counters and large values do not hang", async () => {
+      testConfig.conversation_persistence.enabled = true;
+      mockDetectPII.mockResolvedValueOnce([
+        { entity_type: "PERSON", start: 0, end: 5, score: 0.9 },
+      ]);
+      mockDetectPII.mockResolvedValueOnce([
+        { entity_type: "PERSON", start: 0, end: 3, score: 0.9 },
+      ]);
+
+      await app.request("/api/mask", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          text: "Alice",
+          conversation_id: "conv-start",
+          startFrom: { PERSON: 5 },
+        }),
+      });
+
+      const lower = await app.request("/api/mask", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          text: "Bob",
+          conversation_id: "conv-start",
+          startFrom: { PERSON: 1 },
+        }),
+      });
+      expect(lower.status).toBe(200);
+      const lowerBody = (await lower.json()) as {
+        masked: string;
+        counters: Record<string, number>;
+      };
+      expect(lowerBody.masked).toBe("[[PERSON_7]]");
+      expect(lowerBody.counters.PERSON).toBe(7);
+
+      // Large startFrom (>= 2^53) must complete immediately without looping over counter range
+      mockDetectPII.mockResolvedValueOnce([
+        { entity_type: "PERSON", start: 0, end: 4, score: 0.9 },
+      ]);
+      const huge = await app.request("/api/mask", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          text: "Dave",
+          startFrom: { PERSON: 2 ** 53 },
+        }),
+      });
+      expect(huge.status).toBe(200);
+      const hugeBody = (await huge.json()) as { entities: { type: string; placeholder: string }[] };
+      expect(hugeBody.entities).toHaveLength(1);
+      expect(hugeBody.entities[0].type).toBe("PERSON");
+    });
+
+    test("keeps secrets irreversible across turns while reporting them in entities each turn", async () => {
+      testConfig.conversation_persistence.enabled = true;
+      const pem1 = "-----BEGIN RSA PRIVATE KEY-----\nMIIE111...\n-----END RSA PRIVATE KEY-----";
+      const pem2 = "-----BEGIN RSA PRIVATE KEY-----\nMIIE222...\n-----END RSA PRIVATE KEY-----";
+
+      const first = await app.request("/api/mask", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          text: `Key1: ${pem1}`,
+          conversation_id: "conv-secret",
+          detect: ["secrets"],
+        }),
+      });
+      const second = await app.request("/api/mask", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          text: `Key2: ${pem2}`,
+          conversation_id: "conv-secret",
+          detect: ["secrets"],
+        }),
+      });
+
+      expect(first.status).toBe(200);
+      expect(second.status).toBe(200);
+      const secondBody = (await second.json()) as {
+        masked: string;
+        context: Record<string, string>;
+        entities: { type: string; placeholder: string }[];
+      };
+      expect(secondBody.masked).toBe("Key2: [REDACTED_PEM_PRIVATE_KEY]");
+      expect(secondBody.context).toEqual({});
+      expect(secondBody.entities).toEqual([
+        { type: "PEM_PRIVATE_KEY", placeholder: "[REDACTED_PEM_PRIVATE_KEY]" },
+      ]);
+    });
+
+    test("rejects empty or overlong conversation_id", async () => {
+      const emptyRes = await app.request("/api/mask", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text: "Hello", conversation_id: "" }),
+      });
+      expect(emptyRes.status).toBe(400);
+
+      const longRes = await app.request("/api/mask", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text: "Hello", conversation_id: "a".repeat(257) }),
+      });
+      expect(longRes.status).toBe(400);
+    });
+
+    test("clears in-memory conversation state when POST /api/policy/reload disables persistence", async () => {
+      testConfig.conversation_persistence.enabled = true;
+      testConfig.server.policy_token = "reload-conv-token";
+      mockDetectPII.mockResolvedValueOnce([
+        { entity_type: "EMAIL_ADDRESS", start: 8, end: 24, score: 0.9 },
+      ]);
+
+      const first = await app.request("/api/mask", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text: "Contact john@example.com", conversation_id: "conv-reload" }),
+      });
+      expect(first.status).toBe(200);
+      expect(getConversationStore().size).toBe(1);
+
+      const reloadApp = new Hono();
+      reloadApp.route(
+        "/api",
+        createApiRoutes(
+          () => ({ detectPII: mockDetectPII }),
+          () => {
+            testConfig.conversation_persistence.enabled = false;
+            return testConfig;
+          },
+        ),
+      );
+      const reloadRes = await reloadApp.request("/api/policy/reload", {
+        method: "POST",
+        headers: { Authorization: "Bearer reload-conv-token" },
+      });
+      expect(reloadRes.status).toBe(200);
+      expect(getConversationStore().size).toBe(0);
+    });
   });
 });
