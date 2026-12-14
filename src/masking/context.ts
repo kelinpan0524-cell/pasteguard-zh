@@ -77,6 +77,12 @@ export interface MaskReplaceOptions {
   nonRestorableTypes?: ReadonlySet<string>;
   placeholderMode?: "sequential" | "stable_hash";
   irreversibleAll?: boolean;
+  /**
+   * Optional out-parameter: collects every placeholder that replaced text in
+   * this call, including ones reused from an existing context and irreversible
+   * secret placeholders.
+   */
+  usedPlaceholders?: Set<string>;
 }
 
 export function createPlaceholderContext(): PlaceholderContext {
@@ -159,6 +165,7 @@ export function replaceWithPlaceholders<T extends Span>(
       }
       recordOutboundOnlyRedaction(context, originalValue, placeholder);
       itemPlaceholders.set(item, placeholder);
+      options?.usedPlaceholders?.add(placeholder);
       continue;
     }
 
@@ -181,6 +188,7 @@ export function replaceWithPlaceholders<T extends Span>(
     }
 
     itemPlaceholders.set(item, placeholder);
+    options?.usedPlaceholders?.add(placeholder);
   }
 
   // Second pass: sort by start position descending for replacement

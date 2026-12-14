@@ -20,6 +20,11 @@ import {
 import { logRequest, normalizeRequestSource } from "../logging/logger";
 import { createPlaceholderContext, type PlaceholderContext } from "../masking/context";
 import {
+  getConversationStore,
+  syncConversationStoreWithConfig,
+} from "../masking/conversation-store";
+import { PLACEHOLDER_DELIMITERS } from "../masking/placeholders";
+import {
   filterAllowlistedEntities,
   findDenylistedEntities,
   getPIIDetector,
@@ -37,6 +42,9 @@ const MaskRequestSchema = z.object({
   // Reject blank text without trimming it: clients align `masked` against the original input.
   text: z.string().refine((text) => text.trim().length > 0, "text is required"),
   startFrom: z.record(z.string(), z.number()).optional(),
+  // Optional server-side conversation state: placeholder mapping and counters
+  // persist across requests that reuse the same ID (see masking/conversation-store.ts).
+  conversation_id: z.string().min(1).max(256).optional(),
   detect: z.array(z.enum(["pii", "secrets"])).optional(),
   strict_all_prices: z.boolean().optional(),
 });
@@ -61,30 +69,75 @@ interface MaskResponse {
 }
 
 /**
- * Extracts entities from context by comparing counters before/after masking
+ * Extracts the entities that replaced text in the current request.
+ *
+ * `usedPlaceholders` holds every placeholder that replaced text during masking:
+ * newly created ones, ones reused from an earlier request in the same
+ * conversation, and irreversible `[REDACTED_<TYPE>]` secret placeholders.
+ * Building the list from `usedPlaceholders` directly — instead of walking every
+ * number up to each counter — keeps a large `startFrom` from turning this into
+ * a per-request scan of the counter range.
  */
-function extractEntities(
-  keysBefore: Set<string>,
-  irrevBefore: Set<string>,
-  context: PlaceholderContext,
-): MaskEntity[] {
-  const entities: MaskEntity[] = [];
-
-  for (const placeholder of Object.keys(context.mapping)) {
-    if (keysBefore.has(placeholder)) continue;
-    const match = /^\[\[([A-Z0-9_]+)_[0-9a-f]+\]\]$/i.exec(placeholder);
-    const type = match ? match[1] : "ENTITY";
-    entities.push({ type, placeholder });
+function parsePlaceholderForEntity(placeholder: string): {
+  type: string;
+  numericSort: number;
+  suffix: string;
+} {
+  const irrevMatch = /^\[REDACTED_([A-Z0-9_]+)\]$/i.exec(placeholder);
+  if (irrevMatch) {
+    return { type: irrevMatch[1], numericSort: Number.MAX_SAFE_INTEGER, suffix: "" };
   }
 
-  for (const placeholder of context.irreversiblePlaceholders ?? []) {
-    if (irrevBefore.has(placeholder)) continue;
-    const match = /^\[REDACTED_([A-Z0-9_]+)\]$/i.exec(placeholder);
-    const type = match ? match[1] : "REDACTED";
-    entities.push({ type, placeholder });
+  if (
+    placeholder.startsWith(PLACEHOLDER_DELIMITERS.start) &&
+    placeholder.endsWith(PLACEHOLDER_DELIMITERS.end)
+  ) {
+    const inner = placeholder.slice(
+      PLACEHOLDER_DELIMITERS.start.length,
+      -PLACEHOLDER_DELIMITERS.end.length,
+    );
+    const separator = inner.lastIndexOf("_");
+    if (separator > 0) {
+      const type = inner.slice(0, separator);
+      const suffix = inner.slice(separator + 1);
+      const numericSort = /^\d+$/.test(suffix) ? Number(suffix) : Number.MAX_SAFE_INTEGER;
+      return { type, numericSort, suffix };
+    }
   }
 
-  return entities;
+  return { type: "ENTITY", numericSort: Number.MAX_SAFE_INTEGER, suffix: placeholder };
+}
+
+function extractEntities(context: PlaceholderContext, usedPlaceholders: Set<string>): MaskEntity[] {
+  const typeOrder = new Map<string, number>();
+  for (const type of Object.keys(context.counters)) {
+    typeOrder.set(type, typeOrder.size);
+  }
+
+  const entities: {
+    type: string;
+    placeholder: string;
+    order: number;
+    numericSort: number;
+    suffix: string;
+  }[] = [];
+
+  for (const placeholder of usedPlaceholders) {
+    const { type, numericSort, suffix } = parsePlaceholderForEntity(placeholder);
+    entities.push({
+      type,
+      placeholder,
+      order: typeOrder.get(type) ?? Number.MAX_SAFE_INTEGER,
+      numericSort,
+      suffix,
+    });
+  }
+
+  entities.sort(
+    (a, b) =>
+      a.order - b.order || a.numericSort - b.numericSort || a.suffix.localeCompare(b.suffix),
+  );
+  return entities.map(({ type, placeholder }) => ({ type, placeholder }));
 }
 
 /**
@@ -125,16 +178,36 @@ async function maskHandler(c: Context, getDetector: DetectorProvider) {
   const detectPII = detectTypes.includes("pii");
   const detectSecretsFlag = detectTypes.includes("secrets");
 
-  // Initialize context with optional startFrom counters
-  const context = createPlaceholderContext();
+  // Initialize context with optional conversation state and startFrom counters
+  let context = createPlaceholderContext();
+  if (request.conversation_id && config.conversation_persistence.enabled) {
+    // Reuse the conversation's existing context so values keep their
+    // placeholder across requests. Masking mutates the context in place, so
+    // the store (which owns the object) picks up the new state automatically.
+    // When conversation persistence is disabled, conversation_id is ignored.
+    context = getConversationStore().get(request.conversation_id);
+  }
   if (request.startFrom) {
     for (const [type, count] of Object.entries(request.startFrom)) {
-      context.counters[type] = count;
+      // Only raise counters, never lower them: an existing conversation has
+      // already assigned lower-numbered placeholders that must stay valid,
+      // so a lower startFrom value is ignored.
+      context.counters[type] = Math.max(context.counters[type] ?? 0, count);
     }
   }
 
   let maskedText = request.text;
   const allEntities: MaskEntity[] = [];
+  // A placeholder can be reused across the secrets and PII steps; list each once.
+  const listedPlaceholders = new Set<string>();
+  const addEntities = (entities: MaskEntity[]) => {
+    for (const entity of entities) {
+      if (!listedPlaceholders.has(entity.placeholder)) {
+        listedPlaceholders.add(entity.placeholder);
+        allEntities.push(entity);
+      }
+    }
+  };
   const piiEntityTypes: string[] = [];
   const secretTypes: string[] = [];
   let scanTimeMs = 0;
@@ -155,11 +228,9 @@ async function maskHandler(c: Context, getDetector: DetectorProvider) {
       const secretsResult = detectSecrets(maskedText, secretsConfig);
 
       if (secretsResult.locations && secretsResult.locations.length > 0) {
-        const keysBefore = new Set(Object.keys(context.mapping));
-        const irrevBefore = new Set(context.irreversiblePlaceholders ?? []);
         const secretsMaskResult = maskSecrets(maskedText, secretsResult.locations, context);
         maskedText = secretsMaskResult.masked;
-        allEntities.push(...extractEntities(keysBefore, irrevBefore, secretsMaskResult.context));
+        addEntities(extractEntities(secretsMaskResult.context, secretsMaskResult.usedPlaceholders));
 
         // Collect unique secret types for logging
         for (const match of secretsResult.matches) {
@@ -244,11 +315,9 @@ async function maskHandler(c: Context, getDetector: DetectorProvider) {
         profilePathEntities,
       );
 
-      const keysBefore = new Set(Object.keys(context.mapping));
-      const irrevBefore = new Set(context.irreversiblePlaceholders ?? []);
       const piiResult = maskPII(maskedText, entitiesToMask, context);
       maskedText = piiResult.masked;
-      allEntities.push(...extractEntities(keysBefore, irrevBefore, piiResult.context));
+      addEntities(extractEntities(piiResult.context, piiResult.usedPlaceholders));
 
       // Collect unique entity types for logging
       for (const entity of entitiesToMask) {
@@ -304,10 +373,10 @@ async function maskHandler(c: Context, getDetector: DetectorProvider) {
     userAgent,
   );
 
-  // Build response
+  // Build response (shallow copies isolate callers from in-memory conversation state)
   const response: MaskResponse = {
     masked: maskedText,
-    context: context.mapping,
+    context: { ...context.mapping },
     counters: { ...context.counters },
     entities: allEntities,
   };
@@ -457,6 +526,7 @@ export function createApiRoutes(
 
     try {
       const reloaded = reloadConfigFn();
+      syncConversationStoreWithConfig(reloaded);
       return c.json({
         ok: true,
         reloaded: true,

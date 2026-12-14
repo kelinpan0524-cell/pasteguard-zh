@@ -29,6 +29,12 @@ export interface MaskSpansResult {
   maskedSpans: MaskedSpan[];
   /** Context for unmasking (maps placeholders to original values) */
   context: PlaceholderContext;
+  /**
+   * Placeholders that replaced text in this operation, each once: newly
+   * created ones, ones reused from an existing context, and irreversible
+   * secret placeholders.
+   */
+  usedPlaceholders: Set<string>;
 }
 
 /**
@@ -56,6 +62,10 @@ export function maskSpans<T extends Span>(
   options?: MaskReplaceOptions,
 ): MaskSpansResult {
   const ctx = context || createPlaceholderContext();
+  const usedPlaceholders = options?.usedPlaceholders ?? new Set<string>();
+  const replaceOptions: MaskReplaceOptions = options
+    ? { ...options, usedPlaceholders }
+    : { usedPlaceholders };
   const maskedSpans: MaskedSpan[] = [];
 
   for (let i = 0; i < spans.length; i++) {
@@ -81,7 +91,7 @@ export function maskSpans<T extends Span>(
       getType,
       generatePlaceholder,
       resolveConflicts,
-      options,
+      replaceOptions,
     );
 
     maskedSpans.push({
@@ -93,7 +103,7 @@ export function maskSpans<T extends Span>(
     });
   }
 
-  return { maskedSpans, context: ctx };
+  return { maskedSpans, context: ctx, usedPlaceholders };
 }
 
 /**
