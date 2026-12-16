@@ -7,6 +7,32 @@
   默认 35MB int8 ONNX（零 PyTorch、CPU 6–15ms），兼容 OpenAI / Anthropic / Codex / MCP Agent 全协议。
 </p>
 
+## 先确认：哪些数字会发给模型？
+
+PasteGuard-ZH 是自托管的 AI 隐私代理。把兼容客户端的模型地址指向代理后，代理会在转发前检查支持的文本字段。**均衡模式不会隐藏所有金额。**
+
+| 场景 | 选择 | 模型看到什么 |
+| --- | --- | --- |
+| 查型号、整理产品资料 | 均衡（默认） | 型号通常保留；识别到的客户代号和采购成本替换为占位符。普通报价和毛利可能可见。 |
+| 审报价、分析利润 | 严格 | 额外遮蔽识别到的售价、报价和毛利率。要计算时请在本地用原值，不要让模型对占位符做运算。 |
+| 严格模式下需要引用一条公开售价 | 单次授权 | 管理员用独立口令确认指定请求，只能消费一次，不改变其他请求的策略。 |
+
+**先试用：** [交互演示](https://kelinpan0524-cell.github.io/pasteguard-zh/#demo)使用虚构数据，不会修改服务配置。部署后进入 `/dashboard/privacy` 设置策略。单次授权默认不可用，须先完成[管理员配置](./docs/use-cases/privacy-agent.mdx)。
+
+### 让 Agent 先检查，再决定是否继续
+
+在源码目录用 Bun 执行，默认连接本机 3000 端口。自定义端口请设置 `PASTEGUARD_URL` 为本机回环 IP 地址和端口。
+
+```sh
+bun --no-env-file run cli status
+printf '%s' '虚构售价 89元，毛利率 25%' | bun --no-env-file run cli inspect
+```
+
+`inspect` 返回类型、计数和建议，不返回输入内容。真实文件用标准输入重定向，不把原文写在命令行里。只读检查不能批准放行，也不会自动接管客户端。检查失败时暂停发送。
+
+> **保护边界**：客户端直连、第三方工具独立请求、图片和原始附件不因安装代理而自动受保护。检测器若配置在远程，待检测文本可能离开本机。需要本地处理时先核实检测器地址，并用虚构样例验证出口。
+
+
 <p align="center">
   <a href="https://kelinpan0524-cell.github.io/pasteguard-zh/"><strong>在线介绍与交互演示</strong></a> ·
   <a href="#核心能力与三档策略">三档策略</a> ·
@@ -43,7 +69,7 @@ docker run --rm -p 127.0.0.1:3000:3000 -v "$(pwd)/config.example.yaml:/pasteguar
   请核算 示例星澜精密机械有限公司（税号 91350100M000100Y43）的新品报价：
   BOM成本 72元，公开售价 29.99美元，毛利率 28.5%，临时测试密钥 sk-example-demo000000000000
 
-云端模型实际收到（三档均衡默认模式 + stable_hash）：
+均衡模式下的云端请求示例（stable_hash）：
   请核算 [[UNLISTED_ORG_a91f2c]]（税号 [[CN_USCC_41d80e]]）的新品报价：
   BOM成本 [[COST_FLOOR_3e7b10]]，公开售价 29.99美元，毛利率 28.5%，临时测试密钥 [REDACTED_API_KEY_SK]
 
@@ -83,7 +109,7 @@ PasteGuard-ZH 把「发云端保护」和「回包可读性」分得很清楚：
 - **35MB `AstrLink Guard` int8 ONNX 默认后端（零 PyTorch）**：采用 [QuantumNous/astrlink-guard](https://huggingface.co/QuantumNous/astrlink-guard)（Apache-2.0），CPU 推理约 **6–15ms**；内置 4 个模型文件（含 `config.json`）无条件 SHA-256 强校验，以及 508-token 重叠滑窗（长文与 Unicode 扩增文本不截断尾部实体）。仍可通过 `DETECTOR_BACKEND=gliner` 或 `none` 切换。
 - **中文业务规则与多行表格引擎**：支持 GB 32100 统一社会信用代码、GB 11643 身份证、上下文锚定银行账号、BOM 成本/采购进价/核定底价、薪资奖金、未收录中英文公司名、电商店铺、座机、详细地址、带业务词防误杀的中文人名，以及 Markdown / TSV / RFC-4180 多行引号 CSV 表格列精准识别。
 - **稳定哈希代号（Prompt Caching 友好）**：开启 `masking.placeholder_mode: stable_hash` 后，同一敏感实体在多轮对话里映射为固定密钥哈希代号，避免云端前缀变化导致 Prompt Caching 失效。
-- **协议级 Agent / MCP 工具说明脱敏（零 400 报错）**：默认 `mask_tool_descriptions: true`，仅遍历协议定义的工具 `description` 与 JSON Schema `description`（绝不触碰 `enum`、`const`、`default`、`examples`），走常规密钥 + PII/企业规则 + 词表管线并与主消息共用还原上下文；自动掩盖本机 `~/.hermes/profiles/<name>` 路径（无论是否带尾斜杠），仅豁免已注册的精确工具名；`mask` 与 `route` 双模式全覆盖，并同步对 OpenAI / Anthropic / Responses / Codex 历史工具参数重遮蔽。
+- **协议级 Agent / MCP 工具说明脱敏**：默认 `mask_tool_descriptions: true`，仅遍历协议定义的工具 `description` 与 JSON Schema `description`（绝不触碰 `enum`、`const`、`default`、`examples`），走常规密钥 + PII/企业规则 + 词表管线并与主消息共用还原上下文；自动掩盖本机 `~/.hermes/profiles/<name>` 路径（无论是否带尾斜杠），仅豁免已注册的精确工具名；`mask` 与 `route` 双模式全覆盖，并同步对 OpenAI / Anthropic / Responses / Codex 历史工具参数重遮蔽。
 - **防降级策略热切换、配置热重载与内置看板**：支持 `GET/POST /api/policy`、鉴权热重载 `POST /api/policy/reload`（修改 `config.yaml` 与词表后免重启秒级生效）以及单次请求头 `X-PasteGuard-Strict-Prices: 1`；管理员开启严格模式后，客户端请求头或请求体**只能升级、绝不能降级**。
 
 ---
@@ -140,14 +166,26 @@ bun run src/index.ts
 
 | 客户端 / 协议 | PasteGuard-ZH 地址（Docker `:3000` / 本机 `:3100`） | 原上游地址 |
 | --- | --- | --- |
-| OpenAI Chat / Responses | `http://127.0.0.1:3000/openai/v1`（本机 `:3100`） | `https://api.openai.com/v1` |
-| Anthropic Messages（含 `count_tokens`） | `http://127.0.0.1:3000/anthropic`（本机 `:3100`） | `https://api.anthropic.com` |
-| Codex CLI | `http://127.0.0.1:3000/codex`（本机 `:3100`） | `https://chatgpt.com/backend-api/codex` |
-| 独立脱敏 API（支持可选 `conversation_id`） | `POST http://127.0.0.1:3000/api/mask`（本机 `:3100`） | — |
+| OpenAI Chat / Responses | `http://127.0.0.1:3000/openai/v1` | `https://api.openai.com/v1` |
+| Anthropic Messages（含 `count_tokens`） | `http://127.0.0.1:3000/anthropic` | `https://api.anthropic.com` |
+| Codex CLI | `http://127.0.0.1:3000/codex` | `https://chatgpt.com/backend-api/codex` |
+| 独立脱敏 API（支持可选 `conversation_id`） | `POST http://127.0.0.1:3000/api/mask` | — |
 
-> **客户端适用边界（特别说明：Google Antigravity / OAuth 版 Gemini CLI）**：
-> - **支持自动脱敏与流式还原**：所有允许自定义 `Base URL` 的 OpenAI / Anthropic / Codex 客户端与 Agent（如 Codex CLI、Claude Code、Hermes、Cursor、Python/JS SDK），以及通过官方浏览器插件调用 `/api/mask` 的网页端对话（ChatGPT / Claude / 网页版 Gemini）。
-> - **不支持自动透明脱敏还原**：**Google Antigravity** 以及使用 Google 账号 OAuth 登录的 Gemini CLI——此类客户端走谷歌内部加密通道与内置登录态，不开放自定义代理 `Base URL`，因此**无法**通过挂接 PasteGuard-ZH 实现「原样输入、网关后台自动脱敏并自动还原」。在 Antigravity 中处理真实客户、成本或合同时，请先在本地完成脱敏再输入（例如整份文档先做离线脱敏，零散文本调用本机 `POST /api/mask` 脱敏，或配合 Antigravity 的 `PreInvocation` 钩子做发前防误发拦截）。
+### Agent 接入与验证
+
+默认端口为 3000，下面的路径相对于代理地址。按**客户端实际发出的协议**选路径，不按模型名称猜。不同厂商共用一种协议时，建议为每个上游开独立实例和端口，防止请求或凭据发给错误的厂商。
+
+| 客户端 | 接入路径 | 验证范围 |
+| --- | --- | --- |
+| Hermes Agent | OpenAI 兼容提供方用 `/openai/v1`，Codex 提供方用 `/codex` | 已观察到代理请求；单独核对备用模型和工具出口 |
+| Codex CLI | 自定义 Responses 提供方指向 `/codex`，关闭请求压缩和 WebSocket | 已验证文本请求及只读预检；预检工具需另行注册 |
+| ZCode | 可注册只读 MCP 工具；模型出口需另配 | 工具配置已检查，未验证模型流量 |
+| [DeepSeek Harness (DSH)](https://github.com/deepseek-ai/deepseek-harness/tree/master/packages/llm/llm-deepseek) | API Key 模式使用 Messages，见下方 | 按上游接口整理，未实测账号登录或文件上传 |
+| Kimi Code、Qwen Code、其他国产 Agent | 仅限允许修改服务地址并兼容对应协议的版本 | 接入候选，未做端到端验证 |
+
+**DSH 示例**：独立实例中启用 `providers.anthropic`，将其 `base_url` 设为 `https://api.deepseek.com/anthropic`，确认上游与认证方式后，启动 DSH 时设置 `DEEPSEEK_BASE_URL=http://127.0.0.1:3000/anthropic`。不要把密钥写入仓库，也不要覆盖其他实例的上游。已显式配置的 `baseURL` 优先于环境变量。
+
+**验收方法**：只用虚构数据，确认请求抵达预期代理、模拟上游看到占位符、客户端收到预期还原结果，再在隔离环境断开代理确认不会直连。未通过前不要发送真实业务数据。固定登录渠道、文件、第三方 MCP 和备用模型分别验收。
 
 ```python
 from openai import OpenAI
@@ -157,7 +195,7 @@ client = OpenAI(base_url="http://127.0.0.1:3000/openai/v1")
 # Chat Completions 与 Responses API 均自动经过脱敏与流式还原
 ```
 
-如果本地 Agent / CLI 同时使用 Codex 与 OpenAI 兼容通道（例如 DeepSeek），只需在环境变量中覆盖对应地址并把本地回环地址放进 `NO_PROXY`：
+以下仅适用于读取这些变量的 Codex 与 OpenAI 兼容客户端，且 `/openai/v1` 的上游必须已指向 DeepSeek。**不要把下例用于 DSH 的 Messages 通道，也不要全局导出。** 保留现有 `NO_PROXY` 条目。
 
 ```bash
 # 本机原生运行示例（:3100；若走 Docker 则改为 :3000）
