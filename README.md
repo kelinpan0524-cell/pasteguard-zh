@@ -195,7 +195,7 @@ client = OpenAI(base_url="http://127.0.0.1:3000/openai/v1")
 # Chat Completions 与 Responses API 均自动经过脱敏与流式还原
 ```
 
-如果本地 Agent / CLI 同时使用 Codex 与 OpenAI 兼容通道（例如 DeepSeek），只需在环境变量中覆盖对应地址并把本地回环地址放进 `NO_PROXY`：
+以下仅适用于读取这些变量的 Codex 与 OpenAI 兼容客户端，且 `/openai/v1` 的上游必须已指向 DeepSeek。**不要把下例用于 DSH 的 Messages 通道，也不要全局导出。** 保留现有 `NO_PROXY` 条目。
 
 ```bash
 # 本机原生运行示例（:3100；若走 Docker 则改为 :3000）
