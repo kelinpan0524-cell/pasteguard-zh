@@ -81,6 +81,80 @@ def test_cn_enterprise_three_tier_balanced_vs_strict():
     assert any("18.2%" in v for v in strict[STRICT_PROFIT])
 
 
+@pytest.mark.parametrize(
+    ("text", "kind", "value"),
+    [
+        ("¥123.45/件", STRICT_PRICE, "¥123.45/件"),
+        ("单价人民币123.45元", STRICT_PRICE, "人民币123.45元"),
+        ("采购价：人民币 87.65 元/件", COST_FLOOR, "人民币 87.65 元/件"),
+        ("成本￥ 70.09/套", COST_FLOOR, "￥ 70.09/套"),
+        ("毛利率：-12.50％", STRICT_PROFIT, "-12.50％"),
+        ("客户内部代号：DEMO_A-07", UNLISTED_ORG, "DEMO_A-07"),
+        ("客户代号 TEST-0001", UNLISTED_ORG, "TEST-0001"),
+        ("供应商编号=SUP-0002", UNLISTED_ORG, "SUP-0002"),
+        ("客户内部代号：星海-007", UNLISTED_ORG, "星海-007"),
+        ("客户内部代号：星海，OE号 TEST-0001", UNLISTED_ORG, "星海"),
+        ("客户代号：样例A01", UNLISTED_ORG, "样例A01"),
+        ("供应商编号：TEST.X-07。", UNLISTED_ORG, "TEST.X-07"),
+        ("采购价（含税）人民币￥78.20/件", COST_FLOOR, "人民币￥78.20/件"),
+        ("成本\n125元", COST_FLOOR, "125元"),
+        ("毛利率(%)：−0.5", STRICT_PROFIT, "−0.5"),
+        ("单价 38.50元/小时", STRICT_PRICE, "38.50元/小时"),
+        ("单价 ¥123.45 / 型号 TEST-1", STRICT_PRICE, "¥123.45"),
+        ("请核算,成本\n125元", COST_FLOOR, "125元"),
+    ],
+)
+def test_quote_fields_return_complete_values_by_tier(text, kind, value):
+    expected = {kind: [value]}
+    balanced = {} if kind in (STRICT_PRICE, STRICT_PROFIT) else expected
+    assert _by_type(text, detect_cn_enterprise(text)) == balanced
+    assert _by_type(text, detect_cn_enterprise(text, strict_all_prices=True)) == expected
+
+
+def test_quote_fields_do_not_claim_oe_models_or_other_labels():
+    text = "OE型号 TEST-0001，料号 SUP-0002，客户代号 TEST-0001，单价¥123.45/件采购价88元"
+    spans = detect_cn_enterprise(text, strict_all_prices=True)
+    assert _by_type(text, spans) == {
+        UNLISTED_ORG: ["TEST-0001"],
+        STRICT_PRICE: ["¥123.45/件"],
+        COST_FLOOR: ["88元"],
+    }
+    assert all(s.start >= text.index("客户代号") for s in spans)
+    assert detect_cn_enterprise(text, entities=[PERSON]) == []
+    empty = "客户代号：[[UNLISTED_ORG_1]]，供应商编号待定，OE号 12345-TEST"
+    assert detect_cn_enterprise(empty) == []
+    models = "OE编号：XZCNY-123，型号：RMB-0090，料号 USD100X，客户代号 OE型号 TEST-0001"
+    assert detect_cn_enterprise(models, strict_all_prices=True) == []
+    assert detect_cn_enterprise("客户代号：待定，供应商编号：未填写") == []
+
+
+def test_quote_inline_fields_are_not_table_headers():
+    text = "采购价 85,成本 75,毛利率 8%\nOE号 12345-TEST,型号 TEST-0002,工艺 2级"
+    assert _by_type(text, detect_cn_enterprise(text, strict_all_prices=True)) == {
+        COST_FLOOR: ["85", "75"],
+        STRICT_PROFIT: ["8%"],
+    }
+    table = "客户代号\tMODEL\t采购价\nTEST-0001\t12345-TEST\t80.90"
+    assert _by_type(table, detect_cn_enterprise(table)) == {
+        UNLISTED_ORG: ["TEST-0001"],
+        COST_FLOOR: ["80.90"],
+    }
+    mixed = "采购价 84.10,成本\n12345-TEST,75.20"
+    assert _by_type(mixed, detect_cn_enterprise(mixed)) == {COST_FLOOR: ["84.10", "75.20"]}
+
+
+@pytest.mark.parametrize("sep", [",", "\t", "|"])
+def test_quote_columns_do_not_bind_last_header_to_first_oe_number(sep):
+    text = sep.join(["OE型号", "客户内部代号", "供应商编号", "采购价", "成本", "毛利率"]) + "\n"
+    text += sep.join(["12345-TEST", "TEST-0001", "SUP-0002", "84.10", "75.20", "10.5%"])
+    expected = {UNLISTED_ORG: ["TEST-0001", "SUP-0002"], COST_FLOOR: ["84.10", "75.20"]}
+    assert _by_type(text, detect_cn_enterprise(text)) == expected
+    assert _by_type(text, detect_cn_enterprise(text, strict_all_prices=True)) == {
+        **expected,
+        STRICT_PROFIT: ["10.5%"],
+    }
+
+
 def test_cn_enterprise_structured_tables_markdown_and_csv_variants():
     # Markdown table
     table = (

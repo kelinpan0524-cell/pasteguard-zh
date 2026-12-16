@@ -5,8 +5,8 @@ Three-tier entity extraction implemented natively inside pasteguard-zh
 - Tier 1 (statutory IDs & core financial/HR fields): CN_USCC (18-char tax/credit code),
   BANK_ACCOUNT, COST_FLOOR (factory BOM cost / purchase price / floor price),
   SALARY (employee salary / bonus), plus structured Markdown/CSV/TSV Tier-1 columns.
-- Tier 2 (parties, stores, addresses, landlines, names): UNLISTED_ORG (Chinese & English
-  company full names), STORE_NAME (e-commerce store names), CN_LANDLINE (area-code phone/fax),
+- Tier 2 (parties, stores, addresses, landlines, names): UNLISTED_ORG (company names and
+  labeled party codes), STORE_NAME (e-commerce store names), CN_LANDLINE (area-code phone/fax),
   CN_ADDRESS (Chinese detailed address), and Chinese context-anchored PERSON names.
 - Tier 3 (balanced default — emitted ONLY when `strict_all_prices=True`):
   STRICT_PRICE (public prices / quotes / currency amounts) and STRICT_PROFIT
@@ -66,18 +66,27 @@ _BANK_CONTEXT_RE = re.compile(
 
 # Multi-character Chinese & English business connectors (longest first)
 _NL_CONNECTOR = (
-    r"\s*(?:"
+    r"(?:[ \t]*[（(](?:含税|未税|不含税|元|元/件|[%％])[）)])?"
+    r"\s*(?:(?:"
     r"[:：=]|"
     r"大约为|大概为|控制在|压低至|压低到|保持在|维持在|调整为|调整至|调整到|"
     r"核定为|定价为|报价为|降到|降至|调到|调至|放到|放至|给到|报到|定在|定为|"
     r"低于|高于|不超过|不少于|约为|大约|大概|高达|为|是|约|达"
-    r")?\s*"
+    r")\s*)?"
 )
-_AMOUNT_CAPTURE = (
-    r"([+\-－]?\s*(?:¥|￥|\$|€|£|(?:USD|RMB|CNY|EUR)\s*)?[+\-－]?"
-    r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?"
-    r"(?:\s*(?:万|千)?(?:元|块|美金|美元|人民币|欧元|英镑|USD|RMB|CNY|EUR)(?:/[A-Za-z\u4e00-\u9fff]{1,6})?)?)"
+_SIGN = r"(?:[+\-－−][ \t]*)?"
+_NUMBER = r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?"
+_CURRENCY_PREFIX = r"(?:[¥￥$€£]|人民币(?:[ \t]*[¥￥])?)"
+_CURRENCY_SUFFIX = r"[ \t]*(?:万|千)?(?:元|美金|美元|人民币|欧元|英镑|USD|RMB|CNY|EUR)"
+# Stop at the unit even without punctuation, e.g. /件采购价. A slash also
+# commonly separates fields in a quote; don't consume the next field label.
+_PER_UNIT = (
+    r"(?:[ \t]*[/／][ \t]*(?!OE|SKU|型号|料号|单价|采购|成本|毛利|客户|供应商)"
+    r"(?:件|套|个|只|台|箱|支|片|组|对|公斤|千克|吨|米|[A-Za-z\u4e00-\u9fff]{1,6}))?"
 )
+# ISO prefixes without a price label can be part numbers (e.g. RMB-0090).
+_LABELED_NUMBER = rf"(?:{_SIGN}(?:{_CURRENCY_PREFIX}|USD|RMB|CNY|EUR)[ \t]*)?{_SIGN}{_NUMBER}"
+_AMOUNT_CAPTURE = rf"({_LABELED_NUMBER}(?:{_CURRENCY_SUFFIX}|[ \t]*(?:万|千)?块)?{_PER_UNIT})"
 
 # Tier-1: Factory BOM cost / purchase price / floor price
 _COST_FLOOR_RE = re.compile(
@@ -109,15 +118,30 @@ _STRICT_PRICE_RE = re.compile(
     re.IGNORECASE,
 )
 _STRICT_CURRENCY_RE = re.compile(
-    r"([+\-－]?(?:¥|￥|\$|€|£)\s*[+\-－]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:\s*(?:万|千)?(?:元|美金|美元|人民币|欧元|英镑|USD|RMB|CNY|EUR)(?:/[A-Za-z\u4e00-\u9fff]{1,6})?)?|"
-    r"[+\-－]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?\s*(?:万|千)?(?:元|美金|美元|人民币|欧元|英镑|USD|RMB|CNY|EUR)(?:/[A-Za-z\u4e00-\u9fff]{1,6})?)",
+    rf"({_SIGN}(?:{_CURRENCY_PREFIX}[ \t]*{_SIGN}{_NUMBER}(?:{_CURRENCY_SUFFIX})?|"
+    rf"(?<!\d){_NUMBER}{_CURRENCY_SUFFIX}){_PER_UNIT})",
     re.IGNORECASE,
 )
 _STRICT_PROFIT_RE = re.compile(
     r"(?:毛利率|净利率|利润率|净利润|毛利润|毛利额|毛利|利润|净利|营收|营业收入|销售额|广告花费|ACOS|TACOS|ROAS|gross\s*margin|net\s*margin|profit\s*margin|revenue)"
     + _NL_CONNECTOR
-    + r"([+\-－]?\s*(?:¥|￥|\$|€|£)?\s*[+\-－]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?"
-    + r"(?:\s*(?:%|个百分点|万|千|元|美元|USD|RMB|CNY))?)",
+    + rf"({_LABELED_NUMBER}(?:[ \t]*(?:[%％]|个百分点|万|千|元|美元|USD|RMB|CNY))?)",
+    re.IGNORECASE,
+)
+
+# Tier-2: party identifiers use the existing reversible org type. An OE or part
+# number can have the exact same shape, so require a party label or column.
+_PARTY_CODE_LABEL = r"(?:客户|供应商)(?:内部)?(?:代号|编号|编码)"
+_PARTY_CODE_VALUE = (
+    r"(?!(?:OEM?|SKU)(?![A-Za-z0-9_-]))(?:[\u4e00-\u9fff]{1,8}[-_]?)?"
+    r"[A-Za-z0-9][A-Za-z0-9_.-]{0,62}[A-Za-z0-9](?![A-Za-z0-9_-])"
+    r"|(?!待定|未填写|暂无|未定|未知|型号|料号|采购价|客户|供应商)"
+    r"[\u4e00-\u9fff]{2,8}(?=$|[\s,，。;；、|\"”」])"
+)
+_PARTY_CODE_RE = re.compile(
+    _PARTY_CODE_LABEL
+    + r"(?:[ \t]*[:：=为是][ \t]*|[ \t]+|(?=[A-Za-z0-9\"“「]))"
+    + rf"[\"“「]?({_PARTY_CODE_VALUE})",
     re.IGNORECASE,
 )
 
@@ -267,7 +291,7 @@ _ZH_CUE_NAME_RE = re.compile(
 
 # Table header classifiers for Markdown/TSV/CSV structured tables
 _TIER1_COST_COL_RE = re.compile(
-    r"(?:bom|物料|制造|生产|工厂|单位|出厂|标准|实际|采购)?(?:成本|进价|底价|核价)|(?:bom|unit|purchase|floor)[_\s-]?(?:cost|price)",
+    r"采购(?:单)?价|(?:bom|物料|制造|生产|工厂|单位|出厂|标准|实际|采购)?(?:成本|进价|底价|核价)|(?:bom|unit|purchase|floor)[_\s-]?(?:cost|price)",
     re.IGNORECASE,
 )
 _TIER1_SALARY_COL_RE = re.compile(r"薪资|月薪|年薪|底薪|工资|奖金|salary|bonus", re.IGNORECASE)
@@ -298,13 +322,14 @@ def _clean_cn_org(raw: str) -> tuple[int, str]:
     return offset, val
 
 
-def _detect_table_cells(text: str, *, strict_all_prices: bool) -> list[Span]:
-    """Detect Tier-1 (and Tier-3 when strict) numeric/account cells in Markdown/TSV/CSV tables."""
+def _detect_table_cells(text: str, *, strict_all_prices: bool) -> tuple[list[Span], set[int]]:
+    """Return sensitive cells and the end offsets of their Markdown/TSV/CSV header cells."""
     lines = text.splitlines(keepends=True)
     if len(lines) < 2:
-        return []
+        return [], set()
 
     spans: list[Span] = []
+    header_ends: set[int] = set()
     line_starts: list[int] = []
     pos = 0
     for ln in lines:
@@ -315,12 +340,17 @@ def _detect_table_cells(text: str, *, strict_all_prices: bool) -> list[Span]:
         c = cell.strip().strip("*`\"' ")
         if not c or len(c) > 32:
             return None
+        # A comma-separated list of filled fields isn't a header for the next line.
+        if any(rx.search(c) for rx in (_COST_FLOOR_RE, _STRICT_PRICE_RE, _STRICT_PROFIT_RE)):
+            return None
         if _TIER1_COST_COL_RE.search(c):
             return COST_FLOOR
         if _TIER1_SALARY_COL_RE.search(c):
             return SALARY
         if _TIER1_BANK_COL_RE.search(c):
             return BANK_ACCOUNT
+        if re.fullmatch(_PARTY_CODE_LABEL, c):
+            return UNLISTED_ORG
         if strict_all_prices:
             if _TIER3_PROFIT_COL_RE.search(c):
                 return STRICT_PROFIT
@@ -395,7 +425,10 @@ def _detect_table_cells(text: str, *, strict_all_prices: bool) -> list[Span]:
             inner = ctxt.strip().strip('"').strip()
             if not inner or inner.startswith("[REDACTED_") or inner.startswith("[["):
                 continue
-            if not re.search(r"\d", inner):
+            if et == UNLISTED_ORG:
+                if not re.fullmatch(_PARTY_CODE_VALUE, inner, re.IGNORECASE):
+                    continue
+            elif not re.search(r"\d", inner):
                 continue
             lead = 0
             trail = 0
@@ -476,6 +509,9 @@ def _detect_table_cells(text: str, *, strict_all_prices: bool) -> list[Span]:
                 _emit_row_spans(row_cells, active_cols, base=0)
                 cur_pos = row_next
 
+            if cur_pos > next_pos:
+                header_ends.update(hdr_cells[col][1] for col in active_cols)
+
             # Advance physical line index past consumed CSV rows
             next_i = i + 1
             while next_i < n and line_starts[next_i] < cur_pos:
@@ -498,6 +534,7 @@ def _detect_table_cells(text: str, *, strict_all_prices: bool) -> list[Span]:
         if sep == "|" and row_idx < n and re.fullmatch(r"[\s|:\-]+", lines[row_idx].strip()):
             row_idx += 1
 
+        first_row = row_idx
         while row_idx < n:
             row_line = lines[row_idx]
             if not row_line.strip():
@@ -509,9 +546,11 @@ def _detect_table_cells(text: str, *, strict_all_prices: bool) -> list[Span]:
                 break
             _emit_row_spans(row_cells, active_cols, base=line_starts[row_idx])
             row_idx += 1
+        if row_idx > first_row:
+            header_ends.update(line_starts[i] + hdr_cells[col][1] for col in active_cols)
         i = max(i + 1, row_idx)
 
-    return spans
+    return spans, header_ends
 
 
 def detect_cn_enterprise(
@@ -536,17 +575,22 @@ def detect_cn_enterprise(
         if 12 <= len(digits) <= 25:
             ordered.append(Span(BANK_ACCOUNT, m.start(1), m.end(1), 1.0))
 
-    for m in _COST_FLOOR_RE.finditer(text):
-        if m.group(1) and re.search(r"\d", m.group(1)):
-            ordered.append(Span(COST_FLOOR, m.start(1), m.end(1), 1.0))
+    cells, header_ends = _detect_table_cells(text, strict_all_prices=strict_all_prices)
 
-    for m in _SALARY_RE.finditer(text):
-        if m.group(1) and re.search(r"\d", m.group(1)):
-            ordered.append(Span(SALARY, m.start(1), m.end(1), 1.0))
+    def add_fields(pattern: re.Pattern[str], kind: str) -> None:
+        for m in pattern.finditer(text):
+            # A header label must not bind the next column or the first row's OE.
+            if header_ends and not header_ends.isdisjoint(range(m.start(), m.start(1))):
+                continue
+            ordered.append(Span(kind, m.start(1), m.end(1), 1.0))
 
-    ordered += _detect_table_cells(text, strict_all_prices=strict_all_prices)
+    add_fields(_COST_FLOOR_RE, COST_FLOOR)
+    add_fields(_SALARY_RE, SALARY)
+    ordered += cells
 
     # Tier 2: Unlisted CN/EN company names, stores, landlines, detailed addresses, CN context names
+    add_fields(_PARTY_CODE_RE, UNLISTED_ORG)
+
     for m in _CN_ORG_RE.finditer(text):
         raw = m.group(1)
         off, clean = _clean_cn_org(raw)
@@ -596,15 +640,9 @@ def detect_cn_enterprise(
 
     # Tier 3: Only emitted when strict_all_prices=True
     if strict_all_prices:
-        for m in _STRICT_PROFIT_RE.finditer(text):
-            if m.group(1) and re.search(r"\d", m.group(1)):
-                ordered.append(Span(STRICT_PROFIT, m.start(1), m.end(1), 1.0))
-        for m in _STRICT_PRICE_RE.finditer(text):
-            if m.group(1) and re.search(r"\d", m.group(1)):
-                ordered.append(Span(STRICT_PRICE, m.start(1), m.end(1), 1.0))
-        for m in _STRICT_CURRENCY_RE.finditer(text):
-            if m.group(1) and re.search(r"\d", m.group(1)):
-                ordered.append(Span(STRICT_PRICE, m.start(1), m.end(1), 1.0))
+        add_fields(_STRICT_PROFIT_RE, STRICT_PROFIT)
+        add_fields(_STRICT_PRICE_RE, STRICT_PRICE)
+        add_fields(_STRICT_CURRENCY_RE, STRICT_PRICE)
 
     if entities:
         allow = set(entities)
