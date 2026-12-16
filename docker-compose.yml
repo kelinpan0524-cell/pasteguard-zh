@@ -23,6 +23,8 @@ services:
     env_file:
       - path: .env
         required: false
+    environment:
+      PASTEGUARD_POLICY_FILE: /pasteguard/data/config.yaml.privacy-policy
     volumes:
       - ./config.yaml:/pasteguard/config.yaml:ro
       - ./data:/pasteguard/data

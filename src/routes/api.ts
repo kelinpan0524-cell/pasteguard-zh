@@ -5,17 +5,15 @@
  * independently of the OpenAI/Anthropic proxy routes.
  */
 
-import { createHash, timingSafeEqual } from "node:crypto";
 import { type Context, Hono } from "hono";
 import { z } from "zod";
 import {
   type Config,
   getConfig,
-  getEffectivePolicyToken,
   getEffectiveStrictAllPrices,
   reloadConfig,
   type SecretsDetectionConfig,
-  setRuntimeStrictAllPrices,
+  setPersistentStrictAllPrices,
 } from "../config";
 import { logRequest, normalizeRequestSource } from "../logging/logger";
 import { createPlaceholderContext, type PlaceholderContext } from "../masking/context";
@@ -33,6 +31,9 @@ import {
 } from "../pii/detect";
 import { findLocalProfilePathEntities, subtractProtectedSpans } from "../pii/filters";
 import { mask as maskPII } from "../pii/mask";
+import { authorizePolicyMutation, isBrowserCrossSiteRequest } from "../privacy/admin-auth";
+import { INSPECT_MAX_BYTES, inspectText } from "../privacy/inspect";
+import { readRequestText } from "../privacy/request-text";
 import { detectSecrets } from "../secrets/detect";
 import { maskSecrets } from "../secrets/mask";
 import { createLogData } from "./utils";
@@ -175,7 +176,10 @@ async function maskHandler(c: Context, getDetector: DetectorProvider) {
 
   const request: MaskRequest = parseResult.data;
   const detectTypes = request.detect || ["pii", "secrets"];
-  const detectPII = detectTypes.includes("pii");
+  const strictAllPrices =
+    getEffectiveStrictAllPrices(c.req.header("x-pasteguard-strict-prices"), config) ||
+    Boolean(request.strict_all_prices);
+  const detectPII = strictAllPrices || detectTypes.includes("pii");
   const detectSecretsFlag = detectTypes.includes("secrets");
 
   // Initialize context with optional conversation state and startFrom counters
@@ -276,10 +280,6 @@ async function maskHandler(c: Context, getDetector: DetectorProvider) {
     try {
       const piiStartTime = Date.now();
       const detector = getDetector();
-      // Never allow per-request body or header to downgrade an admin/config strict_all_prices policy
-      const strictAllPrices =
-        getEffectiveStrictAllPrices(c.req.header("x-pasteguard-strict-prices"), config) ||
-        Boolean(request.strict_all_prices);
       const piiEntities = config.pii_detection.enabled
         ? strictAllPrices
           ? await detector.detectPII(maskedText, { strictAllPrices: true })
@@ -384,104 +384,32 @@ async function maskHandler(c: Context, getDetector: DetectorProvider) {
   return c.json(response);
 }
 
-function timingSafeStringEqual(a: string, b: string): boolean {
-  const digestA = createHash("sha256").update(a, "utf-8").digest();
-  const digestB = createHash("sha256").update(b, "utf-8").digest();
-  return timingSafeEqual(digestA, digestB);
-}
-
-function isBrowserCrossSiteRequest(c: Context): boolean {
-  const secFetchSite = c.req.header("sec-fetch-site")?.trim().toLowerCase();
-  return Boolean(c.req.header("origin") || secFetchSite === "cross-site");
-}
-
-function authorizePolicyMutation(c: Context): Response | null {
-  if (isBrowserCrossSiteRequest(c)) {
-    return c.json(
-      {
-        error: {
-          message: "Browser requests to /api/policy are not allowed",
-          type: "forbidden",
-        },
-      },
-      403,
-    );
-  }
-
-  const config = getConfig();
-  const policyToken = getEffectivePolicyToken(config);
-  const dashboardAuth = config.dashboard.auth;
-  const hasDashboardAuth = Boolean(
-    dashboardAuth && dashboardAuth.username.length > 0 && dashboardAuth.password.length > 0,
-  );
-
-  // Fail-closed: refuse policy mutation unless an explicit credential is configured.
-  if (!policyToken && !hasDashboardAuth) {
-    return c.json(
-      {
-        error: {
-          message:
-            "Policy updates are disabled: configure server.policy_token (or PASTEGUARD_POLICY_TOKEN) or dashboard.auth",
-          type: "forbidden",
-        },
-      },
-      403,
-    );
-  }
-
-  const authHeader = c.req.header("authorization")?.trim() ?? "";
-  let authorized = false;
-
-  if (policyToken) {
-    const bearerMatch = /^Bearer\s+(.+)$/i.exec(authHeader);
-    if (bearerMatch && timingSafeStringEqual(bearerMatch[1].trim(), policyToken)) {
-      authorized = true;
-    }
-  }
-
-  if (!authorized && hasDashboardAuth && dashboardAuth) {
-    const basicMatch = /^Basic\s+(.+)$/i.exec(authHeader);
-    if (basicMatch) {
-      const decoded = Buffer.from(basicMatch[1].trim(), "base64").toString("utf-8");
-      const sep = decoded.indexOf(":");
-      if (sep !== -1) {
-        const username = decoded.slice(0, sep);
-        const password = decoded.slice(sep + 1);
-        const userMatch = timingSafeStringEqual(username, dashboardAuth.username);
-        const passMatch = timingSafeStringEqual(password, dashboardAuth.password);
-        if (userMatch && passMatch) {
-          authorized = true;
-        }
-      }
-    }
-  }
-
-  if (!authorized) {
-    const scheme = policyToken
-      ? 'Bearer realm="PasteGuard Policy"'
-      : 'Basic realm="PasteGuard Policy"';
-    c.header("WWW-Authenticate", scheme);
-    return c.json(
-      {
-        error: {
-          message: "Unauthorized policy update",
-          type: "authentication_error",
-        },
-      },
-      401,
-    );
-  }
-
-  return null;
-}
-
 export function createApiRoutes(
   getDetector: DetectorProvider = getPIIDetector,
   reloadConfigFn: () => Config = reloadConfig,
 ): Hono {
   const routes = new Hono();
   routes.post("/mask", (c) => maskHandler(c, getDetector));
+  routes.post("/privacy/inspect", async (c) => {
+    c.header("Cache-Control", "no-store");
+    if (isBrowserCrossSiteRequest(c)) return c.body(null, 403);
+    if (
+      c.req.header("content-type")?.split(";", 1)[0] !== "text/plain" ||
+      c.req.header("content-encoding")
+    )
+      return c.body(null, 415);
+    const text = await readRequestText(c.req.raw, INSPECT_MAX_BYTES).catch(() => null);
+    if (!text?.trim()) return c.body(null, 400);
+
+    try {
+      return c.json(await inspectText(text, getConfig(), getDetector()));
+    } catch {
+      return c.body(null, 503);
+    }
+  });
+
   routes.get("/policy", (c) => {
+    c.header("Cache-Control", "no-store");
     if (isBrowserCrossSiteRequest(c)) {
       return c.json(
         {
@@ -503,7 +431,7 @@ export function createApiRoutes(
     });
   });
   routes.post("/policy", async (c) => {
-    const denied = authorizePolicyMutation(c);
+    const denied = authorizePolicyMutation(c, "api");
     if (denied) return denied;
 
     const body = await c.req.json().catch(() => null);
@@ -514,14 +442,21 @@ export function createApiRoutes(
         400,
       );
     }
-    setRuntimeStrictAllPrices(parsed.data.strict_all_prices);
+    if (parsed.data.strict_all_prices && !getConfig().pii_detection.enabled) {
+      return c.json({ error: { message: "Strict mode requires PII detection" } }, 409);
+    }
+    try {
+      setPersistentStrictAllPrices(parsed.data.strict_all_prices);
+    } catch {
+      return c.json({ error: { message: "Could not save privacy policy" } }, 503);
+    }
     return c.json({
       strict_all_prices: parsed.data.strict_all_prices,
       redaction_mode: parsed.data.strict_all_prices ? "strict_all_prices" : "three_tier_balanced",
     });
   });
   routes.post("/policy/reload", (c) => {
-    const denied = authorizePolicyMutation(c);
+    const denied = authorizePolicyMutation(c, "api");
     if (denied) return denied;
 
     try {

@@ -17,6 +17,7 @@ mock.module("../logging/logger", () => ({
 // Enable every secret type so the ordering test doesn't depend on the ambient config.
 const realConfig = await import("../config");
 const origGetConfig = realConfig.getConfig;
+const origSetPersistentPolicy = realConfig.setPersistentStrictAllPrices;
 const baseConfig = origGetConfig();
 const testConfig: import("../config").Config = {
   ...baseConfig,
@@ -41,6 +42,8 @@ let useTestConfig = true;
 mock.module("../config", () => ({
   ...realConfig,
   getConfig: () => (useTestConfig ? testConfig : origGetConfig()),
+  setPersistentStrictAllPrices: (value: boolean) =>
+    useTestConfig ? realConfig.setRuntimeStrictAllPrices(value) : origSetPersistentPolicy(value),
 }));
 
 // Import after mocks are set up

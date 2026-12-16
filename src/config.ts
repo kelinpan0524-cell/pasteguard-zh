@@ -1,4 +1,15 @@
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import {
+  closeSync,
+  existsSync,
+  fsyncSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { resolve } from "node:path";
 import { parseDocument } from "yaml";
 import { z } from "zod";
@@ -224,6 +235,10 @@ const DashboardAuthSchema = z.object({
 const DashboardSchema = z.object({
   enabled: z.boolean().default(false),
   auth: DashboardAuthSchema.optional(),
+  approval_model: z
+    .string()
+    .regex(/^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/)
+    .optional(),
 });
 
 const SecretsDetectionSchema = z.object({
@@ -421,14 +436,44 @@ let configInstance: Config | null = null;
 let loadedConfigPath: string | undefined;
 let runtimeStrictAllPrices: boolean | null = null;
 let configRevision = 0;
+let policyRevision = 0;
+
+function readStrictPolicy(configPath: string): boolean | null {
+  let value: string;
+  try {
+    value = readFileSync(
+      process.env.PASTEGUARD_POLICY_FILE || `${configPath}.privacy-policy`,
+      "utf8",
+    );
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw new Error("Could not read saved privacy policy");
+  }
+  if (value === "strict\n") return true;
+  if (value === "balanced\n") return false;
+  throw new Error("Invalid saved privacy policy");
+}
+
+function requireDetectionForStrict(config: Config, override: boolean | null): void {
+  if ((override ?? config.pii_detection.strict_all_prices) && !config.pii_detection.enabled) {
+    throw new Error("Strict privacy policy requires PII detection");
+  }
+}
 
 export function getConfigRevision(): number {
   return configRevision;
 }
 
+export function getPolicyRevision(): number {
+  return policyRevision;
+}
+
 export function getConfig(): Config {
   if (!configInstance) {
     const loaded = loadConfigWithPath();
+    const override = readStrictPolicy(loaded.resolvedPath);
+    requireDetectionForStrict(loaded.config, override);
+    runtimeStrictAllPrices = override;
     configInstance = loaded.config;
     loadedConfigPath = loaded.resolvedPath;
   }
@@ -438,8 +483,13 @@ export function getConfig(): Config {
 export function reloadConfig(configPath?: string): Config {
   const targetPath = configPath ?? loadedConfigPath;
   const loaded = loadConfigWithPath(targetPath);
+  const override =
+    readStrictPolicy(loaded.resolvedPath) ??
+    (loaded.resolvedPath === loadedConfigPath ? runtimeStrictAllPrices : null);
+  requireDetectionForStrict(loaded.config, override);
   configInstance = loaded.config;
   loadedConfigPath = loaded.resolvedPath;
+  runtimeStrictAllPrices = override;
   configRevision += 1;
   return configInstance;
 }
@@ -452,6 +502,28 @@ export function setConfigForTest(config: Config | null, configPath?: string): vo
 
 export function setRuntimeStrictAllPrices(value: boolean | null): void {
   runtimeStrictAllPrices = value;
+  policyRevision += 1;
+}
+
+export function setPersistentStrictAllPrices(value: boolean): void {
+  requireDetectionForStrict(getConfig(), value);
+  if (!loadedConfigPath) throw new Error("No active configuration path");
+  const target = process.env.PASTEGUARD_POLICY_FILE || `${loadedConfigPath}.privacy-policy`;
+  const temporary = `${target}.${randomUUID()}.tmp`;
+  const file = openSync(temporary, "wx", 0o600);
+  try {
+    try {
+      writeFileSync(file, value ? "strict\n" : "balanced\n");
+      fsyncSync(file);
+    } finally {
+      closeSync(file);
+    }
+    renameSync(temporary, target);
+  } catch (error) {
+    unlinkSync(temporary);
+    throw error;
+  }
+  setRuntimeStrictAllPrices(value);
 }
 
 export function getEffectivePolicyToken(config: Config = getConfig()): string | undefined {

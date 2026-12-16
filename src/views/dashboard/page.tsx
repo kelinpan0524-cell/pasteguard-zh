@@ -233,6 +233,7 @@ const Header: FC = () => (
 			</div>
 		</div>
 		<div class="flex items-center gap-3">
+			<a href="/dashboard/privacy" data-i18n="privacyPolicy" class="text-sm font-medium text-accent underline">隐私策略</a>
 			<button
 				type="button"
 				id="lang-toggle"
@@ -456,6 +457,7 @@ const I18N = {
   zh: {
     pageTitle: 'PasteGuard-ZH 脱敏引擎看板',
     toggleBtn: 'EN',
+    privacyPolicy: '隐私策略',
     live: '实时监控',
     liveError: '连接异常',
     modeMask: '脱敏模式 (MASK)',
@@ -497,6 +499,7 @@ const I18N = {
   en: {
     pageTitle: 'PasteGuard-ZH Dashboard',
     toggleBtn: '中文',
+    privacyPolicy: 'Privacy policy',
     live: 'Live',
     liveError: 'Offline',
     modeMask: 'MASK',

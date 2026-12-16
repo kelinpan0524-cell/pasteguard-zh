@@ -42,6 +42,7 @@
         "use-cases/chat",
         "use-cases/api-integration",
         "use-cases/coding-tools",
+        "use-cases/privacy-agent",
         "use-cases/regulated-teams"
       ]
     },

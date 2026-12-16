@@ -1,5 +1,13 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { getConfig, getEffectiveStrictAllPrices, setRuntimeStrictAllPrices } from "../config";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  getConfig,
+  getEffectiveStrictAllPrices,
+  setConfigForTest,
+  setRuntimeStrictAllPrices,
+} from "../config";
 import { findDenylistedEntities } from "../pii/detect";
 import { mask as maskPII } from "../pii/mask";
 import { createApiRoutes } from "../routes/api";
@@ -434,11 +442,17 @@ describe("pasteguard-zh protocol-aware tool description sanitizer & smart denyli
     expect(r0.status).toBe(200);
     expect(((await r0.json()) as { strict_all_prices: boolean }).strict_all_prices).toBe(false);
 
+    // Keep saved policy state off the repository and out of later tests.
+    const fixtureDirectory = mkdtempSync(join(tmpdir(), "pasteguard-policy-"));
+    const active = getConfig();
+    setConfigForTest(active, join(fixtureDirectory, "fictional.yaml"));
     // Fail-closed when unconfigured
     const prevEnv = process.env.PASTEGUARD_POLICY_TOKEN;
     delete process.env.PASTEGUARD_POLICY_TOKEN;
-    delete config.server.policy_token;
-    delete config.dashboard.auth;
+    const previousPolicy = active.server.policy_token;
+    const previousAuth = active.dashboard.auth;
+    delete active.server.policy_token;
+    delete active.dashboard.auth;
     try {
       const failClosed = await routes.request("/policy", {
         method: "POST",
@@ -447,7 +461,7 @@ describe("pasteguard-zh protocol-aware tool description sanitizer & smart denyli
       });
       expect(failClosed.status).toBe(403);
 
-      config.server.policy_token = "unit-test-policy-token";
+      active.server.policy_token = "unit-test-policy-token";
       const r1 = await routes.request("/policy", {
         method: "POST",
         headers: {
@@ -464,6 +478,10 @@ describe("pasteguard-zh protocol-aware tool description sanitizer & smart denyli
       expect(getEffectiveStrictAllPrices("1")).toBe(true);
     } finally {
       if (prevEnv !== undefined) process.env.PASTEGUARD_POLICY_TOKEN = prevEnv;
+      active.server.policy_token = previousPolicy;
+      active.dashboard.auth = previousAuth;
+      setConfigForTest(active);
+      rmSync(fixtureDirectory, { recursive: true, force: true });
     }
   });
 });
