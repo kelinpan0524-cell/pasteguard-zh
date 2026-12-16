@@ -16,6 +16,7 @@ Three-tier entity extraction implemented natively inside pasteguard-zh
 from __future__ import annotations
 
 import re
+from bisect import bisect_left
 
 from .astrlink_layer import CN_NON_PERSON_WORDS
 from .entities import (
@@ -74,31 +75,31 @@ _NL_CONNECTOR = (
     r"低于|高于|不超过|不少于|约为|大约|大概|高达|为|是|约|达"
     r")\s*)?"
 )
-_SIGN = r"(?:[+\-－−][ \t]*)?"
+_SIGN = r"(?:[+\-－−]\s*)?"
 _NUMBER = r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?"
-_CURRENCY_PREFIX = r"(?:[¥￥$€£]|人民币(?:[ \t]*[¥￥])?)"
-_CURRENCY_SUFFIX = r"[ \t]*(?:万|千)?(?:元|美金|美元|人民币|欧元|英镑|USD|RMB|CNY|EUR)"
-# Stop at the unit even without punctuation, e.g. /件采购价. A slash also
-# commonly separates fields in a quote; don't consume the next field label.
+_CURRENCY_PREFIX = r"(?:[¥￥$€£]|人民币(?:\s*[¥￥])?)"
+_CURRENCY_SUFFIX = r"\s*(?:万|千)?(?:元|美金|美元|人民币|欧元|英镑|USD|RMB|CNY|EUR)"
+# A slash can introduce another field, even at end of line. Only consume
+# known units; guessing from arbitrary letters can hide the next price label.
 _PER_UNIT = (
-    r"(?:[ \t]*[/／][ \t]*(?!OE|SKU|型号|料号|单价|采购|成本|毛利|客户|供应商)"
-    r"(?:件|套|个|只|台|箱|支|片|组|对|公斤|千克|吨|米|[A-Za-z\u4e00-\u9fff]{1,6}))?"
+    r"(?:[ \t]*[/／][ \t]*(?:件|套|个|只|台|箱|支|片|组|包|批|卷|根|条|辆|公斤|千克|克|吨|米|升|"
+    r"小时|[天月年对](?![\u4e00-\u9fff])|(?:pcs?|sets?|kg|g|t|m|l|units?|pairs?)(?![A-Za-z])))?"
 )
 # ISO prefixes without a price label can be part numbers (e.g. RMB-0090).
-_LABELED_NUMBER = rf"(?:{_SIGN}(?:{_CURRENCY_PREFIX}|USD|RMB|CNY|EUR)[ \t]*)?{_SIGN}{_NUMBER}"
-_AMOUNT_CAPTURE = rf"({_LABELED_NUMBER}(?:{_CURRENCY_SUFFIX}|[ \t]*(?:万|千)?块)?{_PER_UNIT})"
+_LABELED_NUMBER = rf"(?:{_SIGN}(?:{_CURRENCY_PREFIX}|USD|RMB|CNY|EUR)\s*)?{_SIGN}{_NUMBER}"
+_AMOUNT_CAPTURE = rf"({_LABELED_NUMBER}(?:{_CURRENCY_SUFFIX}|\s*(?:万|千)?块)?{_PER_UNIT})"
 
 # Tier-1: Factory BOM cost / purchase price / floor price
-_COST_FLOOR_RE = re.compile(
+_COST_FLOOR_LABEL = (
     r"(?:"
     r"BOM\s*成本|物料成本|制造成本|生产成本|工厂成本|单位成本|出厂成本|标准成本|实际成本|总成本|含税成本|未税成本|不含税成本|"
     r"采购进价|采购单价|采购成本|采购价|进货价|进价|成本价|"
     r"(?<!运费)(?<!物流)(?<!头程)(?<!广告)(?<!时间)(?<!沟通)(?<!学习)成本|"
     r"核定底价|保底价|红线价|底线价|最低报价|最低限价|最低价|基准价|出厂价|底价|核价|"
     r"bom\s*cost|factory\s*cost|manufacturing\s*cost|material\s*cost|unit\s*cost|purchase\s*price|purchase\s*cost|floor\s*price|bottom\s*price"
-    r")" + _NL_CONNECTOR + _AMOUNT_CAPTURE,
-    re.IGNORECASE,
+    r")"
 )
+_COST_FLOOR_RE = re.compile(_COST_FLOOR_LABEL + _NL_CONNECTOR + _AMOUNT_CAPTURE, re.IGNORECASE)
 
 # Tier-1: Employee salary / bonus
 _SALARY_RE = re.compile(
@@ -118,14 +119,14 @@ _STRICT_PRICE_RE = re.compile(
     re.IGNORECASE,
 )
 _STRICT_CURRENCY_RE = re.compile(
-    rf"({_SIGN}(?:{_CURRENCY_PREFIX}[ \t]*{_SIGN}{_NUMBER}(?:{_CURRENCY_SUFFIX})?|"
+    rf"({_SIGN}(?:{_CURRENCY_PREFIX}\s*{_SIGN}{_NUMBER}(?:{_CURRENCY_SUFFIX})?|"
     rf"(?<!\d){_NUMBER}{_CURRENCY_SUFFIX}){_PER_UNIT})",
     re.IGNORECASE,
 )
 _STRICT_PROFIT_RE = re.compile(
     r"(?:毛利率|净利率|利润率|净利润|毛利润|毛利额|毛利|利润|净利|营收|营业收入|销售额|广告花费|ACOS|TACOS|ROAS|gross\s*margin|net\s*margin|profit\s*margin|revenue)"
     + _NL_CONNECTOR
-    + rf"({_LABELED_NUMBER}(?:[ \t]*(?:[%％]|个百分点|万|千|元|美元|USD|RMB|CNY))?)",
+    + rf"({_LABELED_NUMBER}(?:\s*(?:[%％]|个百分点|万|千|元|美元|USD|RMB|CNY))?)",
     re.IGNORECASE,
 )
 
@@ -290,8 +291,13 @@ _ZH_CUE_NAME_RE = re.compile(
 )
 
 # Table header classifiers for Markdown/TSV/CSV structured tables
+_MODEL_HEADER_RE = re.compile(
+    r"(?:[\u4e00-\u9fff]{0,12}(?:型号|料号)|(?:OEM?|SKU|MODEL|PART)"
+    r"(?:[ _-]*(?:号|编号|型号|编码|NO\.?|NUMBER|#))?)",
+    re.IGNORECASE,
+)
 _TIER1_COST_COL_RE = re.compile(
-    r"采购(?:单)?价|(?:bom|物料|制造|生产|工厂|单位|出厂|标准|实际|采购)?(?:成本|进价|底价|核价)|(?:bom|unit|purchase|floor)[_\s-]?(?:cost|price)",
+    _COST_FLOOR_LABEL + r"|成本|(?:bom|unit|purchase|floor)[_\s-]?(?:cost|price)",
     re.IGNORECASE,
 )
 _TIER1_SALARY_COL_RE = re.compile(r"薪资|月薪|年薪|底薪|工资|奖金|salary|bonus", re.IGNORECASE)
@@ -322,24 +328,31 @@ def _clean_cn_org(raw: str) -> tuple[int, str]:
     return offset, val
 
 
-def _detect_table_cells(text: str, *, strict_all_prices: bool) -> tuple[list[Span], set[int]]:
-    """Return sensitive cells and the end offsets of their Markdown/TSV/CSV header cells."""
+def _detect_table_cells(
+    text: str, *, strict_all_prices: bool
+) -> tuple[list[Span], set[int], list[tuple[int, int]]]:
+    """Return sensitive cells, header end offsets and ordered model cell ranges."""
     lines = text.splitlines(keepends=True)
     if len(lines) < 2:
-        return [], set()
+        return [], set(), []
 
     spans: list[Span] = []
     header_ends: set[int] = set()
+    model_cells: list[tuple[int, int]] = []
     line_starts: list[int] = []
     pos = 0
     for ln in lines:
         line_starts.append(pos)
         pos += len(ln)
 
-    def _classify_header(cell: str) -> str | None:
+    def _without_period(value: str) -> str:
+        return re.sub(r"(?<!\d)(?:19|20)\d{2}\s*年(?:度|\d{1,2}月)?", "", value)
+
+    def _classify_header(cell: str, *, include_prices: bool = strict_all_prices) -> str | None:
         c = cell.strip().strip("*`\"' ")
         if not c or len(c) > 32:
             return None
+        c = _without_period(c)
         # A comma-separated list of filled fields isn't a header for the next line.
         if any(rx.search(c) for rx in (_COST_FLOOR_RE, _STRICT_PRICE_RE, _STRICT_PROFIT_RE)):
             return None
@@ -351,12 +364,53 @@ def _detect_table_cells(text: str, *, strict_all_prices: bool) -> tuple[list[Spa
             return BANK_ACCOUNT
         if re.fullmatch(_PARTY_CODE_LABEL, c):
             return UNLISTED_ORG
-        if strict_all_prices:
+        if include_prices:
             if _TIER3_PROFIT_COL_RE.search(c):
                 return STRICT_PROFIT
             if _TIER3_PRICE_COL_RE.search(c):
                 return STRICT_PRICE
         return None
+
+    def _starts_new_table(cells: list[tuple[int, int, str]], sep: str, next_pos: int) -> bool:
+        # Adjacent tables can change column meanings without a blank line.
+        # A lone keyword in a data row's notes is not a header.
+        if any(re.search(r"\d", _without_period(value)) for _, _, value in cells):
+            return False
+        labels = [value.strip().strip("*`\"' ") for _, _, value in cells]
+        # A model header resets the schema even if all other columns are public.
+        if any(_MODEL_HEADER_RE.fullmatch(label) for label in labels):
+            return True
+        fields = [_classify_header(label, include_prices=True) for label in labels]
+        context = ("品名", "备注", "名称", "规格", "项目")
+        recognized = sum(
+            bool(field) or label.endswith(context)
+            for field, label in zip(fields, labels, strict=True)
+        )
+        if UNLISTED_ORG in fields or recognized >= 2:
+            return True
+        if not any(fields) or next_pos >= len(text):
+            return False
+        # A lone keyword in a note (AB,成本) is ambiguous. Look for a value
+        # under that column instead of guessing every possible sibling label.
+        if sep == ",":
+            following, _, _ = _parse_csv_logical_row(next_pos)
+        else:
+            end = text.find("\n", next_pos)
+            line = text[next_pos : end if end != -1 else len(text)]
+            if sep == "|" and re.fullmatch(r"[\s|:\-]+", line):
+                return True
+            following = _split_row_with_offsets(line, sep)
+        return any(
+            field and re.match(_LABELED_NUMBER, raw.strip(' \t\r\n"'), re.IGNORECASE)
+            for field, (_, _, raw) in zip(fields, following, strict=False)
+        )
+
+    def _model_columns(cells: list[tuple[int, int, str]]) -> list[int]:
+        return [
+            i
+            for i, (_, _, value) in enumerate(cells)
+            if _MODEL_HEADER_RE.fullmatch(value.strip().strip("*`\"' "))
+        ]
 
     def _parse_csv_logical_row(
         start: int,
@@ -416,8 +470,16 @@ def _detect_table_cells(text: str, *, strict_all_prices: bool) -> tuple[list[Spa
     def _emit_row_spans(
         row_cells: list[tuple[int, int, str]],
         active_cols: dict[int, str],
+        model_cols: list[int],
         base: int = 0,
     ) -> None:
+        for col in model_cols:
+            if col < len(row_cells):
+                start, end, raw = row_cells[col]
+                value = raw.strip(' \t\r\n"')
+                if re.fullmatch(r"[A-Za-z0-9_./ -]+", value):
+                    model_cells.append((base + start, base + end))
+
         for col_idx, et in active_cols.items():
             if col_idx >= len(row_cells):
                 continue
@@ -492,7 +554,8 @@ def _detect_table_cells(text: str, *, strict_all_prices: bool) -> tuple[list[Spa
                 continue
             col_types = {idx: _classify_header(txt) for idx, (_, _, txt) in enumerate(hdr_cells)}
             active_cols = {idx: et for idx, et in col_types.items() if et is not None}
-            if not active_cols:
+            model_cols = _model_columns(hdr_cells)
+            if not active_cols and not model_cols:
                 i += 1
                 continue
 
@@ -504,9 +567,13 @@ def _detect_table_cells(text: str, *, strict_all_prices: bool) -> tuple[list[Spa
                 if not peek.strip():
                     break
                 row_cells, row_next, row_closed = _parse_csv_logical_row(cur_pos)
-                if not row_closed or len(row_cells) < 2:
+                if (
+                    not row_closed
+                    or len(row_cells) < 2
+                    or _starts_new_table(row_cells, sep, row_next)
+                ):
                     break
-                _emit_row_spans(row_cells, active_cols, base=0)
+                _emit_row_spans(row_cells, active_cols, model_cols, base=0)
                 cur_pos = row_next
 
             if cur_pos > next_pos:
@@ -525,7 +592,8 @@ def _detect_table_cells(text: str, *, strict_all_prices: bool) -> tuple[list[Spa
             continue
         col_types = {idx: _classify_header(txt) for idx, (_, _, txt) in enumerate(hdr_cells)}
         active_cols = {idx: et for idx, et in col_types.items() if et is not None}
-        if not active_cols:
+        model_cols = _model_columns(hdr_cells)
+        if not active_cols and not model_cols:
             i += 1
             continue
 
@@ -542,15 +610,16 @@ def _detect_table_cells(text: str, *, strict_all_prices: bool) -> tuple[list[Spa
             if sep not in row_line:
                 break
             row_cells = _split_row_with_offsets(row_line, sep)
-            if len(row_cells) < 2:
+            row_next = line_starts[row_idx] + len(row_line)
+            if len(row_cells) < 2 or _starts_new_table(row_cells, sep, row_next):
                 break
-            _emit_row_spans(row_cells, active_cols, base=line_starts[row_idx])
+            _emit_row_spans(row_cells, active_cols, model_cols, base=line_starts[row_idx])
             row_idx += 1
         if row_idx > first_row:
             header_ends.update(line_starts[i] + hdr_cells[col][1] for col in active_cols)
         i = max(i + 1, row_idx)
 
-    return spans, header_ends
+    return spans, header_ends, model_cells
 
 
 def detect_cn_enterprise(
@@ -575,13 +644,24 @@ def detect_cn_enterprise(
         if 12 <= len(digits) <= 25:
             ordered.append(Span(BANK_ACCOUNT, m.start(1), m.end(1), 1.0))
 
-    cells, header_ends = _detect_table_cells(text, strict_all_prices=strict_all_prices)
+    cells, header_ends, model_cells = _detect_table_cells(text, strict_all_prices=strict_all_prices)
 
     def add_fields(pattern: re.Pattern[str], kind: str) -> None:
         for m in pattern.finditer(text):
-            # A header label must not bind the next column or the first row's OE.
-            if header_ends and not header_ends.isdisjoint(range(m.start(), m.start(1))):
+            # Values can start in the header (USD followed by a newline) or
+            # inside a model (AB-123USD). Cells are ordered and disjoint.
+            i = bisect_left(model_cells, (m.end(1),))
+            if i and model_cells[i - 1][1] > m.start(1):
                 continue
+            if header_ends and not header_ends.isdisjoint(range(m.start(), m.end(1))):
+                if kind == UNLISTED_ORG:
+                    continue
+                # A mixed inline quote/header can precede a part number. Do
+                # not treat its numeric prefix as the next wrapped amount.
+                if m[1].isdecimal() and re.match(r"[-_][A-Za-z]", text[m.end(1) : m.end(1) + 2]):
+                    prefix = text[text.rfind("\n", 0, m.start()) + 1 : m.start()]
+                    if _COST_FLOOR_RE.search(prefix) or _STRICT_PRICE_RE.search(prefix):
+                        continue
             ordered.append(Span(kind, m.start(1), m.end(1), 1.0))
 
     add_fields(_COST_FLOOR_RE, COST_FLOOR)

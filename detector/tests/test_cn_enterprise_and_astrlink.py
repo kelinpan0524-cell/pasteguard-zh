@@ -128,6 +128,13 @@ def test_quote_fields_do_not_claim_oe_models_or_other_labels():
     assert detect_cn_enterprise("客户代号：待定，供应商编号：未填写") == []
 
 
+def test_year_in_cost_header_keeps_amounts_protected() -> None:
+    text = "型号,成本 2025年度（元）\nA12,318.65\nB13,42.56"
+    for strict in (False, True):
+        spans = detect_cn_enterprise(text, strict_all_prices=strict)
+        assert {"318.65", "42.56"} <= set(_by_type(text, spans)[COST_FLOOR])
+
+
 def test_quote_inline_fields_are_not_table_headers():
     text = "采购价 85,成本 75,毛利率 8%\nOE号 12345-TEST,型号 TEST-0002,工艺 2级"
     assert _by_type(text, detect_cn_enterprise(text, strict_all_prices=True)) == {
@@ -153,6 +160,115 @@ def test_quote_columns_do_not_bind_last_header_to_first_oe_number(sep):
         **expected,
         STRICT_PROFIT: ["10.5%"],
     }
+
+
+@pytest.mark.parametrize(
+    ("text", "strict", "expected"),
+    [
+        ("采购价：17/出厂价：39", False, {COST_FLOOR: ["17", "39"]}),
+        ("售价：17/报价：39", True, {STRICT_PRICE: ["17", "39"]}),
+        ("采购价 USD\n39", False, {COST_FLOOR: ["USD\n39"]}),
+        ("备注,成本\n39元,待核", False, {COST_FLOOR: ["39元"]}),
+        ("采购价：17/出厂价 39", False, {COST_FLOOR: ["17", "39"]}),
+        ("售价：17／报价39", True, {STRICT_PRICE: ["17", "39"]}),
+        ("OE型号,成本\n170015,39", False, {COST_FLOOR: ["39"]}),
+        ("OE号,成本\n17-TEST,39", True, {COST_FLOOR: ["39"]}),
+        ("OE号,采购价 USD\n170015,39", False, {COST_FLOOR: ["39"]}),
+        ("OE号,成本\n123USD-A,39", False, {COST_FLOOR: ["39"]}),
+        ("OE号,成本\n123USD-A,39", True, {COST_FLOOR: ["39"]}),
+        ("OE号,成本\n123USD,39", True, {COST_FLOOR: ["39"]}),
+        ("17USD-FOB", True, {STRICT_PRICE: ["17USD"]}),
+        ("价格区间 17USD-39USD", True, {STRICT_PRICE: ["17USD", "-39USD"]}),
+        ("客户编号,备注\nAB,样例\n型号,售价\nX1,39", False, {UNLISTED_ORG: ["AB"]}),
+        ("客户编号,备注\nAB,成本待核\nCD,待核", False, {UNLISTED_ORG: ["AB", "CD"]}),
+    ],
+)
+def test_quote_regression_amount_boundaries(text, strict, expected):
+    assert _by_type(text, detect_cn_enterprise(text, strict_all_prices=strict)) == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "strict", "expected"),
+    [
+        ("采购价：7/出厂价\n8", False, {COST_FLOOR: ["7", "8"]}),
+        ("备注,采购价 USD\n8,待核", False, {COST_FLOOR: ["USD\n8"]}),
+        ("备注,成本\n8,待核", False, {COST_FLOOR: ["8"]}),
+        ("售价：7/报价\n8", True, {STRICT_PRICE: ["7", "8"]}),
+        ("¥\n8", True, {STRICT_PRICE: ["¥\n8"]}),
+        ("8\r\n元", True, {STRICT_PRICE: ["8\r\n元"]}),
+        ("毛利率-\n8\n%", True, {STRICT_PROFIT: ["-\n8\n%"]}),
+        ("采购价 7/自定义字段\n8", False, {COST_FLOOR: ["7"]}),
+        ("售价 7/对外报价\r\n8", True, {STRICT_PRICE: ["7", "8"]}),
+        ("采购价 7/月薪\n8", False, {COST_FLOOR: ["7"], SALARY: ["8"]}),
+        ("售价 7/报价\n8/单价\n9", True, {STRICT_PRICE: ["7", "8", "9"]}),
+        ("备注,售价\n8,待核", True, {STRICT_PRICE: ["8"]}),
+        ("零件型号,采购价 USD\n123456,9", False, {COST_FLOOR: ["9"]}),
+        ("产品型号,成本\n123456,9", False, {COST_FLOOR: ["9"]}),
+        ("OE号,成本\n12345/TEST,9", False, {COST_FLOOR: ["9"]}),
+        ("OE号,成本\n123 456,9", False, {COST_FLOOR: ["9"]}),
+        ("项目,成本\n8,待核", False, {COST_FLOOR: ["8"]}),
+        ("备注,成本\n8-FOB,待核", False, {COST_FLOOR: ["8"]}),
+        ("备注,成本\n8USD-FOB,待核", False, {COST_FLOOR: ["8USD"]}),
+        ("OE,成本\nAB-123USD,9", True, {COST_FLOOR: ["9"]}),
+        ("OE,备注\nAB-123USD,样例", True, {}),
+        ("OE,备注\nX1,样例\n备注,成本\n8,待核", False, {COST_FLOOR: ["8"]}),
+        (
+            "客户编号,备注\nAB,样例\n备注,采购价 USD\n8,待核",
+            False,
+            {UNLISTED_ORG: ["AB"], COST_FLOOR: ["USD\n8"]},
+        ),
+        ("客户编号,备注\nAB,成本\nCD,待核", False, {UNLISTED_ORG: ["AB", "CD"]}),
+        (
+            "客户编号,备注\nAB,样例\n品种,售价\nX1,9",
+            True,
+            {UNLISTED_ORG: ["AB"], STRICT_PRICE: ["9"]},
+        ),
+        (
+            "客户编号,备注\nAB,样例\n零件型号,成本\nX1,9",
+            False,
+            {UNLISTED_ORG: ["AB"], COST_FLOOR: ["9"]},
+        ),
+        (
+            "客户编号,备注\nAB,样例\n物料名称,成本\n样件,9",
+            False,
+            {UNLISTED_ORG: ["AB"], COST_FLOOR: ["9"]},
+        ),
+    ],
+)
+def test_quote_wrapped_values(text, strict, expected):
+    assert _by_type(text, detect_cn_enterprise(text, strict_all_prices=strict)) == expected
+
+
+@pytest.mark.parametrize("heading", ["零件型号,出厂价", "名称,成本（元）", "部件规格,采购价 USD"])
+def test_quote_adjacent_headers_with_compound_labels(heading):
+    text = f"客户编号,备注\nAB,样例\n{heading}\nX1,9"
+    assert _by_type(text, detect_cn_enterprise(text)) == {UNLISTED_ORG: ["AB"], COST_FLOOR: ["9"]}
+
+
+@pytest.mark.parametrize("sep", [",", "\t", "|"])
+@pytest.mark.parametrize(
+    ("heading", "kind"),
+    [("物料,成本", COST_FLOOR), ("序号,采购价", COST_FLOOR), ("产品,毛利率", STRICT_PROFIT)],
+)
+def test_quote_new_schema_with_unrecognized_first_column(sep, heading, kind):
+    text = f"客户编号,备注\nAB,样例\n{heading}\nX1,9".replace(",", sep)
+    if sep == "|":
+        text = "\n".join(f"|{row}|" for row in text.splitlines())
+    assert _by_type(text, detect_cn_enterprise(text, strict_all_prices=True)) == {
+        UNLISTED_ORG: ["AB"],
+        kind: ["9"],
+    }
+
+
+@pytest.mark.parametrize("sep", [",", "\t", "|"])
+@pytest.mark.parametrize("model", ["X1", "170015", "17-TEST"])
+def test_quote_regression_adjacent_headers_reset_customer_column(sep, model):
+    text = f"客户编号,备注\nAB,样例\n型号,成本\n{model},39".replace(",", sep)
+    if sep == "|":
+        text = "\n".join(f"|{row}|" for row in text.splitlines())
+    expected = {UNLISTED_ORG: ["AB"], COST_FLOOR: ["39"]}
+    for strict in (False, True):
+        assert _by_type(text, detect_cn_enterprise(text, strict_all_prices=strict)) == expected
 
 
 def test_cn_enterprise_structured_tables_markdown_and_csv_variants():
