@@ -18,7 +18,7 @@ export async function readRequestText(request: Request, maxBytes: number): Promi
       text += decoder.decode(value, { stream: true });
     }
   } catch (error) {
-    void reader.cancel().catch(() => {});
+    void reader.cancel().catch(() => console.warn("Request stream cancellation failed"));
     throw error;
   } finally {
     reader.releaseLock();

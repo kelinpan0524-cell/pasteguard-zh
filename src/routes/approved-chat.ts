@@ -45,6 +45,7 @@ export async function approvedChat(c: Context, requestId: string): Promise<Respo
     if (!result.isStreaming) return c.json(result.response);
   } catch {
     // A failed scan or send still consumes the approval.
+    console.warn("One-time request failed after approval consumption");
   }
   return c.json({ error: { message: "One-time request could not be completed" } }, 502);
 }
