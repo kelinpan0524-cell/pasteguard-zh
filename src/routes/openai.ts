@@ -9,6 +9,7 @@ import type { PlaceholderContext } from "../masking/context";
 import { openaiExtractor, remaskOpenAIToolCallArguments } from "../masking/extractors/openai";
 import { restoreResponse } from "../masking/restorer";
 import type { PIIDetectResult } from "../pii/request";
+import { APPROVAL_HEADER } from "../privacy/one-time";
 import {
   PrivacyPipelineDetectionError,
   type PrivacyPipelineResult,
@@ -24,6 +25,7 @@ import {
   type OpenAIResponse,
 } from "../providers/openai/types";
 import type { SecretsProcessResult } from "../secrets/request";
+import { approvedChat } from "./approved-chat";
 import { openaiResponsesRoutes } from "./openai-responses";
 import {
   createLogData,
@@ -42,6 +44,10 @@ export const openaiRoutes = new Hono();
 
 openaiRoutes.post(
   "/v1/chat/completions",
+  (c, next) => {
+    const requestId = c.req.header(APPROVAL_HEADER);
+    return requestId === undefined ? next() : approvedChat(c, requestId);
+  },
   zValidator("json", OpenAIRequestSchema, (result, c) => {
     if (!result.success) {
       return c.json(
@@ -117,7 +123,11 @@ openaiRoutes.route("/v1", openaiResponsesRoutes);
 
 openaiRoutes.all("/*", async (c) => {
   const normalizedPath = normalizeOpenAIPath(c.req.path);
-  if (!normalizedPath || normalizedPath === "/v1/responses") {
+  if (
+    !normalizedPath ||
+    normalizedPath === "/v1/responses" ||
+    normalizedPath === "/v1/chat/completions"
+  ) {
     return c.json(
       errorFormats.openai.error(
         "Unsupported protected OpenAI endpoint",

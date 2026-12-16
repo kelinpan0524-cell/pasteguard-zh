@@ -6,6 +6,7 @@ import { z } from "zod";
 import { type Config, getConfig } from "../config";
 import { getLogger } from "../logging/logger";
 import DashboardPage from "../views/dashboard/page";
+import { privacyPanelRoutes } from "./privacy-panel";
 
 const LogsQuerySchema = z.object({
 	limit: z.coerce.number().min(1).max(1000).default(100),
@@ -109,6 +110,7 @@ export function createDashboardRoutes(
 		return c.html(<DashboardPage />);
 	});
 
+	routes.route("/privacy", privacyPanelRoutes);
 	return routes;
 }
 

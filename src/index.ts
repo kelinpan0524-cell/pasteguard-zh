@@ -1,3 +1,4 @@
+import type { HonoRequest } from "hono";
 import { Hono } from "hono";
 import { createMiddleware } from "hono/factory";
 import { HTTPException } from "hono/http-exception";
@@ -6,6 +7,7 @@ import { getConfig, resolveServerIdleTimeout } from "./config";
 import { getLogger } from "./logging/logger";
 import { browserAccessMiddleware } from "./middleware/browser-access";
 import { getPIIDetector } from "./pii/detect";
+import { APPROVAL_HEADER } from "./privacy/one-time";
 import { anthropicRoutes } from "./routes/anthropic";
 import { apiRoutes } from "./routes/api";
 import { codexRoutes } from "./routes/codex";
@@ -21,9 +23,19 @@ type Variables = {
 const config = getConfig();
 const app = new Hono<{ Variables: Variables }>();
 
+function isPrivateControlRequest(req: HonoRequest): boolean {
+  return (
+    req.path.startsWith("/dashboard/privacy") ||
+    req.path.startsWith("/api/privacy") ||
+    req.path.startsWith("/api/policy") ||
+    req.header(APPROVAL_HEADER) !== undefined
+  );
+}
+
 // Request ID middleware
 const requestIdMiddleware = createMiddleware<{ Variables: Variables }>(async (c, next) => {
-  const requestId = c.req.header("x-request-id") || crypto.randomUUID();
+  const requestId =
+    (!isPrivateControlRequest(c.req) && c.req.header("x-request-id")) || crypto.randomUUID();
   c.set("requestId", requestId);
   c.header("X-Request-ID", requestId);
   await next();
@@ -32,7 +44,8 @@ const requestIdMiddleware = createMiddleware<{ Variables: Variables }>(async (c,
 // Middleware
 app.use("*", requestIdMiddleware);
 app.use("*", browserAccessMiddleware);
-app.use("*", logger());
+const logHttp = logger();
+app.use("*", (c, next) => (isPrivateControlRequest(c.req) ? next() : logHttp(c, next)));
 
 // Favicon
 app.get("/favicon.svg", (c) => {

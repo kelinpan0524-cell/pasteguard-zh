@@ -8,6 +8,10 @@ export interface PIIEntity {
   score: number;
 }
 
+export function isStrictCommercialEntity(entity: PIIEntity): boolean {
+  return entity.entity_type === "STRICT_PRICE" || entity.entity_type === "STRICT_PROFIT";
+}
+
 // Denylist matches are exact (operator-configured), so they carry full confidence.
 const DENYLIST_MATCH_SCORE = 1;
 export const LOCAL_PROFILE_PATH_ENTITY_TYPE = "LOCAL_PROFILE_PATH";
@@ -238,6 +242,7 @@ export function filterAllowlistedEntities(
   if (allowlist.length === 0) return entities;
 
   return entities.filter((entity) => {
+    if (isStrictCommercialEntity(entity)) return true;
     if (!hasAsciiTokenBoundaries(text, entity.start, entity.end)) return true;
     const detectedText = text.slice(entity.start, entity.end);
     return !allowlist.some(({ pattern, regex }) => {

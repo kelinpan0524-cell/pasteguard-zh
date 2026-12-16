@@ -113,6 +113,7 @@ docker build -f docker/Dockerfile -t pasteguard-zh:latest .
 docker run --rm -p 127.0.0.1:3000:3000 \
   -v "$(pwd)/config.yaml:/pasteguard/config.yaml:ro" \
   -v "$(pwd)/data:/pasteguard/data" \
+  -e PASTEGUARD_POLICY_FILE=/pasteguard/data/config.yaml.privacy-policy \
   -e PASTEGUARD_POLICY_TOKEN="replace-with-strong-random-token" \
   pasteguard-zh:latest
 ```
@@ -169,6 +170,7 @@ NO_PROXY=localhost,127.0.0.1
 
 ## 内置看板与安全策略
 
+- **中文隐私策略面板**位于 `/dashboard/privacy`，管理员可保存均衡或严格策略，也可用独立口令核准一条公开售价请求。Bun CLI 提供只读的 `status` 与从 stdin 输入的 `inspect`。 [Agent 指南与启用步骤](docs/use-cases/privacy-agent.mdx)
 - **可视化审计看板（Dashboard）**：默认关闭；在 `config.yaml` 设置 `dashboard.enabled: true` 并配置 `dashboard.auth` 后，访问 `http://127.0.0.1:3000/dashboard`（本机原生中文模板为 `:3100`）可查看每次请求的脱敏实体统计与脱敏后正文（支持 SQLite / Postgres，可设 `logging.log_masked_content: false` 关闭正文留存）。
 - **`/api/policy` 与 `/api/policy/reload` Fail-Closed 鉴权**：
   - 拒绝任何带 `Origin` 请求头或 `Sec-Fetch-Site: cross-site` 的浏览器请求（返回 `403` 且不附带 CORS）。

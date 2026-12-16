@@ -32,6 +32,7 @@ export async function callOpenAI(
   request: OpenAIRequest,
   config: OpenAIProviderConfig,
   clientHeaders: Record<string, string> = {},
+  options?: { singleAttempt?: boolean },
 ): Promise<ProviderResult> {
   const model = request.model;
   const isStreaming = request.stream ?? false;
@@ -40,8 +41,7 @@ export async function callOpenAI(
     throw new Error("Model is required in request");
   }
 
-  const baseUrl = config.base_url.replace(/\/$/, "");
-  const endpoint = `${baseUrl}/chat/completions`;
+  const endpoint = getOpenAIChatEndpoint(config);
 
   // Build request body
   const body: Record<string, unknown> = {
@@ -57,12 +57,15 @@ export async function callOpenAI(
   }
 
   const timeoutMs = getConfig().server.request_timeout * 1000;
-  const response = await fetchWithTransientRetry(endpoint, {
+  const init: RequestInit = {
     method: "POST",
     headers: buildUpstreamHeaders(clientHeaders, config.api_key),
-    body: JSON.stringify(body),
+    body: JSON.stringify(options?.singleAttempt ? request : body),
     signal: timeoutMs > 0 ? AbortSignal.timeout(timeoutMs) : undefined,
-  });
+  };
+  const response = options?.singleAttempt
+    ? await fetch(endpoint, { ...init, redirect: "error" })
+    : await fetchWithTransientRetry(endpoint, init);
 
   if (!response.ok) {
     throw new ProviderError(response.status, response.statusText, await response.text());
@@ -76,6 +79,10 @@ export async function callOpenAI(
   }
 
   return { response: await response.json(), isStreaming: false, model };
+}
+
+export function getOpenAIChatEndpoint(config: OpenAIProviderConfig): string {
+  return `${config.base_url.replace(/\/$/, "")}/chat/completions`;
 }
 
 /**

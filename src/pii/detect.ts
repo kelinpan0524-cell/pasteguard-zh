@@ -6,6 +6,7 @@ import {
   filterAllowlistedEntities,
   findDenylistedEntities,
   findLocalProfilePathEntities,
+  isStrictCommercialEntity,
   mergeDenylistEntities,
   type PIIEntity,
   subtractPlaceholderOverlaps,
@@ -42,6 +43,7 @@ interface AnalyzeBatchRequest {
 
 export interface DetectPIIOptions {
   strictAllPrices?: boolean;
+  cache?: boolean;
 }
 
 export interface PIIDetectionResult {
@@ -241,6 +243,7 @@ export class PIIDetector {
 
     try {
       const response = await fetch(analyzeEndpoint, {
+        redirect: "error",
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -301,6 +304,7 @@ export class PIIDetector {
 
     try {
       const response = await fetch(batchEndpoint, {
+        redirect: "error",
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -349,6 +353,7 @@ export class PIIDetector {
     this.syncConfigRevision();
     const requestRevision = getConfigRevision();
     const piiConfig = getConfig().pii_detection;
+    if (options?.cache === false) return this.fetchSingleAnalyze(text, piiConfig, options);
     const key = buildCacheKey(text, piiConfig, options);
     const cached = this.readCache(key, piiConfig);
     if (cached !== undefined) {
@@ -378,9 +383,15 @@ export class PIIDetector {
       batchSize > 1 &&
       !this.batchUnsupportedUrls.has(detectorUrl);
 
+    const scanOne = async (item: { text: string; key: string }) => {
+      if (getConfigRevision() !== requestRevision) {
+        return this.fetchSingleAnalyze(item.text, piiConfig, options);
+      }
+      return this.detectPII(item.text, options);
+    };
     if (!useBatch) {
       for (const item of misses) {
-        const entities = await this.detectPII(item.text, options);
+        const entities = await scanOne(item);
         resolved.set(item.key, entities);
       }
       return resolved;
@@ -390,7 +401,7 @@ export class PIIDetector {
     for (const chunk of chunks) {
       if (!useBatch || chunk.length === 1) {
         for (const item of chunk) {
-          const entities = await this.detectPII(item.text, options);
+          const entities = await scanOne(item);
           resolved.set(item.key, entities);
         }
         continue;
@@ -413,7 +424,7 @@ export class PIIDetector {
           this.markBatchUnsupported(detectorUrl, requestRevision);
           useBatch = false;
           for (const item of chunk) {
-            const entities = await this.detectPII(item.text, options);
+            const entities = await scanOne(item);
             resolved.set(item.key, entities);
           }
           continue;
@@ -464,7 +475,18 @@ export class PIIDetector {
     if (piiConfig.enabled) {
       for (let i = 0; i < spans.length; i++) {
         const span = spans[i];
-        if (!span.text || !span.role || !scanRoles.has(span.role)) continue;
+        if (
+          !span.text ||
+          (!options?.strictAllPrices && (!span.role || !scanRoles.has(span.role)))
+        ) {
+          continue;
+        }
+        if (options?.strictAllPrices && (!span.role || !scanRoles.has(span.role))) {
+          const host = new URL(piiConfig.detector_url).hostname;
+          if (!["localhost", "127.0.0.1", "[::1]"].includes(host)) {
+            throw new Error("Strict scanning of excluded roles requires a local detector");
+          }
+        }
         const key = buildCacheKey(span.text, piiConfig, options);
         spanKeys[i] = key;
 
@@ -495,7 +517,13 @@ export class PIIDetector {
       }
 
       if (!span.role || !scanRoles.has(span.role)) {
-        spanEntities.push([]);
+        const key = spanKeys[i];
+        const strictEntities = key
+          ? (detectedByKey.get(key) ?? []).filter(isStrictCommercialEntity)
+          : [];
+        spanEntities.push(
+          subtractPlaceholderOverlaps(span.text, strictEntities, knownPlaceholders),
+        );
         continue;
       }
 

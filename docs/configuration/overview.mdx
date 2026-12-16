@@ -59,11 +59,17 @@ dashboard:
 | `enabled` | `false` | Enable dashboard at `/dashboard` |
 | `auth.username` | - | Basic auth username |
 | `auth.password` | - | Basic auth password |
+| `approval_model` | - | Fixed OpenAI-compatible model for one-time public-price approvals |
 
 Set `dashboard.enabled: true` to enable the dashboard and its logs/statistics APIs.
 Authentication is optional. Without `dashboard.auth`, anyone who can reach the
 server can read dashboard data; configure authentication or restrict network access.
 Existing configurations with `enabled: true` remain enabled.
+
+The privacy panel at `/dashboard/privacy` uses the existing administrator credentials
+for balanced and strict policy changes. It saves the selected policy next to the
+active YAML file. One-time approval requires `dashboard.auth` and a separate
+`PASTEGUARD_APPROVAL_TOKEN` environment variable. [Privacy controls and Agent guide](/use-cases/privacy-agent)
 
 ## Environment Variables
 
