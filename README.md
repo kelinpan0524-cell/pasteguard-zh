@@ -166,14 +166,26 @@ bun run src/index.ts
 
 | 客户端 / 协议 | PasteGuard-ZH 地址（Docker `:3000` / 本机 `:3100`） | 原上游地址 |
 | --- | --- | --- |
-| OpenAI Chat / Responses | `http://127.0.0.1:3000/openai/v1`（本机 `:3100`） | `https://api.openai.com/v1` |
-| Anthropic Messages（含 `count_tokens`） | `http://127.0.0.1:3000/anthropic`（本机 `:3100`） | `https://api.anthropic.com` |
-| Codex CLI | `http://127.0.0.1:3000/codex`（本机 `:3100`） | `https://chatgpt.com/backend-api/codex` |
-| 独立脱敏 API（支持可选 `conversation_id`） | `POST http://127.0.0.1:3000/api/mask`（本机 `:3100`） | — |
+| OpenAI Chat / Responses | `http://127.0.0.1:3000/openai/v1` | `https://api.openai.com/v1` |
+| Anthropic Messages（含 `count_tokens`） | `http://127.0.0.1:3000/anthropic` | `https://api.anthropic.com` |
+| Codex CLI | `http://127.0.0.1:3000/codex` | `https://chatgpt.com/backend-api/codex` |
+| 独立脱敏 API（支持可选 `conversation_id`） | `POST http://127.0.0.1:3000/api/mask` | — |
 
-> **客户端适用边界（特别说明：Google Antigravity / OAuth 版 Gemini CLI）**：
-> - **支持自动脱敏与流式还原**：所有允许自定义 `Base URL` 的 OpenAI / Anthropic / Codex 客户端与 Agent（如 Codex CLI、Claude Code、Hermes、Cursor、Python/JS SDK），以及通过官方浏览器插件调用 `/api/mask` 的网页端对话（ChatGPT / Claude / 网页版 Gemini）。
-> - **不支持自动透明脱敏还原**：**Google Antigravity** 以及使用 Google 账号 OAuth 登录的 Gemini CLI——此类客户端走谷歌内部加密通道与内置登录态，不开放自定义代理 `Base URL`，因此**无法**通过挂接 PasteGuard-ZH 实现「原样输入、网关后台自动脱敏并自动还原」。在 Antigravity 中处理真实客户、成本或合同时，请先在本地完成脱敏再输入（例如整份文档先做离线脱敏，零散文本调用本机 `POST /api/mask` 脱敏，或配合 Antigravity 的 `PreInvocation` 钩子做发前防误发拦截）。
+### Agent 接入与验证
+
+默认端口为 3000，下面的路径相对于代理地址。按**客户端实际发出的协议**选路径，不按模型名称猜。不同厂商共用一种协议时，建议为每个上游开独立实例和端口，防止请求或凭据发给错误的厂商。
+
+| 客户端 | 接入路径 | 验证范围 |
+| --- | --- | --- |
+| Hermes Agent | OpenAI 兼容提供方用 `/openai/v1`，Codex 提供方用 `/codex` | 已观察到代理请求；单独核对备用模型和工具出口 |
+| Codex CLI | 自定义 Responses 提供方指向 `/codex`，关闭请求压缩和 WebSocket | 已验证文本请求及只读预检；预检工具需另行注册 |
+| ZCode | 可注册只读 MCP 工具；模型出口需另配 | 工具配置已检查，未验证模型流量 |
+| [DeepSeek Harness (DSH)](https://github.com/deepseek-ai/deepseek-harness/tree/master/packages/llm/llm-deepseek) | API Key 模式使用 Messages，见下方 | 按上游接口整理，未实测账号登录或文件上传 |
+| Kimi Code、Qwen Code、其他国产 Agent | 仅限允许修改服务地址并兼容对应协议的版本 | 接入候选，未做端到端验证 |
+
+**DSH 示例**：独立实例中启用 `providers.anthropic`，将其 `base_url` 设为 `https://api.deepseek.com/anthropic`，确认上游与认证方式后，启动 DSH 时设置 `DEEPSEEK_BASE_URL=http://127.0.0.1:3000/anthropic`。不要把密钥写入仓库，也不要覆盖其他实例的上游。已显式配置的 `baseURL` 优先于环境变量。
+
+**验收方法**：只用虚构数据，确认请求抵达预期代理、模拟上游看到占位符、客户端收到预期还原结果，再在隔离环境断开代理确认不会直连。未通过前不要发送真实业务数据。固定登录渠道、文件、第三方 MCP 和备用模型分别验收。
 
 ```python
 from openai import OpenAI

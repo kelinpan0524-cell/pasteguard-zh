@@ -1128,9 +1128,9 @@
         </div>
 
         <div class="compat-note" role="note" aria-label="客户端适用边界说明">
-          <h3 data-i18n="compat_title">客户端适用边界说明（特别提示：Google Antigravity / OAuth 版 Gemini CLI）</h3>
-          <p data-i18n="compat_ok">支持自动脱敏与流式还原：允许自定义 Base URL 的 OpenAI / Anthropic / Codex 客户端与 Agent（如 Codex CLI、Claude Code、Hermes、Cursor、Python/JS SDK），以及通过官方浏览器插件调用 /api/mask 的网页端（ChatGPT / Claude / 网页版 Gemini）。</p>
-          <p data-i18n="compat_limit">不支持自动透明脱敏还原：Google Antigravity 以及使用 Google 账号 OAuth 登录的 Gemini CLI（走谷歌内部加密通道与内置登录态，不开放自定义代理 Base URL）。在这类工具中处理真实客户、成本或合同时，请先在本地脱敏后再输入（整份文档走离线脱敏，零散文本调用本机 POST /api/mask，或配合 Antigravity 的 PreInvocation 钩子做发前拦截）。</p>
+          <h3 data-i18n="compat_title">你的 Agent 走哪条路？</h3>
+          <p data-i18n="compat_ok">Hermes Agent 和 Codex CLI 已验证文本代理路径。ZCode 已检查工具配置，但工具接入不等于模型流量经过代理。</p>
+          <p data-i18n="compat_limit">DeepSeek Harness（DSH）的 API Key 模式可按 Messages 协议配置独立上游。Kimi Code、Qwen Code 等需按版本核对自定义地址和协议，尚未完成端到端验证。</p>
         </div>
       </div>
     </section>
@@ -1314,9 +1314,9 @@
         policy_desc: "Preserves protocol compatibility and Prompt Caching while strictly separating restorable business context from irreversible secrets.",
         start_title: "Up and Running in 3 Minutes",
         start_desc: "Ships with config.zh-enterprise.example.yaml covering all 18 entities, secrets-only irreversible defaults, and tool-description sanitization.",
-        compat_title: "Client Compatibility Boundary (Note on Google Antigravity & OAuth Gemini CLI)",
-        compat_ok: "Automatic transparent mask & streaming restore works with clients that accept a custom Base URL (OpenAI / Anthropic incl. count_tokens / Codex CLI / Claude Code / Hermes / Cursor / SDKs) and web chat via the browser extension + /api/mask (ChatGPT / Claude / Gemini Web).",
-        compat_limit: "Not supported for automatic transparent mask & restore: Google Antigravity and Google-OAuth Gemini CLI use closed Google endpoints without custom Base URL support. For sensitive customer, BOM cost, or contract data in Antigravity, pre-mask locally first (offline doc redaction, local POST /api/mask, or a PreInvocation block hook).",
+        compat_title: "How does your agent connect?",
+        compat_ok: "Text proxy paths tested with Hermes Agent and Codex CLI. ZCode tool registration does not verify model routing.",
+        compat_limit: "DSH API-key mode uses Messages with a dedicated upstream. DSH, Kimi Code and Qwen Code have not been tested end to end.",
         credits_title: "Maker & Open-Source Attribution"
       };
 
