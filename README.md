@@ -7,6 +7,32 @@
   默认 35MB int8 ONNX（零 PyTorch、CPU 6–15ms），兼容 OpenAI / Anthropic / Codex / MCP Agent 全协议。
 </p>
 
+## 先确认：哪些数字会发给模型？
+
+PasteGuard-ZH 是自托管的 AI 隐私代理。把兼容客户端的模型地址指向代理后，代理会在转发前检查支持的文本字段。**均衡模式不会隐藏所有金额。**
+
+| 场景 | 选择 | 模型看到什么 |
+| --- | --- | --- |
+| 查型号、整理产品资料 | 均衡（默认） | 型号通常保留；识别到的客户代号和采购成本替换为占位符。普通报价和毛利可能可见。 |
+| 审报价、分析利润 | 严格 | 额外遮蔽识别到的售价、报价和毛利率。要计算时请在本地用原值，不要让模型对占位符做运算。 |
+| 严格模式下需要引用一条公开售价 | 单次授权 | 管理员用独立口令确认指定请求，只能消费一次，不改变其他请求的策略。 |
+
+**先试用：** [交互演示](https://kelinpan0524-cell.github.io/pasteguard-zh/#demo)使用虚构数据，不会修改服务配置。部署后进入 `/dashboard/privacy` 设置策略。单次授权默认不可用，须先完成[管理员配置](./docs/use-cases/privacy-agent.mdx)。
+
+### 让 Agent 先检查，再决定是否继续
+
+在源码目录用 Bun 执行，默认连接本机 3000 端口。自定义端口请设置 `PASTEGUARD_URL` 为本机回环 IP 地址和端口。
+
+```sh
+bun --no-env-file run cli status
+printf '%s' '虚构售价 89元，毛利率 25%' | bun --no-env-file run cli inspect
+```
+
+`inspect` 返回类型、计数和建议，不返回输入内容。真实文件用标准输入重定向，不把原文写在命令行里。只读检查不能批准放行，也不会自动接管客户端。检查失败时暂停发送。
+
+> **保护边界**：客户端直连、第三方工具独立请求、图片和原始附件不因安装代理而自动受保护。检测器若配置在远程，待检测文本可能离开本机。需要本地处理时先核实检测器地址，并用虚构样例验证出口。
+
+
 <p align="center">
   <a href="https://kelinpan0524-cell.github.io/pasteguard-zh/"><strong>在线介绍与交互演示</strong></a> ·
   <a href="#核心能力与三档策略">三档策略</a> ·
@@ -43,7 +69,7 @@ docker run --rm -p 127.0.0.1:3000:3000 -v "$(pwd)/config.example.yaml:/pasteguar
   请核算 示例星澜精密机械有限公司（税号 91350100M000100Y43）的新品报价：
   BOM成本 72元，公开售价 29.99美元，毛利率 28.5%，临时测试密钥 sk-example-demo000000000000
 
-云端模型实际收到（三档均衡默认模式 + stable_hash）：
+均衡模式下的云端请求示例（stable_hash）：
   请核算 [[UNLISTED_ORG_a91f2c]]（税号 [[CN_USCC_41d80e]]）的新品报价：
   BOM成本 [[COST_FLOOR_3e7b10]]，公开售价 29.99美元，毛利率 28.5%，临时测试密钥 [REDACTED_API_KEY_SK]
 
@@ -83,7 +109,7 @@ PasteGuard-ZH 把「发云端保护」和「回包可读性」分得很清楚：
 - **35MB `AstrLink Guard` int8 ONNX 默认后端（零 PyTorch）**：采用 [QuantumNous/astrlink-guard](https://huggingface.co/QuantumNous/astrlink-guard)（Apache-2.0），CPU 推理约 **6–15ms**；内置 4 个模型文件（含 `config.json`）无条件 SHA-256 强校验，以及 508-token 重叠滑窗（长文与 Unicode 扩增文本不截断尾部实体）。仍可通过 `DETECTOR_BACKEND=gliner` 或 `none` 切换。
 - **中文业务规则与多行表格引擎**：支持 GB 32100 统一社会信用代码、GB 11643 身份证、上下文锚定银行账号、BOM 成本/采购进价/核定底价、薪资奖金、未收录中英文公司名、电商店铺、座机、详细地址、带业务词防误杀的中文人名，以及 Markdown / TSV / RFC-4180 多行引号 CSV 表格列精准识别。
 - **稳定哈希代号（Prompt Caching 友好）**：开启 `masking.placeholder_mode: stable_hash` 后，同一敏感实体在多轮对话里映射为固定密钥哈希代号，避免云端前缀变化导致 Prompt Caching 失效。
-- **协议级 Agent / MCP 工具说明脱敏（零 400 报错）**：默认 `mask_tool_descriptions: true`，仅遍历协议定义的工具 `description` 与 JSON Schema `description`（绝不触碰 `enum`、`const`、`default`、`examples`），走常规密钥 + PII/企业规则 + 词表管线并与主消息共用还原上下文；自动掩盖本机 `~/.hermes/profiles/<name>` 路径（无论是否带尾斜杠），仅豁免已注册的精确工具名；`mask` 与 `route` 双模式全覆盖，并同步对 OpenAI / Anthropic / Responses / Codex 历史工具参数重遮蔽。
+- **协议级 Agent / MCP 工具说明脱敏**：默认 `mask_tool_descriptions: true`，仅遍历协议定义的工具 `description` 与 JSON Schema `description`（绝不触碰 `enum`、`const`、`default`、`examples`），走常规密钥 + PII/企业规则 + 词表管线并与主消息共用还原上下文；自动掩盖本机 `~/.hermes/profiles/<name>` 路径（无论是否带尾斜杠），仅豁免已注册的精确工具名；`mask` 与 `route` 双模式全覆盖，并同步对 OpenAI / Anthropic / Responses / Codex 历史工具参数重遮蔽。
 - **防降级策略热切换、配置热重载与内置看板**：支持 `GET/POST /api/policy`、鉴权热重载 `POST /api/policy/reload`（修改 `config.yaml` 与词表后免重启秒级生效）以及单次请求头 `X-PasteGuard-Strict-Prices: 1`；管理员开启严格模式后，客户端请求头或请求体**只能升级、绝不能降级**。
 
 ---

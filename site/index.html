@@ -929,6 +929,7 @@
         font-size: 18px;
       }
     }
+   .hero::after{display:none}.hero-eyebrow{background:none;border:none;padding:0;color:#ff9188}.preview{display:grid;grid-template-columns:1.25fr 1fr;align-items:center;gap:6%}.preview h1{line-height:1.24;text-wrap:balance;font-size:clamp(28px,3.45vw,54px)}.preview p{max-width:26em;line-height:1.75}.proof{border-left:1px solid #57575d;padding-left:10%;color:#eee}.proof small{display:block;line-height:1.65;color:#d1d1d5}.proof dl{display:grid;grid-template-columns:auto auto;margin:12px 0 18px}.proof dd,.proof dt{margin:0;padding:10px 0;border-bottom:1px solid #414147}.proof dd{text-align:right;font:14px/1.8 var(--mono)}.proof dd:nth-last-of-type(-n+2){color:#ffaca6}.switcher{display:flex;margin-top:16px}.switcher button{flex:1;color:white;background:transparent;border:1px solid #777;min-height:44px;cursor:pointer;font:inherit}.switcher button[aria-pressed=true]{color:#19191d;background:white;font-weight:bold}.switcher button:focus-visible,.hero a:focus-visible{outline:3px solid #ff9188;outline-offset:3px}.hero .btn-primary{background:#c92720}section[id]{scroll-margin-top:80px}@media(max-width:800px){.hero{padding:32px 0}.preview{display:block}.proof{margin-top:30px;padding:24px 0 0;border:0;border-top:1px solid #555}.preview .hero-cta{display:grid;grid-template-columns:1fr 1fr}.preview .hero-cta a{padding:12px 6px;text-align:center}.proof dd{font-size:13px}}
   </style>
 </head>
 <body>
@@ -955,34 +956,15 @@
   <main>
     <section class="hero">
       <div class="container">
-        <div class="hero-eyebrow" data-i18n="hero_eyebrow">35MB ONNX · ZERO PYTORCH · 6–15ms CPU · CHINESE ENTERPRISE EDITION</div>
-        <h1 data-i18n="hero_title">让中文工厂与企业放心用云端 AI，核心经营数据不裸奔</h1>
-        <p class="hero-sub" data-i18n="hero_sub">
-          一条 Base URL 接入 OpenAI、Anthropic、Codex 与 MCP Agent。请求发往云端前自动遮蔽客户名、BOM 成本、税号与凭据；回包流式自动还原给授权本人，仅密钥类永久不可逆拦截。
-        </p>
-        <div class="hero-cta">
-          <a class="btn-primary" href="#quickstart" data-i18n="cta_start">三分钟快速启动</a>
-          <a class="btn-outline-light" href="#demo" data-i18n="cta_demo">在线体验脱敏效果</a>
-          <a class="btn-outline-light" href="https://github.com/kelinpan0524-cell/pasteguard-zh" target="_blank" rel="noopener noreferrer" data-i18n="cta_repo">查看源码</a>
-        </div>
-
-        <div class="metrics">
-          <div class="metric-card">
-            <div class="metric-val">35 MB</div>
-            <div class="metric-label" data-i18n="m1">AstrLink int8 ONNX（零 PyTorch）</div>
-          </div>
-          <div class="metric-card">
-            <div class="metric-val">6–15 ms</div>
-            <div class="metric-label" data-i18n="m2">普通 CPU 毫秒级双语推理</div>
-          </div>
-          <div class="metric-card">
-            <div class="metric-val" data-i18n="mv3">18 类实体</div>
-            <div class="metric-label" data-i18n="m3">默认开启中文企业 + 通用 PII</div>
-          </div>
-          <div class="metric-card">
-            <div class="metric-val accent" data-i18n="mv4">仅密钥不可逆</div>
-            <div class="metric-label" data-i18n="m4">其余敏感项云端遮蔽、回包还原</div>
-          </div>
+        <div class="preview">
+          <div><div class="hero-eyebrow">PASTEGUARD-ZH / 0.11</div>
+          <h1 data-i18n="hero_title">把报价交给 AI 前，先看它能看到什么。</h1>
+          <p class="hero-sub" data-i18n="hero_sub">在本地识别客户代号、成本和凭据。普通报价与毛利率默认可见，需要隐藏时切换严格模式。</p>
+          <div class="hero-cta"><a class="btn-primary" href="#demo" data-i18n="cta_demo">对比脱敏前后</a><a class="btn-outline-light" href="#quickstart" data-i18n="cta_start">部署指南</a></div></div>
+          <div class="proof"><strong data-i18n="proof">模拟报价单 · 选择云端视角</strong>
+          <div class="switcher"><button aria-pressed="true" data-i18n="bal">均衡</button><button aria-pressed="false" data-i18n="strict">严格</button></div>
+          <dl aria-live="polite"><dt data-i18n="part">产品型号</dt><dd>AX-204</dd><dt data-i18n="cost">采购成本</dt><dd>[[COST_FLOOR]]</dd><dt data-i18n="price">公开售价</dt><dd id="price">¥ 89.00</dd><dt data-i18n="margin">毛利率</dt><dd id="margin">25%</dd></dl>
+          <small data-i18n="note">仅演示，不改本机设置。单次授权需管理员确认一条指定的公开售价请求。</small></div>
         </div>
       </div>
     </section>
@@ -991,7 +973,7 @@
       <div class="container">
         <div class="section-head">
           <div class="section-kicker">01 // INTERACTIVE BEFORE &amp; AFTER</div>
-          <h2 data-i18n="demo_title">交互式脱敏 / 还原演示（纯本地合成示例数据）</h2>
+          <h2 data-i18n="demo_title">从原文到回包，逐段对照</h2>
           <p data-i18n="demo_desc">切换不同业务场景与策略开关，实时查看「员工原始输入」「云端实际收到」和「回包还原结果」。以下示例全部为虚构数据；实际脱敏覆盖已配置 scan_roles 正文与工具协议 description 字段，allowlist 及工具参数 enum / const / default / examples 按设计保留原样。</p>
         </div>
 
@@ -1055,7 +1037,7 @@
         <div class="arch-flow">
           <div class="arch-step">
             <div class="arch-num">STEP 01</div>
-            <h3>客户端零改造</h3>
+            <h3>配置客户端地址</h3>
             <p>支持 OpenAI Chat / Responses、Anthropic Messages（含 <code>count_tokens</code>）、Codex CLI 与独立 <code>/api/mask</code>（可选会话记忆），只需改 Base URL。</p>
           </div>
           <div class="arch-step highlight">
@@ -1114,7 +1096,7 @@
             <p>开启 <code>placeholder_mode: stable_hash</code> 后，同一敏感值在多轮会话中固定映射到同一带盐哈希代号，不再击穿前缀缓存。</p>
           </div>
           <div class="feature-card">
-            <h3><span class="dot"></span>Agent / MCP 工具零 400</h3>
+            <h3><span class="dot"></span>保留工具参数结构</h3>
             <p>仅遍历协议定义的 <code>description</code> 字段（绝不触碰 <code>enum</code>/<code>const</code>/<code>default</code>/<code>examples</code>），自动掩盖本机 <code>~/.hermes/profiles/&lt;name&gt;</code> 路径，仅豁免已注册精确工具名。</p>
           </div>
           <div class="feature-card">
@@ -1129,7 +1111,7 @@
       <div class="container">
         <div class="section-head">
           <div class="section-kicker">03 // THREE-MINUTE QUICK START</div>
-          <h2 data-i18n="start_title">三分钟跑通本地或 Docker 部署</h2>
+          <h2 data-i18n="start_title">本地与 Docker 部署</h2>
           <p data-i18n="start_desc">内置 <code>config.zh-enterprise.example.yaml</code> 中文企业模板，默认已开启全部 18 类实体、仅密钥不可逆与工具说明脱敏。</p>
         </div>
 
@@ -1275,6 +1257,7 @@
           "docker run --rm -p 127.0.0.1:3000:3000 \\",
           "  -v \"$(pwd)/config.yaml:/pasteguard/config.yaml:ro\" \\",
           "  -v \"$(pwd)/data:/pasteguard/data\" \\",
+          "  -e PASTEGUARD_POLICY_FILE=/pasteguard/data/config.yaml.privacy-policy \\",
           "  -e PASTEGUARD_POLICY_TOKEN=\"replace-with-strong-random-token\" \\",
           "  pasteguard-zh:latest"
         ].join("\n"),
@@ -1308,10 +1291,11 @@
         nav_start: "Quick Start",
         nav_credits: "Credits",
         hero_eyebrow: "35MB ONNX · ZERO PYTORCH · 6–15ms CPU · CHINESE ENTERPRISE EDITION",
-        hero_title: "Pragmatic AI Privacy Proxy for Chinese Factories & Enterprises",
-        hero_sub: "Drop-in proxy for OpenAI, Anthropic, Codex & MCP Agents. Masks customers, BOM costs, tax IDs & credentials before cloud egress, auto-restores in streaming replies, and keeps only secrets permanently irreversible.",
-        cta_start: "3-Minute Quick Start",
-        cta_demo: "Try Interactive Demo",
+        proof:"Sample quote · Cloud view",bal:"Balanced",strict:"Strict",part:"Part",cost:"Cost",price:"Price",margin:"Margin",note:"Preview only. One-time approval requires an administrator and covers one specific public price request.",
+        hero_title: "What can AI see in a quote?",
+        hero_sub: "Mask detected costs, customer codes and secrets locally. Use strict mode to protect prices and margins too.",
+        cta_start: "Setup",
+        cta_demo: "Compare modes",
         cta_repo: "View on GitHub",
         m1: "AstrLink int8 ONNX (Zero PyTorch)",
         m2: "Fast CPU bilingual inference",
@@ -1456,6 +1440,15 @@
         });
       });
 
+      const modes = document.querySelectorAll('.switcher button');
+      const toggle = document.getElementById('strictToggle');
+      function syncPreview(){
+        modes.forEach((btn,i)=>btn.setAttribute('aria-pressed',String(Boolean(i)===toggle.checked)));
+        document.getElementById('price').textContent=toggle.checked?'[[STRICT_PRICE]]':'¥ 89.00';
+        document.getElementById('margin').textContent=toggle.checked?'[[STRICT_PROFIT]]':'25%';
+      }
+      modes.forEach((btn,i)=>btn.onclick=()=>{toggle.checked=Boolean(i);toggle.dispatchEvent(new Event('change'));});
+      toggle.addEventListener('change',syncPreview);syncPreview();
       renderDemo();
       renderCode();
     })();
