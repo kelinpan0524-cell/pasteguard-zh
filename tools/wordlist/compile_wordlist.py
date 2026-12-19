@@ -14,7 +14,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-ALL_SCAN_ROLES = ["user", "tool", "function", "assistant", "system", "developer"]
+ALL_SCAN_ROLES = ["user", "tool", "function", "mcp", "assistant", "system", "developer"]
 DEFAULT_GENERIC_ALLOWLIST: list[dict[str, Any]] = [
     {"pattern": r"SKU-[A-Za-z0-9_-]{3,}", "regex": True},
     {"pattern": r"\bPART-[A-Za-z0-9_-]{3,}\b", "regex": True},
@@ -217,10 +217,18 @@ def build_allowlist_entries(wordlist: dict[str, Any]) -> list[dict[str, Any]]:
     return result
 
 
+_PY_ONLY_REGEX_RE = re.compile(
+    r"(?<!\\)(?:\\[AZz]|\(\?(?:[aiLmsux]+(?:-[imsx]+)?(?::|\))|-[imsx]+(?::|\))|P[<=]|#|\())"
+)
+
+
 def validate_regex_entries(entries: list[dict[str, Any]]) -> None:
     for item in entries:
         if item.get("regex"):
-            compiled = re.compile(str(item["pattern"]))
+            pat = str(item["pattern"])
+            if _PY_ONLY_REGEX_RE.search(pat):
+                raise ValueError("Regex uses Python-only syntax not compatible with JavaScript RegExp.")
+            compiled = re.compile(pat)
             if compiled.search("") is not None:
                 raise ValueError("Regex pattern must not match the empty string.")
 
@@ -386,8 +394,10 @@ def write_new_config(
     cfg, stats = build_config_dict(merged, **cfg_kwargs)
     payload = render_yaml(cfg).encode("utf-8")
     out = Path(output_path)
+    created_dir = not out.parent.exists()
     out.parent.mkdir(parents=True, exist_ok=True)
-    os.chmod(out.parent, 0o700)
+    if created_dir:
+        os.chmod(out.parent, 0o700)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{out.name}.", suffix=".tmp", dir=str(out.parent))
     tmp_path = Path(tmp_name)
     try:
@@ -417,7 +427,13 @@ def sync_existing_config(
     cfg_file = Path(config_path).expanduser()
     if not cfg_file.is_file():
         raise FileNotFoundError(f"Config file not found: {cfg_file.name}")
-    cfg_raw = yaml.safe_load(cfg_file.read_text(encoding="utf-8"))
+    original_bytes = cfg_file.read_bytes()
+    try:
+        cfg_raw = yaml.safe_load(original_bytes.decode("utf-8"))
+    except yaml.YAMLError as exc:
+        mark = getattr(exc, "problem_mark", None)
+        loc = f" (line {mark.line + 1}, column {mark.column + 1})" if mark is not None else ""
+        raise ValueError(f"Failed to parse existing config.yaml ({type(exc).__name__}){loc}; content redacted.") from None
     if not isinstance(cfg_raw, dict):
         raise ValueError("Existing config.yaml root must be a YAML mapping.")
 
@@ -434,26 +450,47 @@ def sync_existing_config(
     masking["allowlist"] = allowlist
 
     rendered = render_yaml(cfg_raw)
-    if not isinstance(yaml.safe_load(rendered), dict):
+    try:
+        reparsed = yaml.safe_load(rendered)
+    except yaml.YAMLError as exc:
+        raise ValueError(f"Re-rendered YAML failed validation ({type(exc).__name__}); original config preserved.") from None
+    if not isinstance(reparsed, dict):
         raise ValueError("Re-rendered YAML failed validation; original config preserved.")
 
     target = cfg_file.resolve()
     payload = rendered.encode("utf-8")
     sfd, stage_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".stage.tmp", dir=str(target.parent))
     stage_tmp = Path(stage_name)
+    bfd, backup_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".bak", dir=str(target.parent))
+    backup_path = Path(backup_name)
+    keep_backup = False
     try:
         try:
             _write_all(sfd, payload)
         finally:
             os.close(sfd)
+        try:
+            _write_all(bfd, original_bytes)
+        finally:
+            os.close(bfd)
         os.chmod(target, file_mode)
         tfd = os.open(str(target), os.O_WRONLY, file_mode)
         try:
             _write_all(tfd, payload, truncate=True)
+        except Exception as write_exc:
+            try:
+                os.lseek(tfd, 0, os.SEEK_SET)
+                _write_all(tfd, original_bytes, truncate=True)
+            except Exception:
+                keep_backup = True
+                raise OSError(f"In-place update and rollback failed; backup kept at {backup_path.name}") from write_exc
+            raise
         finally:
             os.close(tfd)
     finally:
         stage_tmp.unlink(missing_ok=True)
+        if not keep_backup:
+            backup_path.unlink(missing_ok=True)
     return summarize_counts(merged, denylist, allowlist)
 
 

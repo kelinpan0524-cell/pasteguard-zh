@@ -98,6 +98,7 @@ def test_compile_write_and_inode_preserving_sync(tmp_path: Path, capsys: pytest.
     assert stat.S_IMODE(cfg_path.stat().st_mode) == 0o600
     orig_inode = cfg_path.stat().st_ino
     assert "placeholder_instruction: true" in cfg_path.read_text(encoding="utf-8")
+    assert '\n    - "mcp"\n' in cfg_path.read_text(encoding="utf-8")
 
     pytest.importorskip("yaml")
     wl2 = tmp_path / "extra.json"
@@ -107,6 +108,71 @@ def test_compile_write_and_inode_preserving_sync(tmp_path: Path, capsys: pytest.
     assert "示例供应商乙有限公司" not in capsys.readouterr().out
     assert cfg_path.stat().st_ino == orig_inode
     assert "示例供应商乙有限公司" in cfg_path.read_text(encoding="utf-8")
+
+
+def test_compile_p1_regressions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    pytest.importorskip("yaml")
+    # 1) Reject Python-only regex syntax incompatible with JS RegExp.
+    with pytest.raises(ValueError, match="Python-only"):
+        cw.validate_regex_entries([{"pattern": r"(?i)DEMO-\d+", "regex": True}])
+    with pytest.raises(ValueError, match="Python-only"):
+        cw.validate_regex_entries([{"pattern": r"(?P<id>DEMO)", "regex": True}])
+
+    # 2) Redact private terms when existing config.yaml has broken YAML syntax.
+    wl = tmp_path / "wl.json"
+    wl.write_text(json.dumps({"extra_customers": ["示例甲"]}, ensure_ascii=False), encoding="utf-8")
+    bad_cfg = tmp_path / "bad.yaml"
+    bad_cfg.write_text("masking:\n  denylist: ['PRIVATE_MARKER_999\n", encoding="utf-8")
+    with pytest.raises(ValueError) as exc_info:
+        cw.sync_existing_config(bad_cfg, [wl])
+    assert "PRIVATE_MARKER_999" not in str(exc_info.value)
+
+    # 3) Do not chmod an already-existing shared directory.
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    shared.chmod(0o755)
+    cw.write_new_config([wl], shared / "cfg.yaml")
+    assert stat.S_IMODE(shared.stat().st_mode) == 0o755
+    iw.import_file(
+        _write_tmp_csv(tmp_path / "h.csv", "示例客户乙\n示例客户丙\n"),
+        shared / "out.json",
+        category="extra_customers",
+    )
+    assert stat.S_IMODE(shared.stat().st_mode) == 0o755
+    # Headerless multi-row import keeps row 0.
+    imported = json.loads((shared / "out.json").read_text(encoding="utf-8"))
+    assert imported["extra_customers"] == ["示例客户乙", "示例客户丙"]
+
+    # 4) Reject non-object existing wordlist JSON instead of wiping it.
+    arr_json = tmp_path / "arr.json"
+    arr_json.write_text('["KEEP_ME"]', encoding="utf-8")
+    with pytest.raises(ValueError, match="must be an object"):
+        iw.import_file(_write_tmp_csv(tmp_path / "c.csv", "客户名称\n示例新客户\n"), arr_json, category="extra_customers")
+    assert json.loads(arr_json.read_text(encoding="utf-8")) == ["KEEP_ME"]
+
+    # 5) Roll back in-place sync if disk fills during write.
+    cfg = shared / "cfg.yaml"
+    orig_bytes = cfg.read_bytes()
+    orig_inode = cfg.stat().st_ino
+    real_write_all = cw._write_all
+    calls = {"count": 0}
+
+    def flaky_write(fd: int, payload: bytes, *, truncate: bool = False) -> None:
+        calls["count"] += 1
+        if calls["count"] == 3:
+            raise OSError("No space left on device")
+        real_write_all(fd, payload, truncate=truncate)
+
+    monkeypatch.setattr(cw, "_write_all", flaky_write)
+    with pytest.raises(OSError, match="No space"):
+        cw.sync_existing_config(cfg, [wl])
+    assert cfg.read_bytes() == orig_bytes
+    assert cfg.stat().st_ino == orig_inode
+
+
+def _write_tmp_csv(path: Path, text: str) -> Path:
+    path.write_text(text, encoding="utf-8")
+    return path
 
 
 def test_import_csv_gb18030_xlsx_and_guards(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -136,7 +202,10 @@ def test_import_csv_gb18030_xlsx_and_guards(tmp_path: Path, capsys: pytest.Captu
         iw.import_file(xxe_xlsx, out_json, category="extra_suppliers")
 
 
-def test_verify_loopback_pass_leak_and_non_loopback_guard() -> None:
+def test_verify_loopback_pass_leak_and_non_loopback_guard(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
+    monkeypatch.setenv("http_proxy", "http://127.0.0.1:1")
+    assert not any(isinstance(h, vl.urllib.request.ProxyHandler) for h in vl._OPENER.handlers)
     with pytest.raises(ValueError, match="non-loopback"):
         vl.validate_loopback_url("http://example.com:3100")
 

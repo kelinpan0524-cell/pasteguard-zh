@@ -169,17 +169,14 @@ def _read_tabular_rows(path: Path) -> list[list[str]]:
 
 
 def _find_col(headers: list[str], hints: tuple[str, ...]) -> int | None:
-    norm = ["".join(h.strip().lower().split()) for h in headers]
-    for hint in hints:
-        hl = hint.lower()
-        for idx, h in enumerate(norm):
-            if h == hl:
-                return idx
-    for hint in hints:
-        hl = hint.lower()
-        for idx, h in enumerate(norm):
-            if hl in h:
-                return idx
+    hint_set = {h.lower() for h in hints}
+    for idx, raw in enumerate(headers):
+        # Strip spaces and optional parenthetical notes like "(必填)" before exact matching
+        # so real company/customer names containing "客户" or "供应商" are never misread as headers.
+        cleaned = re.sub(r"[（(][^）)]*[）)]", "", raw).strip().lower()
+        cleaned = "".join(cleaned.split())
+        if cleaned in hint_set:
+            return idx
     return None
 
 
@@ -197,8 +194,10 @@ def _empty_doc() -> dict[str, Any]:
 
 
 def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
+    created_dir = not path.parent.exists()
     path.parent.mkdir(parents=True, exist_ok=True)
-    os.chmod(path.parent, 0o700)
+    if created_dir:
+        os.chmod(path.parent, 0o700)
     payload = (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
     tmp_path = Path(tmp_name)
@@ -234,21 +233,22 @@ def import_file(
 
     headers = rows[0]
     name_col = _find_col(headers, _NAME_HINTS[category])
-    data_rows = rows[1:]
     if name_col is None:
+        # No header matched: treat row 0 as data so real terms are never dropped.
         name_col = 0
-        # If first cell doesn't look like a header label, keep it as data.
-        term0, _ = clean_term(headers[0] if headers else "")
-        if term0 and len(rows) == 1:
-            data_rows = rows
-    alias_col = _find_col(headers, _ALIAS_HINTS) if category != "keep" else None
+        data_rows = rows
+        alias_col = None
+    else:
+        data_rows = rows[1:]
+        alias_col = _find_col(headers, _ALIAS_HINTS) if category != "keep" else None
 
     out = Path(output_path)
     doc = _empty_doc()
     if out.is_file():
         loaded = json.loads(out.read_text(encoding="utf-8"))
-        if isinstance(loaded, dict):
-            doc.update(loaded)
+        if not isinstance(loaded, dict):
+            raise ValueError("Existing wordlist JSON root must be an object.")
+        doc.update(loaded)
     bucket = doc.setdefault(category, [])
     seen = {t for t in bucket if isinstance(t, str)}
     aliases = doc.setdefault("aliases", {})
