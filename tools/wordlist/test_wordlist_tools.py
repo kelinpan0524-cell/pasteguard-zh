@@ -112,11 +112,29 @@ def test_compile_write_and_inode_preserving_sync(tmp_path: Path, capsys: pytest.
 
 def test_compile_p1_regressions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     pytest.importorskip("yaml")
-    # 1) Reject Python-only regex syntax incompatible with JS RegExp.
-    with pytest.raises(ValueError, match="Python-only"):
-        cw.validate_regex_entries([{"pattern": r"(?i)DEMO-\d+", "regex": True}])
-    with pytest.raises(ValueError, match="Python-only"):
-        cw.validate_regex_entries([{"pattern": r"(?P<id>DEMO)", "regex": True}])
+    # 1) Reject Python-only regex syntax incompatible with JS RegExp (with JS runtime and pure-Python fallback).
+    bad_patterns = [r"(?i)DEMO-\d+", r"(?P<id>DEMO)", r"DEMO-\d++", r"(?>DEMO|TEST)-\d+", r"a{1,3}+"]
+    for pat in bad_patterns:
+        with pytest.raises(ValueError, match="JavaScript RegExp") as exc_pat:
+            cw.validate_regex_entries([{"pattern": pat, "regex": True}])
+        assert pat not in str(exc_pat.value)
+    # Valid JS regexes including escaped literal '+' followed by '+' and char class '++' stay allowed.
+    cw.validate_regex_entries([
+        {"pattern": r"foo\++", "regex": True},
+        {"pattern": r"[a++]+", "regex": True},
+        {"pattern": r"(?<![A-Za-z0-9])SYNACME(?![A-Za-z0-9])", "regex": True},
+    ])
+    # Pure-Python fallback (without bun/node on PATH) still rejects possessive & atomic groups.
+    with monkeypatch.context() as mp:
+        mp.setattr(cw.shutil, "which", lambda _name: None)
+        for pat in bad_patterns:
+            with pytest.raises(ValueError, match="Python-only"):
+                cw.validate_regex_entries([{"pattern": pat, "regex": True}])
+    # Direct JS engine check (when bun/node is installed) rejects possessive & atomic groups too.
+    if cw.shutil.which("bun") or cw.shutil.which("node"):
+        for pat in (r"DEMO-\d++", r"(?>DEMO|TEST)-\d+"):
+            with pytest.raises(ValueError, match="JavaScript RegExp"):
+                cw._validate_js_regexes([pat])
 
     # 2) Redact private terms when existing config.yaml has broken YAML syntax.
     wl = tmp_path / "wl.json"
@@ -142,6 +160,24 @@ def test_compile_p1_regressions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
     # Headerless multi-row import keeps row 0.
     imported = json.loads((shared / "out.json").read_text(encoding="utf-8"))
     assert imported["extra_customers"] == ["示例客户乙", "示例客户丙"]
+
+    # 3b) Multi-word English headers (ID,Customer Name,Alias) & specific-before-generic priority & --no-header.
+    en_csv = _write_tmp_csv(
+        tmp_path / "en_customers.csv",
+        "ID,Name,Customer Name,Alias\n1,Ignored Row,示例英文客户甲,AlphaCo\n2,Ignored Row 2,示例英文客户乙,BetaCo\n",
+    )
+    en_out = tmp_path / "en_out.json"
+    en_res = iw.import_file(en_csv, en_out, category="extra_customers")
+    assert en_res["added"] == 2 and en_res["aliases_added"] == 2
+    en_doc = json.loads(en_out.read_text(encoding="utf-8"))
+    assert en_doc["extra_customers"] == ["示例英文客户甲", "示例英文客户乙"]
+    assert en_doc["aliases"] == {"示例英文客户甲": ["AlphaCo"], "示例英文客户乙": ["BetaCo"]}
+    assert "ID" not in en_doc["extra_customers"]
+
+    no_hdr_csv = _write_tmp_csv(tmp_path / "no_hdr.csv", "Customer Name\n示例无表头客户\n")
+    no_hdr_out = tmp_path / "no_hdr.json"
+    iw.main(["--input", str(no_hdr_csv), "--output", str(no_hdr_out), "--category", "extra_customers", "--no-header"])
+    assert json.loads(no_hdr_out.read_text(encoding="utf-8"))["extra_customers"] == ["Customer Name", "示例无表头客户"]
 
     # 4) Reject non-object existing wordlist JSON instead of wiping it.
     arr_json = tmp_path / "arr.json"

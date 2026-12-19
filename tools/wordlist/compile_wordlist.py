@@ -10,6 +10,8 @@ import argparse
 import json
 import os
 import re
+import shutil
+import subprocess
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -217,20 +219,82 @@ def build_allowlist_entries(wordlist: dict[str, Any]) -> list[dict[str, Any]]:
     return result
 
 
-_PY_ONLY_REGEX_RE = re.compile(
-    r"(?<!\\)(?:\\[AZz]|\(\?(?:[aiLmsux]+(?:-[imsx]+)?(?::|\))|-[imsx]+(?::|\))|P[<=]|#|\())"
+_JS_REGEX_CHECK_SCRIPT = (
+    "const fs=require('fs');"
+    "const pats=JSON.parse(fs.readFileSync(0,'utf8'));"
+    "for(const p of pats){const r=new RegExp(p,'g');if(r.test(''))process.exit(2);}"
 )
 
 
+def _has_python_only_regex_syntax(pat: str) -> bool:
+    """Detect Python-only regex syntax (atomic groups, possessive quantifiers, inline flags, etc.)."""
+    in_class = False
+    i = 0
+    n = len(pat)
+    while i < n:
+        ch = pat[i]
+        if ch == "\\":
+            if not in_class and i + 1 < n and pat[i + 1] in ("A", "Z", "z"):
+                return True
+            i += 2
+            continue
+        if in_class:
+            if ch == "]":
+                in_class = False
+            i += 1
+            continue
+        if ch == "[":
+            in_class = True
+            i += 1
+            if i < n and pat[i] == "^":
+                i += 1
+            if i < n and pat[i] == "]":
+                i += 1
+            continue
+        if ch == "(" and i + 1 < n and pat[i + 1] == "?":
+            rest = pat[i + 2 :]
+            if rest.startswith((">", "P<", "P=", "#", "(")):
+                return True
+            if re.match(r"^(?:[aiLmsux]+(?:-[imsx]+)?|-[imsx]+)[:)]", rest):
+                return True
+        if ch in ("*", "+", "?", "}") and i + 1 < n and pat[i + 1] == "+":
+            return True
+        i += 1
+    return False
+
+
+def _validate_js_regexes(patterns: list[str]) -> None:
+    if not patterns:
+        return
+    runtime = shutil.which("bun") or shutil.which("node")
+    if not runtime:
+        return
+    proc = subprocess.run(
+        [runtime, "-e", _JS_REGEX_CHECK_SCRIPT],
+        input=json.dumps(patterns, ensure_ascii=False),
+        text=True,
+        capture_output=True,
+        timeout=15,
+        check=False,
+    )
+    if proc.returncode == 2:
+        raise ValueError("Regex pattern must not match the empty string.")
+    if proc.returncode != 0:
+        raise ValueError("Regex pattern is not compatible with JavaScript RegExp.")
+
+
 def validate_regex_entries(entries: list[dict[str, Any]]) -> None:
+    regex_patterns: list[str] = []
     for item in entries:
         if item.get("regex"):
             pat = str(item["pattern"])
-            if _PY_ONLY_REGEX_RE.search(pat):
+            if _has_python_only_regex_syntax(pat):
                 raise ValueError("Regex uses Python-only syntax not compatible with JavaScript RegExp.")
             compiled = re.compile(pat)
             if compiled.search("") is not None:
                 raise ValueError("Regex pattern must not match the empty string.")
+            regex_patterns.append(pat)
+    _validate_js_regexes(regex_patterns)
 
 
 def summarize_counts(wordlist: dict[str, Any], denylist: list[dict[str, Any]], allowlist: list[dict[str, Any]]) -> dict[str, int]:

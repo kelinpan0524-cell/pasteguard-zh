@@ -44,14 +44,34 @@ _COL_REF_RE = re.compile(r"^([A-Z]+)")
 _XML_UNSAFE_RE = re.compile(br"<!(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
 
 _NAME_HINTS: dict[str, tuple[str, ...]] = {
-    "extra_suppliers": ("供应商全称", "供应商名称", "供应商名", "供应商", "厂商名称", "供方名称", "公司全称", "公司名称", "名称", "supplier"),
-    "extra_customers": ("客户全称", "客户名称", "标准客户", "客户名", "客户", "公司全称", "公司名称", "名称", "customer"),
-    "extra_orgs": ("组织全称", "公司全称", "公司名称", "企业名称", "机构名称", "名称", "org"),
-    "extra_stores": ("店铺名称", "店铺名", "店铺", "品牌名称", "品牌", "store"),
-    "extra_people": ("员工姓名", "人员姓名", "姓名", "联系人", "name", "person"),
-    "keep": ("白名单", "词条", "保留", "名称", "keep", "term"),
+    "extra_suppliers": (
+        "供应商全称", "供应商名称", "供应商名", "供应商", "厂商名称", "供方名称",
+        "suppliername", "vendorname", "supplier", "vendor",
+        "公司全称", "公司名称", "companyname", "company", "名称", "name",
+    ),
+    "extra_customers": (
+        "客户全称", "客户名称", "标准客户", "客户名", "客户",
+        "customername", "clientname", "customer", "client",
+        "公司全称", "公司名称", "companyname", "company", "名称", "name",
+    ),
+    "extra_orgs": (
+        "组织全称", "组织名称", "机构名称", "企业名称", "公司全称", "公司名称",
+        "organizationname", "orgname", "companyname", "organization", "org", "company", "名称", "name",
+    ),
+    "extra_stores": (
+        "店铺全称", "店铺名称", "店铺名", "店铺", "品牌名称", "品牌名", "品牌",
+        "storename", "shopname", "brandname", "store", "shop", "brand", "名称", "name",
+    ),
+    "extra_people": (
+        "员工姓名", "人员姓名", "联系人姓名", "姓名", "联系人",
+        "employeename", "personname", "contactname", "fullname", "person", "employee", "contact", "name",
+    ),
+    "keep": (
+        "防误杀白名单", "白名单", "保留词", "词条", "保留",
+        "allowlist", "whitelist", "keep", "term", "名称", "name",
+    ),
 }
-_ALIAS_HINTS = ("简称", "别名", "代号", "缩写", "alias", "short")
+_ALIAS_HINTS = ("简称", "别名", "代号", "缩写", "shortname", "aliases", "alias", "short", "nickname")
 
 
 def clean_term(raw: Any) -> tuple[str | None, str | None]:
@@ -169,14 +189,18 @@ def _read_tabular_rows(path: Path) -> list[list[str]]:
 
 
 def _find_col(headers: list[str], hints: tuple[str, ...]) -> int | None:
-    hint_set = {h.lower() for h in hints}
-    for idx, raw in enumerate(headers):
-        # Strip spaces and optional parenthetical notes like "(必填)" before exact matching
-        # so real company/customer names containing "客户" or "供应商" are never misread as headers.
-        cleaned = re.sub(r"[（(][^）)]*[）)]", "", raw).strip().lower()
-        cleaned = "".join(cleaned.split())
-        if cleaned in hint_set:
-            return idx
+    # Strip parenthetical notes and whitespace/separators, then match hints in priority order
+    # so category-specific headers (e.g. "Customer Name") beat generic ones (e.g. "Name")
+    # and real company names containing "客户" are never misread as headers.
+    norm = [
+        re.sub(r"[\s_-]+", "", re.sub(r"[（(][^）)]*[）)]", "", raw)).lower()
+        for raw in headers
+    ]
+    for hint in hints:
+        hl = hint.lower()
+        for idx, col in enumerate(norm):
+            if col == hl:
+                return idx
     return None
 
 
@@ -224,6 +248,7 @@ def import_file(
     output_path: str | Path,
     *,
     category: str,
+    no_header: bool = False,
 ) -> dict[str, Any]:
     if category not in WORDLIST_CATEGORIES:
         raise ValueError(f"Invalid category; expected one of: {', '.join(WORDLIST_CATEGORIES)}")
@@ -232,9 +257,9 @@ def import_file(
         raise ValueError("Input table is empty.")
 
     headers = rows[0]
-    name_col = _find_col(headers, _NAME_HINTS[category])
+    name_col = None if no_header else _find_col(headers, _NAME_HINTS[category])
     if name_col is None:
-        # No header matched: treat row 0 as data so real terms are never dropped.
+        # Headerless mode or no header matched: treat row 0 as data so real terms are never dropped.
         name_col = 0
         data_rows = rows
         alias_col = None
@@ -296,8 +321,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--input", required=True, help="Source .xlsx, .xlsm, .csv, or .tsv file.")
     parser.add_argument("--output", required=True, help="Target wordlist JSON path outside git repo (mode 0600).")
     parser.add_argument("--category", required=True, choices=WORDLIST_CATEGORIES)
+    parser.add_argument("--no-header", action="store_true", help="Treat the first row as data in column 1.")
     args = parser.parse_args(argv)
-    print(json.dumps(import_file(args.input, args.output, category=args.category), ensure_ascii=False))
+    print(json.dumps(import_file(args.input, args.output, category=args.category, no_header=args.no_header), ensure_ascii=False))
     return 0
 
 

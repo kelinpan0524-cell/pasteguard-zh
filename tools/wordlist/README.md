@@ -17,7 +17,7 @@ python3 tools/wordlist/import_wordlist.py \
   --category extra_suppliers
 ```
 
-支持的 `--category`：`extra_suppliers`、`extra_customers`、`extra_orgs`、`extra_stores`、`extra_people`、`keep`。
+支持的 `--category`：`extra_suppliers`、`extra_customers`、`extra_orgs`、`extra_stores`、`extra_people`、`keep`。导入无表头单列文件时可显式加 `--no-header`（未识别到表头时默认也会保留首行）。
 
 ## 2. 编译或原地刷新 `config.yaml`（`compile_wordlist.py`）
 
