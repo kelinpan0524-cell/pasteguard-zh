@@ -124,10 +124,29 @@ export function isAllowedNonRestorableType(entityType: string): boolean {
   return ALLOWED_NON_RESTORABLE_TYPES.has(entityType);
 }
 
+const KNOWN_SCAN_ROLES = ["user", "tool", "function", "mcp", "system", "developer", "assistant"];
+const DEFAULT_SCAN_ROLES = ["user", "tool", "function", "mcp"];
+const optionalScanRolesField = z
+  .array(
+    z.string().refine((role) => KNOWN_SCAN_ROLES.includes(role), {
+      message: `Unknown scan role (allowed: ${KNOWN_SCAN_ROLES.join(", ")})`,
+    }),
+  )
+  .optional();
+const scanRolesField = z
+  .array(
+    z.string().refine((role) => KNOWN_SCAN_ROLES.includes(role), {
+      message: `Unknown scan role (allowed: ${KNOWN_SCAN_ROLES.join(", ")})`,
+    }),
+  )
+  .default([...DEFAULT_SCAN_ROLES])
+  .transform((roles) => (roles.length > 0 ? roles : [...DEFAULT_SCAN_ROLES]));
+
 const MaskingSchema = z.object({
   show_markers: z.boolean().default(false),
   marker_text: z.string().default("[protected]"),
   placeholder_mode: z.enum(["sequential", "stable_hash"]).optional(),
+  placeholder_instruction: z.boolean().optional(),
   non_restorable_types: z
     .array(z.string())
     .refine((types) => types.every((t) => ALLOWED_NON_RESTORABLE_TYPES.has(t)), {
@@ -141,6 +160,8 @@ const MaskingSchema = z.object({
     .default([])
     .transform((arr) => [...DEFAULT_ALLOWLIST, ...arr]),
   denylist: z.array(DenylistPatternSchema).default([]),
+  // Roles the denylist applies to. Unset or empty keeps the default: follow pii_detection.scan_roles.
+  denylist_scan_roles: optionalScanRolesField,
 });
 
 const PhoneRegionSchema = z
@@ -160,17 +181,6 @@ const PhoneRegionsSchema = z
   })
   .pipe(z.array(PhoneRegionSchema))
   .default([]);
-
-const KNOWN_SCAN_ROLES = ["user", "tool", "function", "mcp", "system", "developer", "assistant"];
-const DEFAULT_SCAN_ROLES = ["user", "tool", "function", "mcp"];
-const scanRolesField = z
-  .array(
-    z.string().refine((role) => KNOWN_SCAN_ROLES.includes(role), {
-      message: `Unknown scan role (allowed: ${KNOWN_SCAN_ROLES.join(", ")})`,
-    }),
-  )
-  .default([...DEFAULT_SCAN_ROLES])
-  .transform((roles) => (roles.length > 0 ? roles : [...DEFAULT_SCAN_ROLES]));
 
 const PIIDetectionSchema = z.object({
   enabled: z.boolean().default(true),

@@ -12,11 +12,13 @@ import { formatMaskedRequestForLog } from "../logging/log-content";
 import { logRequest } from "../logging/logger";
 import { hasMaskedValues, type PlaceholderContext } from "../masking/context";
 import {
+  appendResponsesInstructions,
   type ResponsesRequest,
   type ResponsesResponse,
   remaskResponsesKnownValues,
   responsesExtractor,
 } from "../masking/extractors/responses";
+import { addPlaceholderInstruction } from "../masking/placeholder-instruction";
 import { restoreResponse } from "../masking/restorer";
 import type { PIIDetectResult } from "../pii/request";
 import {
@@ -135,10 +137,15 @@ async function handleResponsesRequest(c: Context, request: ResponsesRequest) {
     );
   }
 
-  let upstreamRequest = remaskResponsesKnownValues(
-    privacy.request,
-    secretsResult.maskingContext,
-    privacy.piiMaskingContext,
+  let upstreamRequest = addPlaceholderInstruction(
+    remaskResponsesKnownValues(
+      privacy.request,
+      secretsResult.maskingContext,
+      privacy.piiMaskingContext,
+    ),
+    appendResponsesInstructions,
+    config.masking,
+    { piiContext: privacy.piiMaskingContext, secretsContext: secretsResult.maskingContext },
   );
   if (hasSensitiveData && request.store === undefined) {
     upstreamRequest = { ...upstreamRequest, store: false };

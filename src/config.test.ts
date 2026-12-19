@@ -867,4 +867,40 @@ conversation_persistence:
     expect(resolveServerIdleTimeout(0)).toBe(0);
     expect(resolveServerIdleTimeout(-10)).toBe(0);
   });
+
+  test("parses placeholder_instruction and denylist_scan_roles and rejects unknown roles", () => {
+    const validPath = writeConfig(`
+mode: mask
+providers:
+  openai: {}
+  anthropic: {}
+masking:
+  placeholder_instruction: true
+  denylist_scan_roles:
+    - user
+    - system
+pii_detection:
+  detector_url: http://localhost:5002
+`);
+    const invalidPath = writeConfig(`
+mode: mask
+providers:
+  openai: {}
+  anthropic: {}
+masking:
+  denylist_scan_roles:
+    - unknown_role
+pii_detection:
+  detector_url: http://localhost:5002
+`);
+    try {
+      const config = loadConfig(validPath);
+      expect(config.masking.placeholder_instruction).toBe(true);
+      expect(config.masking.denylist_scan_roles).toEqual(["user", "system"]);
+      expect(() => loadConfig(invalidPath)).toThrow("Invalid configuration");
+    } finally {
+      cleanupConfig(validPath);
+      cleanupConfig(invalidPath);
+    }
+  });
 });

@@ -24,7 +24,15 @@ providers:
 masking:
   show_markers: false
   # 稳定哈希代号（参考 Magpie）：同一实体整场对话保持同一代号，保住云端 Prompt Caching
+  # 重要：生产环境务必通过环境变量 PASTEGUARD_HASH_SALT 传入固定随机盐值（如 32 字节 hex）；
+  # 未设置时每次进程重启都会生成随机盐，导致历史会话中的占位符整套变化、无法再还原！
   placeholder_mode: stable_hash
+  # 可选：当请求中含可逆占位符 [[TYPE_ID]] 时，自动追加一段简短系统提示，要求模型原样保留代号
+  # （不要缩写、改写或只写序号），提高流式/JSON 回复的自动还原率。默认关闭以避免意外影响固定提示词缓存。
+  # placeholder_instruction: true
+  # 可选：单独指定 denylist 黑名单词表生效的角色（不填时跟随 pii_detection.scan_roles）。
+  # 例如只让便宜的词表规则额外扫描 system/developer，而不对 system 跑慢速识别模型。
+  # denylist_scan_roles: [user, tool, function, assistant, system, developer]
   # 产品红线：仅密钥类永不还原（API Key/密码/私钥/连接串/COMMON_SECRET，替换为 [REDACTED_<TYPE>] 且永不写入还原映射）；
   # 其余所有敏感项（客户/供应商/公司/店铺/人名/电话/地址/证件/税号/银行卡/成本/底价/薪资/词表项等）发往云端前 100% 遮蔽，回包自动还原给有权限本人。
   # non_restorable_types 仅允许填写密钥实体类型（COMMON_SECRET 或 SecretEntityTypes），配置非密钥类型会在启动校验阶段被拒绝。

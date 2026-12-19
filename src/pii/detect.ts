@@ -463,6 +463,13 @@ export class PIIDetector {
 
     const piiConfig = config.pii_detection;
     const scanRoles = new Set(piiConfig.scan_roles);
+    // The denylist is a literal/regex pass and far cheaper than the detector, so it can
+    // cover roles the detector skips. Unset or empty follows pii_detection.scan_roles.
+    const denylistRoles = new Set(
+      config.masking.denylist_scan_roles?.length
+        ? config.masking.denylist_scan_roles
+        : piiConfig.scan_roles,
+    );
     const allowlist = config.masking.allowlist;
     const denylist = config.masking.denylist;
 
@@ -516,22 +523,33 @@ export class PIIDetector {
         continue;
       }
 
-      if (!span.role || !scanRoles.has(span.role)) {
+      const inScanRoles = Boolean(span.role && scanRoles.has(span.role));
+      const inDenylistRoles = Boolean(span.role && denylistRoles.has(span.role));
+
+      if (!inScanRoles) {
         const key = spanKeys[i];
         const strictEntities = key
           ? (detectedByKey.get(key) ?? []).filter(isStrictCommercialEntity)
           : [];
-        spanEntities.push(
-          subtractPlaceholderOverlaps(span.text, strictEntities, knownPlaceholders),
+        const nonScannedStrict = subtractPlaceholderOverlaps(
+          span.text,
+          strictEntities,
+          knownPlaceholders,
         );
+        const denylistedEntities = inDenylistRoles
+          ? findDenylistedEntities(span.text, denylist, knownPlaceholders, allowlist)
+          : [];
+        spanEntities.push(mergeDenylistEntities(nonScannedStrict, denylistedEntities));
         continue;
       }
 
       const profilePathEntities = findLocalProfilePathEntities(span.text, knownPlaceholders);
-      const denylistedEntities = subtractProtectedSpans(
-        findDenylistedEntities(span.text, denylist, knownPlaceholders, allowlist),
-        profilePathEntities,
-      );
+      const denylistedEntities = inDenylistRoles
+        ? subtractProtectedSpans(
+            findDenylistedEntities(span.text, denylist, knownPlaceholders, allowlist),
+            profilePathEntities,
+          )
+        : [];
       const spanKey = spanKeys[i];
       const rawDetected = spanKey ? (detectedByKey.get(spanKey) ?? []) : [];
       const detectedEntities = cloneEntities(rawDetected);

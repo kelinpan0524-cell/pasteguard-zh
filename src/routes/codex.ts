@@ -8,11 +8,13 @@ import { formatMaskedRequestForLog } from "../logging/log-content";
 import { logRequest } from "../logging/logger";
 import type { PlaceholderContext } from "../masking/context";
 import {
+  appendResponsesInstructions,
   type ResponsesRequest as CodexResponsesRequest,
   type ResponsesResponse as CodexResponsesResponse,
   remaskResponsesKnownValues,
   responsesExtractor,
 } from "../masking/extractors/responses";
+import { addPlaceholderInstruction } from "../masking/placeholder-instruction";
 import { restoreResponse } from "../masking/restorer";
 import type { PIIDetectResult } from "../pii/request";
 import {
@@ -99,10 +101,15 @@ codexRoutes.post(
       return respondRouteModeBlocked(c, request, piiResult, secretsResult, startTime);
     }
 
-    const upstreamRequest = remaskResponsesKnownValues(
-      privacy.request,
-      secretsResult.maskingContext,
-      privacy.piiMaskingContext,
+    const upstreamRequest = addPlaceholderInstruction(
+      remaskResponsesKnownValues(
+        privacy.request,
+        secretsResult.maskingContext,
+        privacy.piiMaskingContext,
+      ),
+      appendResponsesInstructions,
+      config.masking,
+      { piiContext: privacy.piiMaskingContext, secretsContext: secretsResult.maskingContext },
     );
 
     return sendToCodex(c, request, {

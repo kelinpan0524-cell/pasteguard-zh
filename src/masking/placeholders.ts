@@ -17,6 +17,10 @@ export const SECRET_PLACEHOLDER_FORMAT = "[[{N}]]";
 
 let processHashSalt: Buffer | null = null;
 
+export function isHashSaltConfigured(): boolean {
+  return Boolean((process.env.PASTEGUARD_HASH_SALT || "").trim());
+}
+
 function getHashSalt(): Buffer {
   if (processHashSalt) return processHashSalt;
   const envSalt = (process.env.PASTEGUARD_HASH_SALT || "").trim();
