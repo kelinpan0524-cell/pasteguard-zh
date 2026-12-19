@@ -54,7 +54,9 @@ const syntheticName = "Alice Example";
 const piiPrompt = `Hello from ${syntheticName}`;
 const piiHit: PIIDetectionResult = {
   hasPII: true,
-  spanEntities: [[{ entity_type: "PERSON", start: 11, end: 11 + syntheticName.length, score: 0.99 }]],
+  spanEntities: [
+    [{ entity_type: "PERSON", start: 11, end: 11 + syntheticName.length, score: 0.99 }],
+  ],
   allEntities: [{ entity_type: "PERSON", start: 11, end: 11 + syntheticName.length, score: 0.99 }],
   scanTimeMs: 1,
 };
@@ -117,19 +119,22 @@ const endpoints = [
 ] as const;
 
 describe("masking.placeholder_instruction", () => {
-  test.each(endpoints)("%s forwards the note with reversible masked content", async (path, body) => {
-    nextPIIResult = piiHit;
-    const forwarded = await forwardedBody(path, body(piiPrompt));
-    const systemText =
-      (forwarded.messages as Array<{ role: string; content: string }> | undefined)?.find(
-        (message) => message.role === "system",
-      )?.content ??
-      forwarded.system ??
-      forwarded.instructions;
+  test.each(endpoints)(
+    "%s forwards the note with reversible masked content",
+    async (path, body) => {
+      nextPIIResult = piiHit;
+      const forwarded = await forwardedBody(path, body(piiPrompt));
+      const systemText =
+        (forwarded.messages as Array<{ role: string; content: string }> | undefined)?.find(
+          (message) => message.role === "system",
+        )?.content ??
+        forwarded.system ??
+        forwarded.instructions;
 
-    expect(systemText).toBe(PLACEHOLDER_INSTRUCTION);
-    expect(JSON.stringify(forwarded)).not.toContain(syntheticName);
-  });
+      expect(systemText).toBe(PLACEHOLDER_INSTRUCTION);
+      expect(JSON.stringify(forwarded)).not.toContain(syntheticName);
+    },
+  );
 
   test.each(endpoints)("%s omits the note when nothing was masked", async (path, body) => {
     const forwarded = await forwardedBody(path, body("Hello"));

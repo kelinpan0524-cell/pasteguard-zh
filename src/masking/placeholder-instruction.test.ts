@@ -47,31 +47,36 @@ describe("addPlaceholderInstruction", () => {
 
   test("leaves requests unchanged when disabled, empty, or irreversible-only", () => {
     expect(
-      addPlaceholderInstruction("req", append, { ...enabled, placeholder_instruction: false }, {
-        piiContext,
-      }),
+      addPlaceholderInstruction(
+        "req",
+        append,
+        { ...enabled, placeholder_instruction: false },
+        {
+          piiContext,
+        },
+      ),
     ).toBe("req");
     expect(addPlaceholderInstruction("req", append, enabled, {})).toBe("req");
     expect(
       addPlaceholderInstruction("req", append, enabled, { piiContext: createPlaceholderContext() }),
     ).toBe("req");
     expect(
-      addPlaceholderInstruction("req", append, enabled, { secretsContext: irreversibleOnlyContext }),
+      addPlaceholderInstruction("req", append, enabled, {
+        secretsContext: irreversibleOnlyContext,
+      }),
     ).toBe("req");
   });
 });
 
 describe("system prompt append helpers", () => {
   test("appendOpenAISystemText handles missing, empty, string, and array leading messages", () => {
-    expect(
-      appendOpenAISystemText({ model: "m", messages: [] }, "note").messages,
-    ).toEqual([{ role: "system", content: "note" }]);
+    expect(appendOpenAISystemText({ model: "m", messages: [] }, "note").messages).toEqual([
+      { role: "system", content: "note" },
+    ]);
 
     expect(
-      appendOpenAISystemText(
-        { model: "m", messages: [{ role: "user", content: "hi" }] },
-        "note",
-      ).messages,
+      appendOpenAISystemText({ model: "m", messages: [{ role: "user", content: "hi" }] }, "note")
+        .messages,
     ).toEqual([
       { role: "system", content: "note" },
       { role: "user", content: "hi" },
@@ -108,10 +113,8 @@ describe("system prompt append helpers", () => {
       appendAnthropicSystemText({ model: "m", max_tokens: 1, messages: [] }, "note").system,
     ).toBe("note");
     expect(
-      appendAnthropicSystemText(
-        { model: "m", max_tokens: 1, system: "base", messages: [] },
-        "note",
-      ).system,
+      appendAnthropicSystemText({ model: "m", max_tokens: 1, system: "base", messages: [] }, "note")
+        .system,
     ).toBe("base\n\nnote");
     expect(
       appendAnthropicSystemText(

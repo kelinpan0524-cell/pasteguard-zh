@@ -36,7 +36,11 @@ export function formatMaskedRequestForLog<TRequest, TResponse>(
     extractor.extractTexts(request),
     logScanRoles({
       piiRoles: config.pii_detection.scan_roles,
-      piiActive: config.pii_detection.enabled || config.masking.denylist.length > 0,
+      piiActive: config.pii_detection.enabled,
+      denylistRoles: config.masking.denylist_scan_roles?.length
+        ? config.masking.denylist_scan_roles
+        : config.pii_detection.scan_roles,
+      denylistActive: config.masking.denylist.length > 0,
       secretRoles: config.secrets_detection.scan_roles,
       secretsActive: config.secrets_detection.enabled,
     }),
@@ -46,11 +50,14 @@ export function formatMaskedRequestForLog<TRequest, TResponse>(
 export function logScanRoles(opts: {
   piiRoles: readonly string[];
   piiActive: boolean;
+  denylistRoles?: readonly string[];
+  denylistActive?: boolean;
   secretRoles: readonly string[];
   secretsActive: boolean;
 }): string[] {
   const active: string[][] = [];
   if (opts.piiActive) active.push([...opts.piiRoles]);
+  if (opts.denylistActive) active.push([...(opts.denylistRoles ?? opts.piiRoles)]);
   if (opts.secretsActive) active.push([...opts.secretRoles]);
   if (active.length === 0) return [];
   const [first, ...rest] = active;
