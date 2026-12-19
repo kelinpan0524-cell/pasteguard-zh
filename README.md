@@ -110,6 +110,7 @@ PasteGuard-ZH 把「发云端保护」和「回包可读性」分得很清楚：
 - **中文业务规则与多行表格引擎**：支持 GB 32100 统一社会信用代码、GB 11643 身份证、上下文锚定银行账号、BOM 成本/采购进价/核定底价、薪资奖金、未收录中英文公司名、电商店铺、座机、详细地址、带业务词防误杀的中文人名，以及 Markdown / TSV / RFC-4180 多行引号 CSV 表格列精准识别。
 - **稳定哈希代号（Prompt Caching 友好）与固定盐值**：开启 `masking.placeholder_mode: stable_hash` 后，同一敏感实体在多轮对话里映射为固定密钥哈希代号，避免云端前缀变化导致 Prompt Caching 失效。**生产部署务必配置固定环境变量 `PASTEGUARD_HASH_SALT`**（否则重启后随机盐会更换，历史会话占位符无法还原；未设置时启动日志会告警提醒）。配合可选的 `masking.placeholder_instruction: true`，会在含可逆占位符的出境请求里自动提醒模型原样抄写 `[[TYPE_ID]]`，减少模型改写或只写序号导致的还原失败。
 - **黑名单独立角色与流式长连接保护**：可选 `masking.denylist_scan_roles` 允许黑名单词表单独覆盖 `system` 等角色而无需对这些角色调用慢速识别模型；SSE 流式响应期间自动关闭 Bun 空闲超时（结束后恢复基础超时，上限 255s），兼容慢思考模型长停顿而不截断非流式请求。
+- **通用私有词表与回环自检工具**：[`tools/wordlist/`](tools/wordlist/README.md) 提供完全去公司化的 Excel/CSV/TSV 清洗导入、多词表 JSON → `config.yaml` 编译（含 `keep_regex` 强校验、短代码区分大小写与保 inode 原地刷新）及纯虚构数据回环自检脚本。
 - **协议级 Agent / MCP 工具说明脱敏**：默认 `mask_tool_descriptions: true`，仅遍历协议定义的工具 `description` 与 JSON Schema `description`（绝不触碰 `enum`、`const`、`default`、`examples`），走常规密钥 + PII/企业规则 + 词表管线并与主消息共用还原上下文；自动掩盖本机 `~/.hermes/profiles/<name>` 路径（无论是否带尾斜杠），仅豁免已注册的精确工具名；`mask` 与 `route` 双模式全覆盖，并同步对 OpenAI / Anthropic / Responses / Codex 历史工具参数重遮蔽。
 - **防降级策略热切换、配置热重载与内置看板**：支持 `GET/POST /api/policy`、鉴权热重载 `POST /api/policy/reload`（修改 `config.yaml` 与词表后免重启秒级生效）以及单次请求头 `X-PasteGuard-Strict-Prices: 1`；管理员开启严格模式后，客户端请求头或请求体**只能升级、绝不能降级**。
 
