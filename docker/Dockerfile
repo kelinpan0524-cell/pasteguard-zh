@@ -118,6 +118,7 @@ CMD ["uvicorn", "detector.app:app", "--host", "0.0.0.0", "--port", "5002"]
 # Stage: all-in-one — Bun proxy + detector under supervisord (default target)
 # =============================================================================
 FROM detector AS allinone
+LABEL org.opencontainers.image.source="https://github.com/kelinpan0524-cell/pasteguard-zh"
 
 # Copy the Bun binary from the official image (baseline build for x86_64
 # compatibility on older CPUs, see https://github.com/sgasser/pasteguard/issues/70).

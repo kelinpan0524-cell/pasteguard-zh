@@ -73,6 +73,14 @@ masking:
   #     type: CUSTOMER_ID
   #     regex: true
 
+  # Optional: roles the denylist applies to, independent of pii_detection.scan_roles.
+  # Unset or empty keeps the default (follow pii_detection.scan_roles).
+  # denylist_scan_roles: [user, tool, function, mcp, system]
+
+  # Optional: append a short note to upstream requests containing reversible placeholders
+  # telling the model to copy [[TYPE_ID]] exactly without rewriting or abbreviating.
+  # placeholder_instruction: true
+
 # PII Detection settings (detector service, /analyze contract)
 pii_detection:
   # URL of the detector service (see detector/). Defaults to localhost, which is

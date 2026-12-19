@@ -5,7 +5,9 @@ import { HTTPException } from "hono/http-exception";
 import { logger } from "hono/logger";
 import { getConfig, resolveServerIdleTimeout } from "./config";
 import { getLogger } from "./logging/logger";
+import { isHashSaltConfigured } from "./masking/placeholders";
 import { browserAccessMiddleware } from "./middleware/browser-access";
+import { createIdleTimeoutMiddleware } from "./middleware/idle-timeout";
 import { getPIIDetector } from "./pii/detect";
 import { APPROVAL_HEADER } from "./privacy/one-time";
 import { anthropicRoutes } from "./routes/anthropic";
@@ -41,11 +43,19 @@ const requestIdMiddleware = createMiddleware<{ Variables: Variables }>(async (c,
   await next();
 });
 
+const port = config.server.port;
+const host = config.server.host;
+const idleTimeout = resolveServerIdleTimeout(config.server.request_timeout);
+const streamIdleTimeout = createIdleTimeoutMiddleware(idleTimeout);
+
 // Middleware
 app.use("*", requestIdMiddleware);
 app.use("*", browserAccessMiddleware);
 const logHttp = logger();
 app.use("*", (c, next) => (isPrivateControlRequest(c.req) ? next() : logHttp(c, next)));
+app.use("/openai/*", streamIdleTimeout);
+app.use("/anthropic/*", streamIdleTimeout);
+app.use("/codex/*", streamIdleTimeout);
 
 // Favicon
 app.get("/favicon.svg", (c) => {
@@ -96,10 +106,6 @@ app.onError((err, c) => {
   );
 });
 
-const port = config.server.port;
-const host = config.server.host;
-const idleTimeout = resolveServerIdleTimeout(config.server.request_timeout);
-
 export default {
   port,
   hostname: host,
@@ -140,6 +146,12 @@ async function validateStartup() {
   }
 
   console.log("[STARTUP] ✓ Detector connected");
+
+  if (config.masking.placeholder_mode === "stable_hash" && !isHashSaltConfigured()) {
+    console.warn(
+      "[STARTUP] ⚠ masking.placeholder_mode is 'stable_hash' but PASTEGUARD_HASH_SALT is not set. Using a random process salt; placeholders will change after restart and prior conversation placeholders cannot be restored.",
+    );
+  }
 }
 
 function printStartupBanner(config: ReturnType<typeof getConfig>, host: string, port: number) {

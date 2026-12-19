@@ -248,4 +248,102 @@ describe("formatMaskedRequestForLog", () => {
     expect(result).not.toContain("System [[EMAIL_ADDRESS_1]]");
     expect(result).not.toContain("Assistant [[EMAIL_ADDRESS_3]]");
   });
+
+  test("excludes unscanned user text when only denylist scans system role", () => {
+    const request: OpenAIRequest = {
+      model: "gpt-4",
+      messages: [
+        { role: "system", content: "Launch [[PROJECT_NAME_1]]" },
+        { role: "user", content: "Unscanned demo text 73" },
+      ],
+    };
+
+    const result = formatMaskedRequestForLog(request, openaiExtractor, {
+      pii_detection: {
+        enabled: false,
+        detector_url: "http://localhost:8080",
+        detector_timeout: 30,
+        phone_regions: [],
+        score_threshold: 0.7,
+        entities: ["EMAIL_ADDRESS"],
+        scan_roles: ["user", "tool"],
+      },
+      masking: {
+        show_markers: false,
+        marker_text: "[protected]",
+        non_restorable_types: ["COMMON_SECRET"],
+        secrets_irreversible: true,
+        mask_tool_descriptions: true,
+        allowlist: [],
+        denylist: [{ pattern: "ProjectX", type: "PROJECT_NAME", regex: false }],
+        denylist_scan_roles: ["system"],
+      },
+      secrets_detection: {
+        enabled: false,
+        action: "mask",
+        entities: ["API_KEY_SK"],
+        max_scan_chars: 200000,
+        log_detected_types: true,
+        scan_roles: ["user", "tool"],
+      },
+    });
+
+    expect(result).toBe("[system] Launch [[PROJECT_NAME_1]]");
+    expect(result).not.toContain("Unscanned demo text 73");
+  });
+
+  test("intersects denylist_scan_roles with active PII and secrets roles", () => {
+    expect(
+      logScanRoles({
+        piiRoles: ["user", "tool"],
+        piiActive: true,
+        denylistRoles: ["system", "user"],
+        denylistActive: true,
+        secretRoles: ["user", "assistant"],
+        secretsActive: true,
+      }),
+    ).toEqual(["user"]);
+  });
+
+  test("falls back to pii_detection.scan_roles when denylist_scan_roles is unset or empty", () => {
+    const request: OpenAIRequest = {
+      model: "gpt-4",
+      messages: [
+        { role: "system", content: "System text" },
+        { role: "user", content: "User [[PROJECT_NAME_1]]" },
+      ],
+    };
+
+    const result = formatMaskedRequestForLog(request, openaiExtractor, {
+      pii_detection: {
+        enabled: false,
+        detector_url: "http://localhost:8080",
+        detector_timeout: 30,
+        phone_regions: [],
+        score_threshold: 0.7,
+        entities: ["EMAIL_ADDRESS"],
+        scan_roles: ["user"],
+      },
+      masking: {
+        show_markers: false,
+        marker_text: "[protected]",
+        non_restorable_types: ["COMMON_SECRET"],
+        secrets_irreversible: true,
+        mask_tool_descriptions: true,
+        allowlist: [],
+        denylist: [{ pattern: "ProjectX", type: "PROJECT_NAME", regex: false }],
+        denylist_scan_roles: [],
+      },
+      secrets_detection: {
+        enabled: false,
+        action: "mask",
+        entities: ["API_KEY_SK"],
+        max_scan_chars: 200000,
+        log_detected_types: true,
+        scan_roles: ["user"],
+      },
+    });
+
+    expect(result).toBe("[user prompt] User [[PROJECT_NAME_1]]");
+  });
 });
