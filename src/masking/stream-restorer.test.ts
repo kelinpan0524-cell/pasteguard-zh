@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { MaskingConfig } from "../config";
-import { createPlaceholderContext, type PlaceholderContext } from "./context";
+import { createPlaceholderContext, type PlaceholderContext, restorePlaceholders } from "./context";
 import { StreamRestorer } from "./stream-restorer";
 
 const defaultConfig: MaskingConfig = {
@@ -83,6 +83,41 @@ describe("StreamRestorer", () => {
 
     expect(restorer.restoreChunk("[[PERSON_1]] and [[API_KEY_SK_1]]")).toBe(
       "[protected]Jane and [protected]sk-secret",
+    );
+  });
+
+  test("flush preserves secrets-before-pii chronological order and restores secrets from piiBuffer", () => {
+    const restorer = new StreamRestorer({
+      config: defaultConfig,
+      piiContext: context({ "[[PERSON_1]]": "lead [[API_KEY_" }),
+      secretsContext: context({ "[[API_KEY_SK_1]]": "sk-live-secret" }),
+    });
+
+    // piiContext restores [[PERSON_1]] into "lead [[API_KEY_", which secretsContext holds in secretsBuffer.
+    // Then a trailing "[" stays in piiBuffer; flushing must emit secretsBuffer BEFORE piiBuffer.
+    expect(restorer.restoreChunk("[[PERSON_1]]")).toBe("lead ");
+    expect(restorer.restoreChunk("SK_1]] tail[")).toBe("sk-live-secret tail");
+    expect(restorer.flush()).toBe("[");
+
+    // And when a secrets placeholder finishes right across piiBuffer -> secretsBuffer at flush:
+    const restorer2 = new StreamRestorer({
+      config: defaultConfig,
+      piiContext: context({ "[[PERSON_1]]": "prefix[" }),
+      secretsContext: context({ "[[API_KEY_SK_1]]": "sk-secret" }),
+    });
+    expect(restorer2.restoreChunk("[[PERSON_1]]")).toBe("prefix");
+    expect(restorer2.restoreChunk("[[UNKNOWN")).toBe("");
+    expect(restorer2.flush()).toBe("[[[UNKNOWN");
+  });
+
+  test("restorePlaceholders uses single pass so restored values are never re-substituted", () => {
+    const piiContext = context({
+      "[[PERSON_1]]": "literal [[EMAIL_ADDRESS_1]]",
+      "[[EMAIL_ADDRESS_1]]": "jane@example.com",
+    });
+
+    expect(restorePlaceholders("Hi [[PERSON_1]] and [[EMAIL_ADDRESS_1]]", piiContext)).toBe(
+      "Hi literal [[EMAIL_ADDRESS_1]] and jane@example.com",
     );
   });
 });

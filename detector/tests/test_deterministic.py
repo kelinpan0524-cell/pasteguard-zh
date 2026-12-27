@@ -326,3 +326,37 @@ def test_no_overlapping_spans():
 
 def test_empty_text():
     assert detect_deterministic("") == []
+
+
+def test_phone_prefilter_matches_long_mixed_text_without_timestamp_fps():
+    filler = "Synthetic log entry 2026-12-28 14:22:10 order ORD-2026-0001 status 200 ok.\n" * 12
+    assert [
+        s
+        for s in detect_deterministic(filler, ["CN", "US", "DE", "GB"])
+        if s.entity_type == PHONE_NUMBER
+    ] == []
+    text = (
+        f"{filler}"
+        "Italian desk: 06 6982; Brazil line: (11) 2345-6789; "
+        "International: +49 171 1234567; China mobile: 13812345678."
+    )
+    found = [
+        (s.entity_type, text[s.start : s.end])
+        for s in detect_deterministic(text, ["IT", "BR", "CN"])
+        if s.entity_type == PHONE_NUMBER
+    ]
+    assert set(found) == {
+        (PHONE_NUMBER, "06 6982"),
+        (PHONE_NUMBER, "(11) 2345-6789"),
+        (PHONE_NUMBER, "+49 171 1234567"),
+        (PHONE_NUMBER, "13812345678"),
+    }
+    # Unicode en-dash / non-breaking hyphen phone numbers must not be skipped by prefilter
+    assert (PHONE_NUMBER, "27\u201312\u201334\u201356") in types_texts(
+        "Num\u00e9ro 27\u201312\u201334\u201356", ["LU"]
+    )
+    assert (PHONE_NUMBER, "27\u201112\u201134\u201156") in types_texts(
+        "Num\u00e9ro 27\u201112\u201134\u201156", ["LU"]
+    )
+    # Digitless long Chinese text must stay linear-time (no quadratic regex restarts)
+    assert detect_deterministic("文" * 16000, ["CN", "US", "DE", "GB"]) == []

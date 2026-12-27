@@ -42,7 +42,7 @@ interface ToolBlockState {
 }
 
 function findDataLine(frame: string): DataLine | undefined {
-  const match = /^data: (.*)(\r?\n|$)/m.exec(frame);
+  const match = /^data: ?(.*)(\r?\n|$)/m.exec(frame);
   if (!match) return undefined;
 
   return {
@@ -145,32 +145,64 @@ function decodeSerializedString(value: string): SerializedCharacter[] {
   return characters;
 }
 
-function replaceSerializedPlaceholder(
+function restoreSerializedStringForContext(
   value: string,
-  placeholder: string,
-  replacement: string,
+  context: PlaceholderContext | undefined,
+  formatValue: ((original: string) => string) | undefined,
 ): string {
+  if (!context) return value;
+  const entries = Object.entries(context.mapping).filter(([placeholder]) => Boolean(placeholder));
+  if (entries.length === 0) return value;
+
+  // Decode once per context and perform single-pass non-overlapping replacement
+  // (longest key wins) so restored values are never re-substituted within the same pass.
   const characters = decodeSerializedString(value);
   const decoded = characters.map((character) => character.value).join("");
-  const matches: Array<{ start: number; end: number }> = [];
-  let matchStart = decoded.indexOf(placeholder);
-
-  while (matchStart !== -1) {
-    matches.push({
-      start: characters[matchStart].start,
-      end: characters[matchStart + placeholder.length - 1].end,
-    });
-    matchStart = decoded.indexOf(placeholder, matchStart + placeholder.length);
+  if (!decoded.includes("[") && entries.every(([key]) => key.includes("["))) {
+    return value;
   }
 
-  if (matches.length === 0) return value;
+  const ordered = entries.sort(([left], [right]) => right.length - left.length);
+  const candidates: Array<{ start: number; end: number; placeholder: string; original: string }> =
+    [];
+
+  for (const [placeholder, original] of ordered) {
+    let matchStart = decoded.indexOf(placeholder);
+    while (matchStart !== -1) {
+      candidates.push({
+        start: matchStart,
+        end: matchStart + placeholder.length,
+        placeholder,
+        original,
+      });
+      matchStart = decoded.indexOf(placeholder, matchStart + placeholder.length);
+    }
+  }
+
+  if (candidates.length === 0) return value;
+
+  candidates.sort((a, b) => b.placeholder.length - a.placeholder.length || a.start - b.start);
+  const selected: typeof candidates = [];
+  for (const candidate of candidates) {
+    if (selected.some((match) => candidate.start < match.end && match.start < candidate.end)) {
+      continue;
+    }
+    selected.push(candidate);
+  }
+  selected.sort((a, b) => a.start - b.start);
 
   let result = "";
   let unchangedStart = 0;
-  for (const match of matches) {
-    result += value.slice(unchangedStart, match.start) + replacement;
-    unchangedStart = match.end;
+  for (const match of selected) {
+    const rawStart = characters[match.start].start;
+    const rawEnd = characters[match.end - 1].end;
+    const serialized = JSON.stringify(
+      formatValue ? formatValue(match.original) : match.original,
+    ).slice(1, -1);
+    result += value.slice(unchangedStart, rawStart) + serialized;
+    unchangedStart = rawEnd;
   }
+
   return result + value.slice(unchangedStart);
 }
 
@@ -181,19 +213,8 @@ function restoreSerializedString(
 ): string {
   let result = value;
   for (const context of contexts) {
-    const replacements = Object.entries(context?.mapping ?? {}).sort(
-      ([left], [right]) => right.length - left.length,
-    );
-
-    for (const [placeholder, original] of replacements) {
-      const serialized = JSON.stringify(formatValue ? formatValue(original) : original).slice(
-        1,
-        -1,
-      );
-      result = replaceSerializedPlaceholder(result, placeholder, serialized);
-    }
+    result = restoreSerializedStringForContext(result, context, formatValue);
   }
-
   return result;
 }
 
@@ -362,10 +383,26 @@ export function createAnthropicUnmaskingStream(
   const decoder = new TextDecoder();
   const encoder = new TextEncoder();
   let sseBuffer = "";
-  const textRestorer = new StreamRestorer({ piiContext, secretsContext, config });
+  const textRestorers = new Map<number, StreamRestorer>();
   const formatValue = createRestoreFormatter(config);
   const toolBlocks = new Map<number, ToolBlockState>();
   const pendingFrames: PendingFrame[] = [];
+
+  function getTextRestorer(index: number): StreamRestorer {
+    let restorer = textRestorers.get(index);
+    if (!restorer) {
+      restorer = new StreamRestorer({ piiContext, secretsContext, config });
+      textRestorers.set(index, restorer);
+    }
+    return restorer;
+  }
+
+  function flushTextBlock(index: number): string {
+    const restorer = textRestorers.get(index);
+    if (!restorer) return "";
+    textRestorers.delete(index);
+    return restorer.flush();
+  }
 
   return new ReadableStream({
     async start(controller) {
@@ -465,6 +502,17 @@ export function createAnthropicUnmaskingStream(
 
         if (parsed.type === "content_block_stop" && typeof parsed.index === "number") {
           finalizeToolBlock(parsed.index);
+          const flushedText = flushTextBlock(parsed.index);
+          if (flushedText) {
+            const flushEvent = {
+              type: "content_block_delta",
+              index: parsed.index,
+              delta: { type: "text_delta", text: flushedText },
+            };
+            pendingFrames.push({
+              output: `event: content_block_delta\ndata: ${JSON.stringify(flushEvent)}\n\n`,
+            });
+          }
         }
 
         if (
@@ -472,7 +520,8 @@ export function createAnthropicUnmaskingStream(
           parsed.delta?.type === "text_delta" &&
           typeof parsed.delta.text === "string"
         ) {
-          const processedText = textRestorer.restoreChunk(parsed.delta.text);
+          const blockIndex = typeof parsed.index === "number" ? parsed.index : 0;
+          const processedText = getTextRestorer(blockIndex).restoreChunk(parsed.delta.text);
 
           if (processedText) {
             pendingFrames.push({
@@ -529,16 +578,18 @@ export function createAnthropicUnmaskingStream(
         }
         flushReadyFrames();
 
-        const flushed = textRestorer.flush();
-        if (flushed) {
-          const finalEvent = {
-            type: "content_block_delta",
-            index: 0,
-            delta: { type: "text_delta", text: flushed },
-          };
-          controller.enqueue(
-            encoder.encode(`event: content_block_delta\ndata: ${JSON.stringify(finalEvent)}\n\n`),
-          );
+        for (const index of [...textRestorers.keys()]) {
+          const flushed = flushTextBlock(index);
+          if (flushed) {
+            const finalEvent = {
+              type: "content_block_delta",
+              index,
+              delta: { type: "text_delta", text: flushed },
+            };
+            controller.enqueue(
+              encoder.encode(`event: content_block_delta\ndata: ${JSON.stringify(finalEvent)}\n\n`),
+            );
+          }
         }
 
         controller.close();

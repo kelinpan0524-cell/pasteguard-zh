@@ -38,12 +38,18 @@ class _FunctionBackend:
     model: str
     _load_model: Callable[[str], None]
     _detect: Callable[[str, float], list[Span]]
+    _detect_batch: Callable[[list[str], float], list[list[Span]]] | None = None
 
     def load(self) -> None:
         self._load_model(self.model)
 
     def detect(self, text: str, score_threshold: float = 0.0) -> list[Span]:
         return self._detect(text, score_threshold)
+
+    def detect_batch(self, texts: list[str], score_threshold: float = 0.0) -> list[list[Span]]:
+        if self._detect_batch is not None:
+            return self._detect_batch(texts, score_threshold)
+        return [self._detect(t, score_threshold) for t in texts]
 
 
 @dataclass(frozen=True)
@@ -59,6 +65,7 @@ def _build_astrlink(model: str) -> SemanticBackend:
         model=model,
         _load_model=astrlink_layer.load_model,
         _detect=astrlink_layer.detect_astrlink,
+        _detect_batch=astrlink_layer.detect_astrlink_batch,
     )
 
 
@@ -296,3 +303,13 @@ def backend_info() -> dict[str, str]:
 def detect_semantic(text: str, score_threshold: float = 0.0) -> list[Span]:
     """Run the configured semantic backend and return canonical spans."""
     return load_semantic_backend().detect(text, score_threshold)
+
+
+def detect_semantic_batch(texts: list[str], score_threshold: float = 0.0) -> list[list[Span]]:
+    """Run the configured semantic backend across a batch of texts."""
+    if not texts:
+        return []
+    backend = load_semantic_backend()
+    if isinstance(backend, _FunctionBackend):
+        return backend.detect_batch(texts, score_threshold)
+    return [backend.detect(t, score_threshold) for t in texts]

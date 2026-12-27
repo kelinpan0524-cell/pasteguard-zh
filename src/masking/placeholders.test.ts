@@ -94,4 +94,15 @@ describe("findPartialPlaceholderStart", () => {
   test("buffers an incomplete placeholder whose closing ]] is split", () => {
     expect(findPartialPlaceholderStart("Hi [[PERSON_1]")).toBe(3);
   });
+
+  test("does not buffer literal non-placeholder double brackets indefinitely", () => {
+    expect(findPartialPlaceholderStart("if [[ -f foo.txt ]")).toBe(-1);
+    expect(findPartialPlaceholderStart("在笔记里用 [[ 开头说明")).toBe(-1);
+    expect(findPartialPlaceholderStart("arr[[0]; next")).toBe(-1);
+    expect(findPartialPlaceholderStart(`[[${"A".repeat(100)}`)).toBe(-1);
+  });
+
+  test("still buffers trailing single bracket after literal non-placeholder [[", () => {
+    expect(findPartialPlaceholderStart("if [[ -f foo.txt ] [")).toBe(19);
+  });
 });

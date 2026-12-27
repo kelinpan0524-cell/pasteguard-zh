@@ -65,6 +65,10 @@ export function generateSecretPlaceholder(type: string, count: number): string {
   return SECRET_PLACEHOLDER_FORMAT.replace("{N}", `${type}_${count}`);
 }
 
+// Maximum body length between "[[" and "]]" (including an optional first "]"
+// when closing "]]" is split across streaming chunks).
+const PARTIAL_PLACEHOLDER_BODY_RE = /^[A-Za-z0-9_-]{0,96}\]?$/;
+
 /**
  * Streaming buffer helper - finds safe position to process text
  * that may contain partial placeholders
@@ -75,9 +79,13 @@ export function findPartialPlaceholderStart(text: string): number {
   const { start, end } = PLACEHOLDER_DELIMITERS;
   const placeholderStart = text.lastIndexOf(start);
 
-  // An opened "[[" with no closing "]]" after it is an incomplete placeholder.
+  // An opened "[[" with no closing "]]" after it is only a partial placeholder
+  // while the trailing characters can still form a valid placeholder body.
   if (placeholderStart !== -1 && !text.slice(placeholderStart).includes(end)) {
-    return placeholderStart;
+    const suffix = text.slice(placeholderStart + start.length);
+    if (PARTIAL_PLACEHOLDER_BODY_RE.test(suffix)) {
+      return placeholderStart;
+    }
   }
 
   // A trailing "[" may be the first half of a "[[" that completes in the next chunk.

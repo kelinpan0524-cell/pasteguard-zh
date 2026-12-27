@@ -16,6 +16,7 @@
  *   protected from false masking; arbitrary `snake_case` tokens in prose are NOT.
  */
 
+import { createHash } from "node:crypto";
 import type { AllowlistPattern, DenylistPattern, SecretsDetectionConfig } from "../config";
 import {
   filterAllowlistedEntities,
@@ -39,6 +40,46 @@ const HERMES_PROFILE_PATH_RE =
   /(?:~|(?:\.\.)|(?:\/[A-Za-z0-9._-]+){1,16})?\/\.hermes\/profiles\/[A-Za-z0-9_-](?:[A-Za-z0-9._-]{0,62}[A-Za-z0-9_-])?(\/)?/g;
 
 const MAX_SCHEMA_DEPTH = 64;
+const MAX_CLEAN_TOOL_DESC_CACHE = 4096;
+const DEFAULT_CLEAN_TOOL_DESC_TTL_MS = 600_000;
+
+// Bounded LRU cache of provably clean tool description hashes (zero profile paths,
+// zero secrets, zero PII, zero denylist hits). Never stores descriptions that had
+// any match, so masking contexts are always populated identically on every request.
+const cleanToolDescCache = new Map<string, number>();
+
+export function clearCleanToolDescriptionCache(): void {
+  cleanToolDescCache.clear();
+}
+
+function buildCleanDescCacheKey(scopeKey: string, text: string): string {
+  return createHash("sha256").update(scopeKey).update("\0").update(text).digest("hex");
+}
+
+function isCleanDescCached(key: string): boolean {
+  const expiresAt = cleanToolDescCache.get(key);
+  if (expiresAt === undefined) return false;
+  if (expiresAt <= Date.now()) {
+    cleanToolDescCache.delete(key);
+    return false;
+  }
+  cleanToolDescCache.delete(key);
+  cleanToolDescCache.set(key, expiresAt);
+  return true;
+}
+
+function markCleanDescCached(key: string, ttlMs: number): void {
+  if (ttlMs <= 0) return;
+  if (cleanToolDescCache.has(key)) {
+    cleanToolDescCache.delete(key);
+  }
+  while (cleanToolDescCache.size >= MAX_CLEAN_TOOL_DESC_CACHE) {
+    const oldest = cleanToolDescCache.keys().next().value;
+    if (oldest === undefined) break;
+    cleanToolDescCache.delete(oldest);
+  }
+  cleanToolDescCache.set(key, Date.now() + ttlMs);
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -109,8 +150,16 @@ export interface ToolSanitizerOptions {
   piiContext?: PlaceholderContext;
   secretsContext?: PlaceholderContext;
   detectPII?: (text: string) => Promise<PIIEntity[]>;
+  detectPIIMany?: (texts: readonly string[]) => Promise<Map<string, PIIEntity[]>>;
   piiMaskOptions?: MaskReplaceOptions;
   secretsMaskOptions?: MaskReplaceOptions;
+  /**
+   * Optional cache scope key (incorporating config revision, strictness, and
+   * secrets/PII flags). When provided, provably clean tool descriptions skip
+   * redundant denylist/secrets/detector work on warm requests.
+   */
+  cleanCacheScopeKey?: string;
+  cleanCacheTtlMs?: number;
 }
 
 export interface ToolSanitizeResult<T> {
@@ -122,30 +171,66 @@ export interface ToolSanitizeResult<T> {
   secretTypes: SecretEntityType[];
 }
 
+interface PreparedDescription {
+  raw: string;
+  postSecret: string;
+  hadSecretOrProfile: boolean;
+  cleanKey?: string;
+  cachedClean: boolean;
+}
+
 interface SanitizeState {
   allowlist: AllowlistPattern[];
   denylist: DenylistPattern[];
   secretsConfig: SecretsDetectionConfig;
   piiContext: PlaceholderContext;
   secretsContext: PlaceholderContext;
-  detectPII?: (text: string) => Promise<PIIEntity[]>;
   piiMaskOptions?: MaskReplaceOptions;
   secretsMaskOptions?: MaskReplaceOptions;
   protectedToolNames: string[];
   piiEntities: PIIEntity[];
   secretTypes: Set<SecretEntityType>;
+  cleanScopeKey?: string;
+  cleanCacheTtlMs: number;
+  prepared: PreparedDescription[];
+  preparedCursor: number;
+  detectedByText: Map<string, PIIEntity[]>;
 }
 
-async function sanitizeDescription(text: string, state: SanitizeState): Promise<string> {
-  if (!text) return text;
+function prepareDescription(text: string, state: SanitizeState): void {
+  if (!text) {
+    state.prepared.push({
+      raw: text,
+      postSecret: text,
+      hadSecretOrProfile: false,
+      cachedClean: true,
+    });
+    return;
+  }
+
+  const cleanKey = state.cleanScopeKey
+    ? buildCleanDescCacheKey(state.cleanScopeKey, text)
+    : undefined;
+  if (cleanKey && isCleanDescCached(cleanKey)) {
+    state.prepared.push({
+      raw: text,
+      postSecret: text,
+      hadSecretOrProfile: false,
+      cleanKey,
+      cachedClean: true,
+    });
+    return;
+  }
 
   // 1. Mask local Hermes profile paths (with or without trailing slash)
   let out = maskHermesProfilePaths(text);
+  let hadSecretOrProfile = out !== text;
 
   // 2. Run regular secrets detection & masking (irreversible by default -> [REDACTED_<TYPE>])
   if (state.secretsConfig.enabled) {
     const sec = detectSecrets(out, { ...state.secretsConfig, action: "mask" });
     if (sec.locations && sec.locations.length > 0) {
+      hadSecretOrProfile = true;
       const maskedSec = maskSecrets(
         out,
         sec.locations,
@@ -159,7 +244,24 @@ async function sanitizeDescription(text: string, state: SanitizeState): Promise<
     }
   }
 
-  // 3. Run regular PII / CN-enterprise / denylist detection & masking using the SAME piiContext
+  state.prepared.push({
+    raw: text,
+    postSecret: out,
+    hadSecretOrProfile,
+    cleanKey,
+    cachedClean: false,
+  });
+}
+
+function finalizeNextDescription(state: SanitizeState): string {
+  const entry = state.prepared[state.preparedCursor++];
+  if (!entry || entry.cachedClean) {
+    return entry?.raw ?? "";
+  }
+
+  let out = entry.postSecret;
+
+  // 3. Run regular PII / CN-enterprise / denylist masking using the SAME piiContext
   const knownPlaceholders = [
     ...Object.keys(state.secretsContext.mapping),
     ...(state.secretsContext.irreversiblePlaceholders ?? []),
@@ -170,7 +272,7 @@ async function sanitizeDescription(text: string, state: SanitizeState): Promise<
   ];
   const toolNameSpans = findProtectedToolNameSpans(out, state.protectedToolNames);
 
-  const detectedPII = state.detectPII ? await state.detectPII(out) : [];
+  const detectedPII = state.detectedByText.get(out) ?? [];
   const filteredPII = subtractProtectedSpans(
     subtractPlaceholderOverlaps(
       out,
@@ -190,38 +292,110 @@ async function sanitizeDescription(text: string, state: SanitizeState): Promise<
     const maskedPII = maskPII(out, entitiesToMask, state.piiContext, state.piiMaskOptions);
     out = maskedPII.masked;
     state.piiEntities.push(...entitiesToMask);
+  } else if (!entry.hadSecretOrProfile && entry.cleanKey) {
+    markCleanDescCached(entry.cleanKey, state.cleanCacheTtlMs);
   }
 
   return out;
 }
 
-async function sanitizeSchemaArray(
-  items: unknown[],
-  state: SanitizeState,
-  depth: number,
-): Promise<{ value: unknown[]; changed: boolean }> {
-  let changed = false;
-  const next = await Promise.all(
-    items.map(async (item) => {
-      if (!isRecord(item)) return item;
-      const res = await sanitizeJsonSchema(item, state, depth + 1);
-      if (res.changed) changed = true;
-      return res.value;
-    }),
-  );
-  return { value: changed ? next : items, changed };
+function collectSchemaArray(items: unknown[], state: SanitizeState, depth: number): void {
+  for (const item of items) {
+    if (isRecord(item)) collectJsonSchema(item, state, depth + 1);
+  }
 }
 
-async function sanitizeSchemaMap(
+function collectSchemaMap(
   record: Record<string, unknown>,
   state: SanitizeState,
   depth: number,
-): Promise<{ value: Record<string, unknown>; changed: boolean }> {
+): void {
+  for (const val of Object.values(record)) {
+    if (isRecord(val)) collectJsonSchema(val, state, depth + 1);
+  }
+}
+
+function collectJsonSchema(schema: Record<string, unknown>, state: SanitizeState, depth = 0): void {
+  if (depth > MAX_SCHEMA_DEPTH) return;
+
+  if (typeof schema.description === "string") {
+    prepareDescription(schema.description, state);
+  }
+  if (isRecord(schema.properties)) {
+    collectSchemaMap(schema.properties, state, depth);
+  }
+  if (isRecord(schema.additionalProperties)) {
+    collectJsonSchema(schema.additionalProperties, state, depth + 1);
+  }
+  if (isRecord(schema.items)) {
+    collectJsonSchema(schema.items, state, depth + 1);
+  } else if (Array.isArray(schema.items)) {
+    collectSchemaArray(schema.items, state, depth);
+  }
+  if (Array.isArray(schema.prefixItems)) {
+    collectSchemaArray(schema.prefixItems, state, depth);
+  }
+  for (const combiner of ["anyOf", "oneOf", "allOf"] as const) {
+    const branches = schema[combiner];
+    if (Array.isArray(branches)) {
+      collectSchemaArray(branches, state, depth);
+    }
+  }
+  for (const defsKey of ["$defs", "definitions"] as const) {
+    const defs = schema[defsKey];
+    if (isRecord(defs)) {
+      collectSchemaMap(defs, state, depth);
+    }
+  }
+}
+
+function collectToolEntry(tool: unknown, state: SanitizeState): void {
+  if (!isRecord(tool)) return;
+
+  if (typeof tool.description === "string") {
+    prepareDescription(tool.description, state);
+  }
+  for (const schemaKey of ["parameters", "input_schema"] as const) {
+    const schema = tool[schemaKey];
+    if (isRecord(schema)) collectJsonSchema(schema, state, 0);
+  }
+  if (isRecord(tool.function)) {
+    const fn = tool.function;
+    if (typeof fn.description === "string") {
+      prepareDescription(fn.description, state);
+    }
+    for (const schemaKey of ["parameters", "input_schema"] as const) {
+      const schema = fn[schemaKey];
+      if (isRecord(schema)) collectJsonSchema(schema, state, 0);
+    }
+  }
+}
+
+function applySchemaArray(
+  items: unknown[],
+  state: SanitizeState,
+  depth: number,
+): { value: unknown[]; changed: boolean } {
+  let changed = false;
+  const next = items.map((item) => {
+    if (!isRecord(item)) return item;
+    const res = applyJsonSchema(item, state, depth + 1);
+    if (res.changed) changed = true;
+    return res.value;
+  });
+  return { value: changed ? next : items, changed };
+}
+
+function applySchemaMap(
+  record: Record<string, unknown>,
+  state: SanitizeState,
+  depth: number,
+): { value: Record<string, unknown>; changed: boolean } {
   let changed = false;
   const next: Record<string, unknown> = { ...record };
   for (const [key, val] of Object.entries(record)) {
     if (!isRecord(val)) continue;
-    const res = await sanitizeJsonSchema(val, state, depth + 1);
+    const res = applyJsonSchema(val, state, depth + 1);
     if (res.changed) {
       changed = true;
       next[key] = res.value;
@@ -235,11 +409,11 @@ async function sanitizeSchemaMap(
  * `description` strings live. Never descends into `enum`, `const`, `default`,
  * or `examples`.
  */
-async function sanitizeJsonSchema(
+function applyJsonSchema(
   schema: Record<string, unknown>,
   state: SanitizeState,
   depth = 0,
-): Promise<{ value: Record<string, unknown>; changed: boolean }> {
+): { value: Record<string, unknown>; changed: boolean } {
   if (depth > MAX_SCHEMA_DEPTH) {
     return { value: schema, changed: false };
   }
@@ -248,7 +422,7 @@ async function sanitizeJsonSchema(
   const next: Record<string, unknown> = { ...schema };
 
   if (typeof schema.description === "string") {
-    const cleaned = await sanitizeDescription(schema.description, state);
+    const cleaned = finalizeNextDescription(state);
     if (cleaned !== schema.description) {
       next.description = cleaned;
       changed = true;
@@ -256,7 +430,7 @@ async function sanitizeJsonSchema(
   }
 
   if (isRecord(schema.properties)) {
-    const res = await sanitizeSchemaMap(schema.properties, state, depth);
+    const res = applySchemaMap(schema.properties, state, depth);
     if (res.changed) {
       next.properties = res.value;
       changed = true;
@@ -264,7 +438,7 @@ async function sanitizeJsonSchema(
   }
 
   if (isRecord(schema.additionalProperties)) {
-    const res = await sanitizeJsonSchema(schema.additionalProperties, state, depth + 1);
+    const res = applyJsonSchema(schema.additionalProperties, state, depth + 1);
     if (res.changed) {
       next.additionalProperties = res.value;
       changed = true;
@@ -272,13 +446,13 @@ async function sanitizeJsonSchema(
   }
 
   if (isRecord(schema.items)) {
-    const res = await sanitizeJsonSchema(schema.items, state, depth + 1);
+    const res = applyJsonSchema(schema.items, state, depth + 1);
     if (res.changed) {
       next.items = res.value;
       changed = true;
     }
   } else if (Array.isArray(schema.items)) {
-    const res = await sanitizeSchemaArray(schema.items, state, depth);
+    const res = applySchemaArray(schema.items, state, depth);
     if (res.changed) {
       next.items = res.value;
       changed = true;
@@ -286,7 +460,7 @@ async function sanitizeJsonSchema(
   }
 
   if (Array.isArray(schema.prefixItems)) {
-    const res = await sanitizeSchemaArray(schema.prefixItems, state, depth);
+    const res = applySchemaArray(schema.prefixItems, state, depth);
     if (res.changed) {
       next.prefixItems = res.value;
       changed = true;
@@ -296,7 +470,7 @@ async function sanitizeJsonSchema(
   for (const combiner of ["anyOf", "oneOf", "allOf"] as const) {
     const branches = schema[combiner];
     if (Array.isArray(branches)) {
-      const res = await sanitizeSchemaArray(branches, state, depth);
+      const res = applySchemaArray(branches, state, depth);
       if (res.changed) {
         next[combiner] = res.value;
         changed = true;
@@ -307,7 +481,7 @@ async function sanitizeJsonSchema(
   for (const defsKey of ["$defs", "definitions"] as const) {
     const defs = schema[defsKey];
     if (isRecord(defs)) {
-      const res = await sanitizeSchemaMap(defs, state, depth);
+      const res = applySchemaMap(defs, state, depth);
       if (res.changed) {
         next[defsKey] = res.value;
         changed = true;
@@ -318,17 +492,14 @@ async function sanitizeJsonSchema(
   return { value: changed ? next : schema, changed };
 }
 
-async function sanitizeToolEntry(
-  tool: unknown,
-  state: SanitizeState,
-): Promise<{ value: unknown; changed: boolean }> {
+function applyToolEntry(tool: unknown, state: SanitizeState): { value: unknown; changed: boolean } {
   if (!isRecord(tool)) return { value: tool, changed: false };
 
   let changed = false;
   const next: Record<string, unknown> = { ...tool };
 
   if (typeof tool.description === "string") {
-    const cleaned = await sanitizeDescription(tool.description, state);
+    const cleaned = finalizeNextDescription(state);
     if (cleaned !== tool.description) {
       next.description = cleaned;
       changed = true;
@@ -338,7 +509,7 @@ async function sanitizeToolEntry(
   for (const schemaKey of ["parameters", "input_schema"] as const) {
     const schema = tool[schemaKey];
     if (isRecord(schema)) {
-      const res = await sanitizeJsonSchema(schema, state, 0);
+      const res = applyJsonSchema(schema, state, 0);
       if (res.changed) {
         next[schemaKey] = res.value;
         changed = true;
@@ -352,7 +523,7 @@ async function sanitizeToolEntry(
     const nextFn: Record<string, unknown> = { ...fn };
 
     if (typeof fn.description === "string") {
-      const cleaned = await sanitizeDescription(fn.description, state);
+      const cleaned = finalizeNextDescription(state);
       if (cleaned !== fn.description) {
         nextFn.description = cleaned;
         fnChanged = true;
@@ -362,7 +533,7 @@ async function sanitizeToolEntry(
     for (const schemaKey of ["parameters", "input_schema"] as const) {
       const schema = fn[schemaKey];
       if (isRecord(schema)) {
-        const res = await sanitizeJsonSchema(schema, state, 0);
+        const res = applyJsonSchema(schema, state, 0);
         if (res.changed) {
           nextFn[schemaKey] = res.value;
           fnChanged = true;
@@ -398,24 +569,60 @@ export async function sanitizeOutboundToolDescriptions<T extends Record<string, 
     };
   }
 
+  const protectedToolNames = collectToolNames(rawTools);
+  const cleanScopeKey = options.cleanCacheScopeKey
+    ? `${options.cleanCacheScopeKey}\0${createHash("sha256")
+        .update([...protectedToolNames].sort().join("\0"))
+        .digest("hex")}`
+    : undefined;
+
   const state: SanitizeState = {
     allowlist: options.allowlist ?? [],
     denylist: options.denylist,
     secretsConfig: options.secretsConfig,
     piiContext,
     secretsContext,
-    detectPII: options.detectPII,
     piiMaskOptions: options.piiMaskOptions,
     secretsMaskOptions: options.secretsMaskOptions,
-    protectedToolNames: collectToolNames(rawTools),
+    protectedToolNames,
     piiEntities: [],
     secretTypes: new Set<SecretEntityType>(),
+    cleanScopeKey,
+    cleanCacheTtlMs: options.cleanCacheTtlMs ?? DEFAULT_CLEAN_TOOL_DESC_TTL_MS,
+    prepared: [],
+    preparedCursor: 0,
+    detectedByText: new Map<string, PIIEntity[]>(),
   };
 
+  // Pass 1: Walk tool descriptions, skip cached-clean entries, apply profile-path + secrets masking.
+  for (const tool of rawTools) {
+    collectToolEntry(tool, state);
+  }
+
+  // Batch-resolve PII detection for all unique non-cached description strings in one step.
+  const uniqueTextsToDetect: string[] = [];
+  const seenTexts = new Set<string>();
+  for (const entry of state.prepared) {
+    if (entry.cachedClean || !entry.postSecret || seenTexts.has(entry.postSecret)) continue;
+    seenTexts.add(entry.postSecret);
+    uniqueTextsToDetect.push(entry.postSecret);
+  }
+
+  if (uniqueTextsToDetect.length > 0) {
+    if (options.detectPIIMany) {
+      state.detectedByText = await options.detectPIIMany(uniqueTextsToDetect);
+    } else if (options.detectPII) {
+      for (const text of uniqueTextsToDetect) {
+        state.detectedByText.set(text, await options.detectPII(text));
+      }
+    }
+  }
+
+  // Pass 2: Apply PII + denylist masking in deterministic traversal order.
   let anyChanged = false;
   const nextTools: unknown[] = [];
   for (const tool of rawTools) {
-    const res = await sanitizeToolEntry(tool, state);
+    const res = applyToolEntry(tool, state);
     if (res.changed) anyChanged = true;
     nextTools.push(res.value);
   }

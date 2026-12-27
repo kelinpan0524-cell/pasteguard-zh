@@ -12,7 +12,8 @@ import json
 import os
 import threading
 import urllib.request
-from functools import lru_cache
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -288,6 +289,9 @@ _COMMON_EN_PROSE_WORDS = frozenset(
 )
 
 _state_lock = threading.Lock()
+_cache_lock = threading.Lock()
+_window_cache: OrderedDict[tuple[int, ...], tuple[tuple[int, float], ...]] = OrderedDict()
+_window_pool: ThreadPoolExecutor | None = None
 _session: ort.InferenceSession | None = None
 _tokenizer: Tokenizer | None = None
 _id2label: dict[int, str] = {}
@@ -296,7 +300,8 @@ _loaded_dir: str | None = None
 _special_cls_id: int = 0
 _special_sep_id: int = 2
 MAX_WINDOW_BODY_TOKENS = 508
-WINDOW_TOKEN_STRIDE = 384
+# 64-token overlap (~150+ chars) covers every entity boundary while cutting ~14% redundant windows.
+WINDOW_TOKEN_STRIDE = 444
 
 
 def default_cache_dir() -> Path:
@@ -388,8 +393,12 @@ def load_model(model: str = DEFAULT_MODEL) -> None:
         sep_id = int(empty_special[-1]) if len(empty_special) >= 2 else 2
 
         opts = ort.SessionOptions()
-        opts.intra_op_num_threads = max(1, min(4, os.cpu_count() or 2))
+        cpu_count = os.cpu_count() or 2
+        # Keep 2 intra-op threads for crisp single-window latency while leaving
+        # cores free for parallel multi-window and batch execution.
+        opts.intra_op_num_threads = max(1, min(2, cpu_count))
         opts.inter_op_num_threads = 1
+        opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
         session = ort.InferenceSession(
             str(model_dir / "model_int8.onnx"),
             sess_options=opts,
@@ -402,7 +411,7 @@ def load_model(model: str = DEFAULT_MODEL) -> None:
         _special_cls_id = cls_id
         _special_sep_id = sep_id
         _loaded_dir = str(model_dir)
-        _infer_token_window.cache_clear()
+        _clear_window_cache()
 
 
 def _is_valid_entity_text(entity_type: str, raw: str) -> bool:
@@ -460,8 +469,42 @@ def _token_windows(
     return out
 
 
-@lru_cache(maxsize=MODEL_INFERENCE_CACHE_SIZE)
-def _infer_token_window(body_ids: tuple[int, ...]) -> tuple[tuple[int, float], ...]:
+def _clear_window_cache() -> None:
+    with _cache_lock:
+        _window_cache.clear()
+
+
+def _get_window_pool() -> ThreadPoolExecutor:
+    global _window_pool
+    if _window_pool is not None:
+        return _window_pool
+    with _state_lock:
+        if _window_pool is None:
+            cpu_count = os.cpu_count() or 2
+            max_workers = max(1, min(6, max(2, cpu_count // 2)))
+            _window_pool = ThreadPoolExecutor(
+                max_workers=max_workers, thread_name_prefix="astrlink-onnx"
+            )
+    return _window_pool
+
+
+def _read_cached_window(body_ids: tuple[int, ...]) -> tuple[tuple[int, float], ...] | None:
+    with _cache_lock:
+        cached = _window_cache.get(body_ids)
+        if cached is not None:
+            _window_cache.move_to_end(body_ids)
+        return cached
+
+
+def _write_cached_window(body_ids: tuple[int, ...], preds: tuple[tuple[int, float], ...]) -> None:
+    with _cache_lock:
+        _window_cache[body_ids] = preds
+        _window_cache.move_to_end(body_ids)
+        while len(_window_cache) > MODEL_INFERENCE_CACHE_SIZE:
+            _window_cache.popitem(last=False)
+
+
+def _run_token_window_uncached(body_ids: tuple[int, ...]) -> tuple[tuple[int, float], ...]:
     """Run ONNX inference for a <=510-token window and return (pred_id, score) per body token."""
     if _session is None or not body_ids:
         return ()
@@ -481,6 +524,51 @@ def _infer_token_window(body_ids: tuple[int, ...]) -> tuple[tuple[int, float], .
     preds = probs.argmax(axis=-1)
     # Strip [CLS] at index 0 and [SEP] at index -1
     return tuple((int(preds[i]), float(probs[i, int(preds[i])])) for i in range(1, n - 1))
+
+
+def _infer_token_window(body_ids: tuple[int, ...]) -> tuple[tuple[int, float], ...]:
+    """Cached single-window inference helper."""
+    if not body_ids:
+        return ()
+    cached = _read_cached_window(body_ids)
+    if cached is not None:
+        return cached
+    preds = _run_token_window_uncached(body_ids)
+    _write_cached_window(body_ids, preds)
+    return preds
+
+
+def _infer_windows_batch(
+    windows: list[tuple[int, ...]],
+) -> dict[tuple[int, ...], tuple[tuple[int, float], ...]]:
+    """Resolve many token windows using cache + flat parallel ONNX execution (zero nesting)."""
+    resolved: dict[tuple[int, ...], tuple[tuple[int, float], ...]] = {}
+    misses: list[tuple[int, ...]] = []
+    seen_misses: set[tuple[int, ...]] = set()
+
+    for body_ids in windows:
+        if not body_ids or body_ids in resolved:
+            continue
+        cached = _read_cached_window(body_ids)
+        if cached is not None:
+            resolved[body_ids] = cached
+        elif body_ids not in seen_misses:
+            seen_misses.add(body_ids)
+            misses.append(body_ids)
+
+    if len(misses) == 1:
+        body_ids = misses[0]
+        preds = _run_token_window_uncached(body_ids)
+        _write_cached_window(body_ids, preds)
+        resolved[body_ids] = preds
+    elif len(misses) > 1:
+        pool = _get_window_pool()
+        batch_preds = pool.map(_run_token_window_uncached, misses)
+        for body_ids, preds in zip(misses, batch_preds, strict=True):
+            _write_cached_window(body_ids, preds)
+            resolved[body_ids] = preds
+
+    return resolved
 
 
 def _decode_window_spans(
@@ -534,26 +622,18 @@ def _decode_window_spans(
     return raw_spans
 
 
-def detect_astrlink(text: str, score_threshold: float = 0.0) -> list[Span]:
-    """Run AstrLink Guard across overlapping token windows preserving exact char offsets."""
-    if not text or not text.strip():
-        return []
-    if _session is None or _tokenizer is None:
-        load_model()
-    if _session is None or _tokenizer is None:
-        return []
-
-    enc = _tokenizer.encode(text, add_special_tokens=False)
-    all_ids = enc.ids
-    all_offsets = enc.offsets
-    if not all_ids:
-        return []
-
+def _collect_spans_for_encoding(
+    text: str,
+    all_ids: list[int],
+    all_offsets: list[tuple[int, int]],
+    resolved: dict[tuple[int, ...], tuple[tuple[int, float], ...]],
+    score_threshold: float,
+) -> list[Span]:
     collected: list[Span] = []
     for win_start, win_end in _token_windows(len(all_ids)):
         body_ids = tuple(all_ids[win_start:win_end])
         win_offsets = all_offsets[win_start:win_end]
-        win_preds = _infer_token_window(body_ids)
+        win_preds = resolved.get(body_ids, ())
         for sp in _decode_window_spans(text, win_preds, win_offsets):
             floor = max(_PER_TYPE_FLOOR.get(sp.entity_type, 0.72), score_threshold)
             if sp.score < floor:
@@ -569,3 +649,59 @@ def detect_astrlink(text: str, score_threshold: float = 0.0) -> list[Span]:
         accepted.append(sp)
     accepted.sort(key=lambda s: (s.start, s.end))
     return accepted
+
+
+def detect_astrlink(text: str, score_threshold: float = 0.0) -> list[Span]:
+    """Run AstrLink Guard across overlapping token windows preserving exact char offsets."""
+    if not text or not text.strip():
+        return []
+    if _session is None or _tokenizer is None:
+        load_model()
+    if _session is None or _tokenizer is None:
+        return []
+
+    enc = _tokenizer.encode(text, add_special_tokens=False)
+    all_ids = enc.ids
+    all_offsets = enc.offsets
+    if not all_ids:
+        return []
+
+    windows = [tuple(all_ids[ws:we]) for ws, we in _token_windows(len(all_ids))]
+    resolved = _infer_windows_batch(windows)
+    return _collect_spans_for_encoding(text, all_ids, all_offsets, resolved, score_threshold)
+
+
+def detect_astrlink_batch(texts: list[str], score_threshold: float = 0.0) -> list[list[Span]]:
+    """Run AstrLink Guard across a batch of texts using Rust batch tokenization + parallel ONNX."""
+    if not texts:
+        return []
+    if _session is None or _tokenizer is None:
+        load_model()
+    if _session is None or _tokenizer is None:
+        return [[] for _ in texts]
+
+    non_empty_indices: list[int] = []
+    non_empty_texts: list[str] = []
+    for idx, text in enumerate(texts):
+        if text and text.strip():
+            non_empty_indices.append(idx)
+            non_empty_texts.append(text)
+
+    if not non_empty_texts:
+        return [[] for _ in texts]
+
+    encodings = _tokenizer.encode_batch(non_empty_texts, add_special_tokens=False)
+    all_windows: list[tuple[int, ...]] = []
+    for enc in encodings:
+        if enc.ids:
+            for ws, we in _token_windows(len(enc.ids)):
+                all_windows.append(tuple(enc.ids[ws:we]))
+
+    resolved = _infer_windows_batch(all_windows)
+    results: list[list[Span]] = [[] for _ in texts]
+    for idx, text, enc in zip(non_empty_indices, non_empty_texts, encodings, strict=True):
+        if enc.ids:
+            results[idx] = _collect_spans_for_encoding(
+                text, enc.ids, enc.offsets, resolved, score_threshold
+            )
+    return results

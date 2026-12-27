@@ -365,6 +365,59 @@ export class PIIDetector {
     return cloneEntities(detected);
   }
 
+  /**
+   * Resolves PII entities for many texts at once using the shared LRU cache and
+   * `/analyze/batch` chunking, avoiding N sequential HTTP round-trips (e.g. tool descriptions).
+   */
+  async detectPIIMany(
+    texts: readonly string[],
+    options?: DetectPIIOptions,
+  ): Promise<Map<string, PIIEntity[]>> {
+    this.syncConfigRevision();
+    const requestRevision = getConfigRevision();
+    const piiConfig = getConfig().pii_detection;
+    const resolved = new Map<string, PIIEntity[]>();
+    if (texts.length === 0) return resolved;
+
+    if (options?.cache === false) {
+      const unique = [...new Set(texts.filter(Boolean))];
+      for (const text of unique) {
+        resolved.set(text, await this.fetchSingleAnalyze(text, piiConfig, options));
+      }
+      return resolved;
+    }
+
+    const textToKey = new Map<string, string>();
+    const misses: Array<{ text: string; key: string }> = [];
+    const queuedKeys = new Set<string>();
+
+    for (const text of texts) {
+      if (!text || textToKey.has(text)) continue;
+      const key = buildCacheKey(text, piiConfig, options);
+      textToKey.set(text, key);
+      const cached = this.readCache(key, piiConfig);
+      if (cached !== undefined) {
+        resolved.set(text, cached);
+      } else if (!queuedKeys.has(key)) {
+        queuedKeys.add(key);
+        misses.push({ text, key });
+      }
+    }
+
+    if (misses.length > 0) {
+      const fetched = await this.detectManyUnique(misses, piiConfig, requestRevision, options);
+      for (const [text, key] of textToKey) {
+        if (resolved.has(text)) continue;
+        const entities = fetched.get(key);
+        if (entities !== undefined) {
+          resolved.set(text, cloneEntities(entities));
+        }
+      }
+    }
+
+    return resolved;
+  }
+
   private async detectManyUnique(
     misses: ReadonlyArray<{ text: string; key: string }>,
     piiConfig: PIIDetectionConfig,

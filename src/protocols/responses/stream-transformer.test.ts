@@ -585,4 +585,181 @@ describe("createResponsesUnmaskingStream", () => {
     expect((timeline[0] as Record<string, unknown>).delta).toBe('{"name":"[[PERSON');
     expect(timeline.at(-1)).toBe("[DONE]");
   });
+
+  test("does not corrupt complete snapshot events with trailing bracket buffered from text deltas", async () => {
+    const piiContext = context({ "[[PERSON_1]]": "Jane" });
+    const source = createSSEStream([
+      dataEvent({
+        type: "response.output_text.delta",
+        item_id: "msg_1",
+        output_index: 0,
+        content_index: 0,
+        delta: "Hello [[PERSON_1]] [",
+      }),
+      dataEvent({
+        type: "response.output_text.done",
+        item_id: "msg_1",
+        output_index: 0,
+        content_index: 0,
+        text: "Hello [[PERSON_1]] [",
+      }),
+      dataEvent({
+        type: "response.output_item.done",
+        output_index: 0,
+        item: {
+          id: "msg_1",
+          type: "message",
+          role: "assistant",
+          content: [{ type: "output_text", text: "Hello [[PERSON_1]] [" }],
+        },
+      }),
+      dataEvent({
+        type: "response.completed",
+        response: {
+          id: "resp_1",
+          output: [
+            {
+              id: "msg_1",
+              type: "message",
+              role: "assistant",
+              content: [{ type: "output_text", text: "Hello [[PERSON_1]] [" }],
+            },
+          ],
+        },
+      }),
+      "data: [DONE]\n\n",
+    ]);
+
+    const timeline = dataTimeline(
+      await consumeStream(createResponsesUnmaskingStream(source, piiContext, defaultConfig)),
+    );
+    const events = timeline.filter((e): e is DataEvent => e !== "[DONE]");
+
+    const deltaConcat = events
+      .filter((e) => e.type === "response.output_text.delta")
+      .map((e) => e.delta)
+      .join("");
+    const doneEvent = events.find((e) => e.type === "response.output_text.done");
+    const itemDone = events.find((e) => e.type === "response.output_item.done");
+    const completed = events.find((e) => e.type === "response.completed");
+
+    expect(deltaConcat).toBe("Hello Jane [");
+    expect(doneEvent?.text).toBe("Hello Jane [");
+    expect(itemDone).toBeDefined();
+    expect((itemDone!.item as { content: Array<{ text: string }> }).content[0].text).toBe(
+      "Hello Jane [",
+    );
+    expect(completed).toBeDefined();
+    expect(
+      (
+        completed!.response as {
+          output: Array<{ content: Array<{ text: string }> }>;
+        }
+      ).output[0].content[0].text,
+    ).toBe("Hello Jane [");
+  });
+
+  test("isolates reasoning deltas from output text deltas and handles CRLF / space-less SSE data", async () => {
+    const piiContext = context({ "[[PERSON_1]]": "Jane" });
+    const source = createSSEStream([
+      `data:${JSON.stringify({ type: "response.reasoning_summary_text.delta", item_id: "rs_1", output_index: 0, summary_index: 0, delta: "Think [" })}\r\n\r\n`,
+      `data:${JSON.stringify({ type: "response.output_text.delta", item_id: "msg_1", output_index: 1, content_index: 0, delta: "Hi [[PERSON_1]]" })}\r\n\r\n`,
+      "data:[DONE]\r\n\r\n",
+    ]);
+
+    const timeline = dataTimeline(
+      await consumeStream(createResponsesUnmaskingStream(source, piiContext, defaultConfig)),
+    );
+    const events = timeline.filter((e): e is DataEvent => e !== "[DONE]");
+
+    const outputText = events
+      .filter((e) => e.type === "response.output_text.delta")
+      .map((e) => e.delta)
+      .join("");
+    const reasoningText = events
+      .filter((e) => e.type === "response.reasoning_summary_text.delta")
+      .map((e) => e.delta)
+      .join("");
+
+    expect(outputText).toBe("Hi Jane");
+    expect(reasoningText).toBe("Think [");
+    expect(timeline.at(-1)).toBe("[DONE]");
+  });
+
+  test("preserves SSE event headers when flushing buffered text before done and does not cross-flush incompatible streams", async () => {
+    const piiContext = context({ "[[PERSON_1]]": "Jane" });
+    const source = createSSEStream([
+      `event: response.output_text.delta\ndata: ${JSON.stringify({
+        type: "response.output_text.delta",
+        item_id: "msg_a",
+        output_index: 0,
+        content_index: 0,
+        delta: "A [[PER",
+      })}\n\n`,
+      // Unrelated stream B finishes without prior deltas: must NOT prematurely flush stream A!
+      `event: response.output_text.done\ndata: ${JSON.stringify({
+        type: "response.output_text.done",
+        item_id: "msg_b",
+        output_index: 1,
+        content_index: 0,
+        text: "B [[PERSON_1]]",
+      })}\n\n`,
+      `event: response.output_text.delta\ndata: ${JSON.stringify({
+        type: "response.output_text.delta",
+        item_id: "msg_a",
+        output_index: 0,
+        content_index: 0,
+        delta: "SON_1]] [",
+      })}\n\n`,
+      `event: response.output_text.done\ndata: ${JSON.stringify({
+        type: "response.output_text.done",
+        item_id: "msg_a",
+        output_index: 0,
+        content_index: 0,
+        text: "A [[PERSON_1]] [",
+      })}\n\n`,
+      "data: [DONE]\n\n",
+    ]);
+
+    const raw = await consumeStream(
+      createResponsesUnmaskingStream(source, piiContext, defaultConfig),
+    );
+    const frames = raw
+      .split("\n\n")
+      .map((f) => f.trim())
+      .filter(Boolean);
+
+    // Every frame with an `event:` line must match its paired `data:` payload's `type`!
+    for (const frame of frames) {
+      const lines = frame.split("\n");
+      const eventLine = lines.find((l) => l.startsWith("event: "));
+      const dataLine = lines.find((l) => l.startsWith("data: "));
+      if (eventLine && dataLine && dataLine !== "data: [DONE]") {
+        const parsed = JSON.parse(dataLine.slice(6)) as { type: string };
+        expect(eventLine).toBe(`event: ${parsed.type}`);
+      }
+    }
+
+    const events = dataEvents(raw);
+    const streamAText = events
+      .filter(
+        (e) =>
+          e.type === "response.output_text.delta" &&
+          e.item_id === "msg_a" &&
+          e.output_index === 0 &&
+          e.content_index === 0,
+      )
+      .map((e) => e.delta)
+      .join("");
+    const doneA = events.find(
+      (e) => e.type === "response.output_text.done" && e.item_id === "msg_a",
+    );
+    const doneB = events.find(
+      (e) => e.type === "response.output_text.done" && e.item_id === "msg_b",
+    );
+
+    expect(streamAText).toBe("A Jane [");
+    expect(doneA?.text).toBe("A Jane [");
+    expect(doneB?.text).toBe("B Jane");
+  });
 });

@@ -670,4 +670,58 @@ describe("createAnthropicUnmaskingStream", () => {
     expect(result).toContain("Jane");
     expect(result).toContain("How are you?");
   });
+
+  test("flushes text block buffers on content_block_stop with matching index and supports space-less data lines", async () => {
+    const context = createMaskingContext();
+    context.mapping["[[PERSON_1]]"] = "Jane";
+
+    const chunks = [
+      `event: content_block_delta\ndata:${JSON.stringify({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "Hi [[PERSON_1]] [" } })}\n\n`,
+      createBlockStop(0),
+      createTextDelta("Next block", 2),
+      createBlockStop(2),
+    ];
+
+    const result = await consumeStream(
+      createAnthropicUnmaskingStream(createSSEStream(chunks), context, defaultConfig),
+    );
+    const events = parseDataEvents(result);
+
+    const block0Text = events
+      .filter((e) => e.type === "content_block_delta" && e.index === 0)
+      .map((e) => e.delta?.text ?? "")
+      .join("");
+    const block2Text = events
+      .filter((e) => e.type === "content_block_delta" && e.index === 2)
+      .map((e) => e.delta?.text ?? "")
+      .join("");
+    const firstStopPos = events.findIndex((e) => e.type === "content_block_stop" && e.index === 0);
+    const lastBlock0DeltaPos = events.findLastIndex(
+      (e) => e.type === "content_block_delta" && e.index === 0,
+    );
+
+    expect(block0Text).toBe("Hi Jane [");
+    expect(block2Text).toBe("Next block");
+    expect(lastBlock0DeltaPos).toBeLessThan(firstStopPos);
+  });
+
+  test("restores tool_use JSON in a single pass without cross-placeholder re-substitution", async () => {
+    const context = createMaskingContext();
+    context.mapping["[[PERSON_1]]"] = "literal [[EMAIL_ADDRESS_1]]";
+    context.mapping["[[EMAIL_ADDRESS_1]]"] = "jane@example.com";
+
+    const chunks = [
+      createInputJsonDelta('{"note":"[[PERSON_1]]","email":"[[EMAIL_ADDRESS_1]]"}', 1),
+      createBlockStop(1),
+    ];
+
+    const result = await consumeStream(
+      createAnthropicUnmaskingStream(createSSEStream(chunks), context, defaultConfig),
+    );
+
+    expect(JSON.parse(concatenateToolJson(result, 1))).toEqual({
+      note: "literal [[EMAIL_ADDRESS_1]]",
+      email: "jane@example.com",
+    });
+  });
 });
