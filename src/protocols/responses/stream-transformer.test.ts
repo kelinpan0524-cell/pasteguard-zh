@@ -645,12 +645,14 @@ describe("createResponsesUnmaskingStream", () => {
 
     expect(deltaConcat).toBe("Hello Jane [");
     expect(doneEvent?.text).toBe("Hello Jane [");
-    expect((itemDone?.item as { content: Array<{ text: string }> }).content[0].text).toBe(
+    expect(itemDone).toBeDefined();
+    expect((itemDone!.item as { content: Array<{ text: string }> }).content[0].text).toBe(
       "Hello Jane [",
     );
+    expect(completed).toBeDefined();
     expect(
       (
-        completed?.response as {
+        completed!.response as {
           output: Array<{ content: Array<{ text: string }> }>;
         }
       ).output[0].content[0].text,
