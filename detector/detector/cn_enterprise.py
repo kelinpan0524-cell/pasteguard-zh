@@ -89,7 +89,11 @@ _PER_UNIT = (
 _LABELED_NUMBER = rf"(?:{_SIGN}(?:{_CURRENCY_PREFIX}|USD|RMB|CNY|EUR)\s*)?{_SIGN}{_NUMBER}"
 _AMOUNT_CAPTURE = rf"({_LABELED_NUMBER}(?:{_CURRENCY_SUFFIX}|\s*(?:万|千)?块)?{_PER_UNIT})"
 
-# Tier-1: Factory BOM cost / purchase price / floor price
+_NON_PCT_NL_CONNECTOR = _NL_CONNECTOR.replace("|[%％]", "")
+_PCT_FOLLOW_EXCLUDE = r"(?![ \t]*(?:[%％]|个百分点))"
+_NO_NUMBER_BACKTRACK = r"(?!\d|\.\d|,\d{3})"
+
+# Tier-1: Factory BOM cost / purchase price / floor price (exclude percentage ratios)
 _COST_FLOOR_LABEL = (
     r"(?:"
     r"BOM\s*成本|物料成本|制造成本|生产成本|工厂成本|单位成本|出厂成本|标准成本|实际成本|总成本|含税成本|未税成本|不含税成本|"
@@ -99,15 +103,23 @@ _COST_FLOOR_LABEL = (
     r"bom\s*cost|factory\s*cost|manufacturing\s*cost|material\s*cost|unit\s*cost|purchase\s*price|purchase\s*cost|floor\s*price|bottom\s*price"
     r")"
 )
-_COST_FLOOR_RE = re.compile(_COST_FLOOR_LABEL + _NL_CONNECTOR + _AMOUNT_CAPTURE, re.IGNORECASE)
+_COST_FLOOR_CAPTURE = (
+    rf"({_LABELED_NUMBER}{_NO_NUMBER_BACKTRACK}(?:{_CURRENCY_SUFFIX}|\s*(?:万|千)?块)?{_PER_UNIT})"
+)
+_COST_FLOOR_RE = re.compile(
+    _COST_FLOOR_LABEL + _NON_PCT_NL_CONNECTOR + _COST_FLOOR_CAPTURE + _PCT_FOLLOW_EXCLUDE,
+    re.IGNORECASE,
+)
 
-# Tier-1: Employee salary / bonus
+# Tier-1: Employee salary / bonus (exclude percentage ratios like "奖金 8%" or "薪资(%) 8")
 _SALARY_RE = re.compile(
     r"(?:月薪|年薪|底薪|基本工资|实发工资|应发工资|薪资|工资|绩效奖金|年终奖|奖金|salary|base\s*salary|bonus)"
-    + _NL_CONNECTOR
+    + _NON_PCT_NL_CONNECTOR
     + r"([+\-－]?\s*(?:¥|￥|\$|€|£|(?:USD|RMB|CNY|EUR)\s*)?[+\-－]?"
     + r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?"
-    + r"(?:\s*(?:万|千|k|K)?(?:元|块|人民币|USD|RMB|CNY)?)?)",
+    + _NO_NUMBER_BACKTRACK
+    + r"(?:\s*(?:万|千|k|K)?(?:元|块|人民币|USD|RMB|CNY)?)?)"
+    + _PCT_FOLLOW_EXCLUDE,
     re.IGNORECASE,
 )
 

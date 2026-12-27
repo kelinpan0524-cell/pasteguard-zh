@@ -245,6 +245,35 @@ def test_quote_adjacent_headers_with_compound_labels(heading):
     assert _by_type(text, detect_cn_enterprise(text)) == {UNLISTED_ORG: ["AB"], COST_FLOOR: ["9"]}
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        "绩效奖金 8%",
+        "奖金 85%",
+        "奖金 8.5%",
+        "奖金 18,500%",
+        "薪资 8 ％",
+        "工资 5个百分点",
+        "奖金(%)：8",
+        "薪资（％）：12",
+        "bonus 8%",
+        "salary 3.5%",
+        "成本 8%",
+        "BOM成本 12.5%",
+        "采购成本 85%",
+        "成本(%)：8",
+    ],
+)
+def test_salary_and_cost_do_not_capture_percentage_ratios(text):
+    assert detect_cn_enterprise(text, strict_all_prices=False) == []
+
+
+def test_salary_still_captures_amounts_beside_percentages():
+    text = "月薪调整为 18,500元，年终奖 5万（占总薪资 8%），基本工资 6500，bonus $1,200"
+    found = _by_type(text, detect_cn_enterprise(text, strict_all_prices=False))
+    assert found[SALARY] == ["18,500元", "5万", "6500", "$1,200"]
+
+
 @pytest.mark.parametrize("sep", [",", "\t", "|"])
 @pytest.mark.parametrize(
     ("heading", "kind"),
