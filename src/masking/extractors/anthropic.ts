@@ -11,7 +11,8 @@
  */
 
 import {
-  getOutboundRemaskEntries,
+  createOutboundRemasker,
+  type OutboundRemasker,
   type PlaceholderContext,
   restorePlaceholders,
 } from "../../masking/context";
@@ -55,36 +56,22 @@ export function unmaskAnthropicToolInput(
   return value;
 }
 
-function remaskAnthropicToolInput(
-  value: unknown,
-  replacements: Array<[placeholder: string, original: string]>,
-): unknown {
+function remaskAnthropicToolInput(value: unknown, remasker: OutboundRemasker): unknown {
   if (typeof value === "string") {
-    let result = value;
-    for (const [placeholder, original] of replacements) {
-      if (original) result = result.split(original).join(placeholder);
-    }
-
-    return result;
+    return remasker.remaskText(value);
   }
 
   if (typeof value === "number" && Number.isFinite(value)) {
-    const original = String(value);
-    for (const [placeholder, knownValue] of replacements) {
-      if (knownValue === original) return placeholder;
-    }
+    return remasker.exactMap.get(String(value)) ?? value;
   }
 
   if (Array.isArray(value)) {
-    return value.map((item) => remaskAnthropicToolInput(item, replacements));
+    return value.map((item) => remaskAnthropicToolInput(item, remasker));
   }
 
   if (value !== null && typeof value === "object") {
     return Object.fromEntries(
-      Object.entries(value).map(([key, item]) => [
-        key,
-        remaskAnthropicToolInput(item, replacements),
-      ]),
+      Object.entries(value).map(([key, item]) => [key, remaskAnthropicToolInput(item, remasker)]),
     );
   }
 
@@ -96,10 +83,8 @@ export function remaskAnthropicToolUseHistory(
   piiContext: PlaceholderContext | undefined,
   secretsContext?: PlaceholderContext,
 ): AnthropicRequest {
-  const replacements = getOutboundRemaskEntries([piiContext, secretsContext]).sort(
-    ([, left], [, right]) => right.length - left.length,
-  );
-  if (replacements.length === 0) {
+  const remasker = createOutboundRemasker([piiContext, secretsContext]);
+  if (remasker.entries.length === 0) {
     return request;
   }
 
@@ -114,10 +99,7 @@ export function remaskAnthropicToolUseHistory(
           block.type === "tool_use"
             ? {
                 ...block,
-                input: remaskAnthropicToolInput(block.input, replacements) as Record<
-                  string,
-                  unknown
-                >,
+                input: remaskAnthropicToolInput(block.input, remasker) as Record<string, unknown>,
               }
             : block,
         ),

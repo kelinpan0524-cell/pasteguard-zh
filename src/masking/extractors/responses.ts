@@ -1,5 +1,7 @@
 import {
-  getOutboundRemaskEntries,
+  createOutboundRemasker,
+  createOutboundRemaskerFromEntries,
+  type OutboundRemasker,
   type PlaceholderContext,
   restorePlaceholders,
 } from "../../masking/context";
@@ -212,33 +214,35 @@ export function remaskResponsesKnownValues(
   request: ResponsesRequest,
   ...contexts: Array<PlaceholderContext | undefined>
 ): ResponsesRequest {
-  const replacements = new Map<string, string>();
-  for (const [placeholder, original] of getOutboundRemaskEntries(contexts)) {
-    if (original && !replacements.has(original)) replacements.set(original, placeholder);
-  }
-  if (replacements.size === 0) return request;
+  const remasker = createOutboundRemasker(contexts);
+  if (remasker.entries.length === 0) return request;
 
-  const ordered = [...replacements].sort(([a], [b]) => b.length - a.length);
-  const escapePattern = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const rawPattern = new RegExp(ordered.map(([value]) => escapePattern(value)).join("|"), "g");
-  const serializedReplacements = new Map<string, string>();
-  for (const [original, placeholder] of ordered) {
-    for (const variant of [JSON.stringify(original).slice(1, -1), original]) {
-      if (!serializedReplacements.has(variant)) serializedReplacements.set(variant, placeholder);
+  let serializedRemasker: OutboundRemasker | undefined;
+  const getSerializedRemasker = (): OutboundRemasker => {
+    if (!serializedRemasker) {
+      const serializedEntries: Array<[string, string]> = [];
+      for (const [placeholder, original] of remasker.entries) {
+        const escapedPlaceholder = JSON.stringify(placeholder).slice(1, -1);
+        const escapedOriginal = JSON.stringify(original).slice(1, -1);
+        serializedEntries.push([escapedPlaceholder, escapedOriginal]);
+        if (escapedOriginal !== original) {
+          serializedEntries.push([escapedPlaceholder, original]);
+        }
+      }
+      serializedRemasker = createOutboundRemaskerFromEntries(
+        serializedEntries,
+        remasker.protectedPlaceholders,
+      );
     }
-  }
-  const serializedOrdered = [...serializedReplacements].sort(([a], [b]) => b.length - a.length);
-  const serializedPattern = new RegExp(
-    serializedOrdered.map(([value]) => escapePattern(value)).join("|"),
-    "g",
-  );
+    return serializedRemasker;
+  };
+
   const jsonTokenPattern =
     /"(?:\\[\s\S]|[^"\\])*"|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null/g;
 
   const remaskJsonString = (token: string): string => {
     const decoded = JSON.parse(token) as string;
-    rawPattern.lastIndex = 0;
-    const matches = [...decoded.matchAll(rawPattern)];
+    const matches = remasker.findMatches(decoded);
     if (matches.length === 0) return token;
 
     const sourceBoundaries = [1];
@@ -250,10 +254,10 @@ export function remaskResponsesKnownValues(
     let remasked = '"';
     let sourceIndex = 1;
     for (const match of matches) {
-      const start = sourceBoundaries[match.index!];
-      const end = sourceBoundaries[match.index! + match[0].length];
+      const start = sourceBoundaries[match.start];
+      const end = sourceBoundaries[match.end];
       remasked += token.slice(sourceIndex, start);
-      remasked += JSON.stringify(replacements.get(match[0])!).slice(1, -1);
+      remasked += JSON.stringify(match.placeholder).slice(1, -1);
       sourceIndex = end;
     }
     return remasked + token.slice(sourceIndex);
@@ -271,22 +275,17 @@ export function remaskResponsesKnownValues(
             if (remasked !== token) jsonChanged = true;
             return remasked;
           }
-          const placeholder = replacements.get(token);
+          const placeholder = remasker.exactMap.get(token);
           if (!placeholder) return token;
           jsonChanged = true;
           return JSON.stringify(placeholder);
         });
         if (!jsonChanged) maskedText = span.text;
       } catch {
-        maskedText = maskedText.replace(
-          serializedPattern,
-          (value) => serializedReplacements.get(value)!,
-        );
+        maskedText = getSerializedRemasker().remaskText(span.text);
       }
     } else {
-      for (const [original, placeholder] of ordered) {
-        maskedText = maskedText.split(original).join(placeholder);
-      }
+      maskedText = remasker.remaskText(span.text);
     }
     return maskedText === span.text ? [] : [{ ...span, maskedText }];
   });

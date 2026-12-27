@@ -10,7 +10,8 @@
  */
 
 import {
-  getOutboundRemaskEntries,
+  createOutboundRemasker,
+  type OutboundRemasker,
   type PlaceholderContext,
   restorePlaceholders,
 } from "../../masking/context";
@@ -75,31 +76,6 @@ function unmaskToolCalls(
   });
 }
 
-interface KnownValueReplacement {
-  original: string;
-  serializedPlaceholder: string;
-}
-
-interface ReplacementMatch extends KnownValueReplacement {
-  start: number;
-  end: number;
-}
-
-function knownValueReplacements(
-  contexts: readonly (PlaceholderContext | undefined)[],
-): KnownValueReplacement[] {
-  const replacements: KnownValueReplacement[] = [];
-
-  for (const [placeholder, original] of getOutboundRemaskEntries(contexts)) {
-    replacements.push({
-      original,
-      serializedPlaceholder: JSON.stringify(placeholder).slice(1, -1),
-    });
-  }
-
-  return replacements.sort((a, b) => b.original.length - a.original.length);
-}
-
 function findJsonStringEnd(serialized: string, start: number): number {
   let index = start + 1;
   while (index < serialized.length) {
@@ -135,42 +111,11 @@ function decodeJsonStringToken(
   return rawBoundaries.length === decoded.length + 1 ? { decoded, rawBoundaries } : undefined;
 }
 
-function findReplacementMatches(
-  decoded: string,
-  replacements: KnownValueReplacement[],
-): ReplacementMatch[] {
-  const candidates: ReplacementMatch[] = [];
-
-  for (const replacement of replacements) {
-    let start = decoded.indexOf(replacement.original);
-    while (start !== -1) {
-      candidates.push({
-        ...replacement,
-        start,
-        end: start + replacement.original.length,
-      });
-      start = decoded.indexOf(replacement.original, start + 1);
-    }
-  }
-
-  candidates.sort((a, b) => b.original.length - a.original.length || a.start - b.start);
-
-  const selected: ReplacementMatch[] = [];
-  for (const candidate of candidates) {
-    if (selected.some((match) => candidate.start < match.end && match.start < candidate.end)) {
-      continue;
-    }
-    selected.push(candidate);
-  }
-
-  return selected.sort((a, b) => a.start - b.start);
-}
-
-function remaskJsonStringToken(token: string, replacements: KnownValueReplacement[]): string {
+function remaskJsonStringToken(token: string, remasker: OutboundRemasker): string {
   const decodedToken = decodeJsonStringToken(token);
   if (!decodedToken) return token;
 
-  const matches = findReplacementMatches(decodedToken.decoded, replacements);
+  const matches = remasker.findMatches(decodedToken.decoded);
   if (matches.length === 0) return token;
 
   const parts: string[] = [];
@@ -178,7 +123,7 @@ function remaskJsonStringToken(token: string, replacements: KnownValueReplacemen
   for (const match of matches) {
     const rawStart = decodedToken.rawBoundaries[match.start];
     const rawEnd = decodedToken.rawBoundaries[match.end];
-    parts.push(token.slice(rawIndex, rawStart), match.serializedPlaceholder);
+    parts.push(token.slice(rawIndex, rawStart), JSON.stringify(match.placeholder).slice(1, -1));
     rawIndex = rawEnd;
   }
   parts.push(token.slice(rawIndex));
@@ -215,10 +160,7 @@ function findJsonNumberEnd(serialized: string, start: number): number {
     : -1;
 }
 
-function remaskSerializedJsonValues(
-  serialized: string,
-  replacements: KnownValueReplacement[],
-): string {
+function remaskSerializedJsonValues(serialized: string, remasker: OutboundRemasker): string {
   const parts: string[] = [];
   let copyFrom = 0;
   let scanIndex = 0;
@@ -232,12 +174,9 @@ function remaskSerializedJsonValues(
           : -1;
       if (numberEnd !== -1) {
         const token = serialized.slice(scanIndex, numberEnd);
-        const replacement = replacements.find(({ original }) => original === token);
-        if (replacement) {
-          parts.push(
-            serialized.slice(copyFrom, scanIndex),
-            `"${replacement.serializedPlaceholder}"`,
-          );
+        const placeholder = remasker.exactMap.get(token);
+        if (placeholder) {
+          parts.push(serialized.slice(copyFrom, scanIndex), JSON.stringify(placeholder));
           copyFrom = numberEnd;
         }
         scanIndex = numberEnd;
@@ -250,7 +189,7 @@ function remaskSerializedJsonValues(
     const end = findJsonStringEnd(serialized, scanIndex);
     if (end === -1) {
       const closedToken = `${serialized.slice(scanIndex)}"`;
-      const remasked = remaskJsonStringToken(closedToken, replacements);
+      const remasked = remaskJsonStringToken(closedToken, remasker);
       if (remasked !== closedToken) {
         parts.push(serialized.slice(copyFrom, scanIndex), remasked.slice(0, -1));
         copyFrom = serialized.length;
@@ -259,7 +198,7 @@ function remaskSerializedJsonValues(
     }
 
     const token = serialized.slice(scanIndex, end + 1);
-    const remasked = remaskJsonStringToken(token, replacements);
+    const remasked = remaskJsonStringToken(token, remasker);
     if (remasked !== token) {
       parts.push(serialized.slice(copyFrom, scanIndex), remasked);
       copyFrom = end + 1;
@@ -276,9 +215,9 @@ export function remaskOpenAIToolCallArguments(
   request: OpenAIRequest,
   contexts: readonly (PlaceholderContext | undefined)[],
 ): OpenAIRequest {
-  const replacements = knownValueReplacements(contexts);
+  const remasker = createOutboundRemasker(contexts);
 
-  if (replacements.length === 0) return request;
+  if (remasker.entries.length === 0) return request;
 
   let requestChanged = false;
   const messages = request.messages.map((message) => {
@@ -300,7 +239,7 @@ export function remaskOpenAIToolCallArguments(
         return toolCall;
       }
 
-      const remasked = remaskSerializedJsonValues(functionCall.arguments, replacements);
+      const remasked = remaskSerializedJsonValues(functionCall.arguments, remasker);
 
       if (remasked === functionCall.arguments) return toolCall;
 

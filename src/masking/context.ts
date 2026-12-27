@@ -66,6 +66,244 @@ export function getOutboundRemaskEntries(
   return entries;
 }
 
+// Matches PasteGuard's reversible ([[TYPE_ID]]) and irreversible ([REDACTED_TYPE]) placeholders.
+const CANONICAL_PLACEHOLDER_RE =
+  /\[\[[A-Z][A-Z0-9_]*_[A-Za-z0-9]+\]\]|\[REDACTED_[A-Z][A-Z0-9_]*\]/g;
+
+export interface OutboundRemaskMatch {
+  start: number;
+  end: number;
+  original: string;
+  placeholder: string;
+}
+
+export interface OutboundRemasker {
+  readonly entries: ReadonlyArray<readonly [placeholder: string, original: string]>;
+  readonly exactMap: ReadonlyMap<string, string>;
+  readonly protectedPlaceholders: readonly string[];
+  findMatches(text: string): OutboundRemaskMatch[];
+  remaskText(text: string): string;
+}
+
+export function getProtectedPlaceholders(
+  contexts: readonly (PlaceholderContext | undefined)[],
+): string[] {
+  const placeholders = new Set<string>();
+
+  for (const context of contexts) {
+    if (!context) continue;
+    for (const placeholder of Object.keys(context.mapping)) {
+      if (placeholder) placeholders.add(placeholder);
+    }
+    for (const placeholder of context.irreversiblePlaceholders ?? []) {
+      if (placeholder) placeholders.add(placeholder);
+    }
+    const redactions = outboundOnlyRedactions.get(context);
+    if (redactions) {
+      for (const placeholder of redactions.values()) {
+        if (placeholder) placeholders.add(placeholder);
+      }
+    }
+  }
+
+  return [...placeholders];
+}
+
+function isAsciiAlnumCode(code: number): boolean {
+  return (
+    (code >= 48 && code <= 57) || // 0-9
+    (code >= 65 && code <= 90) || // A-Z
+    (code >= 97 && code <= 122) // a-z
+  );
+}
+
+function hasAsciiAlnumBoundaries(text: string, start: number, end: number): boolean {
+  if (start >= end) return false;
+  const leftOk =
+    !isAsciiAlnumCode(text.charCodeAt(start)) ||
+    start === 0 ||
+    !isAsciiAlnumCode(text.charCodeAt(start - 1));
+  const rightOk =
+    !isAsciiAlnumCode(text.charCodeAt(end - 1)) ||
+    end === text.length ||
+    !isAsciiAlnumCode(text.charCodeAt(end));
+  return leftOk && rightOk;
+}
+
+function findProtectedPlaceholderSpans(
+  text: string,
+  placeholders: readonly string[],
+): Array<{ start: number; end: number }> {
+  if (!text.includes("[")) return [];
+
+  const spans: Array<{ start: number; end: number }> = [];
+  CANONICAL_PLACEHOLDER_RE.lastIndex = 0;
+  let match = CANONICAL_PLACEHOLDER_RE.exec(text);
+  while (match !== null) {
+    spans.push({ start: match.index, end: match.index + match[0].length });
+    match = CANONICAL_PLACEHOLDER_RE.exec(text);
+  }
+
+  for (const placeholder of placeholders) {
+    if (!placeholder) continue;
+    let index = text.indexOf(placeholder);
+    while (index !== -1) {
+      spans.push({ start: index, end: index + placeholder.length });
+      index = text.indexOf(placeholder, index + placeholder.length);
+    }
+  }
+
+  if (spans.length <= 1) return spans;
+  spans.sort((a, b) => a.start - b.start || b.end - a.end);
+
+  const merged: Array<{ start: number; end: number }> = [spans[0]];
+  for (let i = 1; i < spans.length; i++) {
+    const prev = merged[merged.length - 1];
+    const curr = spans[i];
+    if (curr.start <= prev.end) {
+      if (curr.end > prev.end) prev.end = curr.end;
+    } else {
+      merged.push(curr);
+    }
+  }
+  return merged;
+}
+
+function findOverlappingProtectedSpan(
+  protectedSpans: ReadonlyArray<{ start: number; end: number }>,
+  start: number,
+  end: number,
+): { start: number; end: number } | undefined {
+  let lo = 0;
+  let hi = protectedSpans.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    const span = protectedSpans[mid];
+    if (end <= span.start) {
+      hi = mid - 1;
+    } else if (start >= span.end) {
+      lo = mid + 1;
+    } else {
+      return span;
+    }
+  }
+  return undefined;
+}
+
+export function createOutboundRemaskerFromEntries(
+  entries: ReadonlyArray<readonly [placeholder: string, original: string]>,
+  extraProtectedPlaceholders: readonly string[] = [],
+): OutboundRemasker {
+  const exactMap = new Map<string, string>();
+  const protectedSet = new Set<string>(extraProtectedPlaceholders);
+
+  for (const [placeholder, original] of entries) {
+    if (placeholder) protectedSet.add(placeholder);
+    if (original && !exactMap.has(original)) {
+      exactMap.set(original, placeholder);
+    }
+  }
+
+  const ordered: Array<[placeholder: string, original: string]> = [...exactMap.entries()]
+    .sort(([a], [b]) => b.length - a.length)
+    .map(([original, placeholder]) => [placeholder, original]);
+  const protectedPlaceholders = [...protectedSet];
+
+  function findMatches(text: string): OutboundRemaskMatch[] {
+    if (!text || ordered.length === 0) return [];
+
+    const protectedSpans = findProtectedPlaceholderSpans(text, protectedPlaceholders);
+    const candidates: OutboundRemaskMatch[] = [];
+
+    for (const [placeholder, original] of ordered) {
+      let pos = 0;
+      const limit = text.length - original.length;
+      while (pos <= limit) {
+        const start = text.indexOf(original, pos);
+        if (start === -1) break;
+        const end = start + original.length;
+
+        const protectedOverlap = findOverlappingProtectedSpan(protectedSpans, start, end);
+        if (protectedOverlap) {
+          pos = Math.max(start + 1, protectedOverlap.end);
+          continue;
+        }
+
+        if (hasAsciiAlnumBoundaries(text, start, end)) {
+          candidates.push({ start, end, original, placeholder });
+        }
+        pos = start + 1;
+      }
+    }
+
+    if (candidates.length <= 1) return candidates;
+
+    candidates.sort((a, b) => b.original.length - a.original.length || a.start - b.start);
+
+    // Maintain disjoint selected matches sorted by `start` so overlap checks stay O(log N).
+    const selected: OutboundRemaskMatch[] = [];
+    for (const candidate of candidates) {
+      let lo = 0;
+      let hi = selected.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (selected[mid].start < candidate.start) {
+          lo = mid + 1;
+        } else {
+          hi = mid;
+        }
+      }
+      if (
+        (lo > 0 && selected[lo - 1].end > candidate.start) ||
+        (lo < selected.length && candidate.end > selected[lo].start)
+      ) {
+        continue;
+      }
+      selected.splice(lo, 0, candidate);
+    }
+
+    return selected;
+  }
+
+  function remaskText(text: string): string {
+    const matches = findMatches(text);
+    if (matches.length === 0) return text;
+
+    const parts: string[] = [];
+    let cursor = 0;
+    for (const match of matches) {
+      parts.push(text.slice(cursor, match.start), match.placeholder);
+      cursor = match.end;
+    }
+    parts.push(text.slice(cursor));
+    return parts.join("");
+  }
+
+  return {
+    entries: ordered,
+    exactMap,
+    protectedPlaceholders,
+    findMatches,
+    remaskText,
+  };
+}
+
+/**
+ * Builds a single-pass outbound remasker from one or more placeholder contexts.
+ * Existing placeholders (reversible `[[TYPE_ID]]`, irreversible `[REDACTED_TYPE]`,
+ * and active context placeholders) are never rewritten, and ASCII alphanumeric
+ * values respect alphanumeric boundaries so short numbers/tokens cannot shred
+ * dates, IDs, or existing placeholders.
+ */
+export function createOutboundRemasker(
+  contexts: readonly (PlaceholderContext | undefined)[],
+): OutboundRemasker {
+  return createOutboundRemaskerFromEntries(
+    getOutboundRemaskEntries(contexts),
+    getProtectedPlaceholders(contexts),
+  );
+}
+
 export function hasMaskedValues(context: PlaceholderContext | undefined): boolean {
   if (!context) return false;
   if (Object.keys(context.mapping).length > 0) return true;

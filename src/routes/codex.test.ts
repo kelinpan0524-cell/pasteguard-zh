@@ -664,4 +664,117 @@ describe("Codex proxy", () => {
     expect(calls[0].headers.has("connection")).toBe(false);
     expect(calls[0].headers.has("x-client-connection")).toBe(false);
   });
+
+  test("does not corrupt placeholders containing digits when a single-digit PII entity is also mapped", async () => {
+    const person = "林示例";
+    const userText = `请联系 ${person}`;
+    const toolText = "月薪\n1";
+    const personStart = userText.indexOf(person);
+    const digitStart = toolText.indexOf("1");
+    const personEntity = {
+      entity_type: "PERSON",
+      start: personStart,
+      end: personStart + person.length,
+      score: 0.99,
+    };
+    const salaryEntity = {
+      entity_type: "SALARY",
+      start: digitStart,
+      end: digitStart + 1,
+      score: 1.0,
+    };
+
+    mockAnalyzeRequest.mockResolvedValueOnce({
+      hasPII: true,
+      spanEntities: [[personEntity], [salaryEntity]],
+      allEntities: [personEntity, salaryEntity],
+      scanTimeMs: 2,
+    });
+
+    const calls: CapturedRequest[] = [];
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const request = input instanceof Request ? input : new Request(input, init);
+      const bodyText = await request.text();
+      calls.push({
+        url: request.url,
+        method: request.method,
+        headers: new Headers(request.headers),
+        body: bodyText,
+      });
+      const parsedBody = JSON.parse(bodyText) as {
+        input: Array<{ content?: Array<{ text: string }> }>;
+      };
+      // Echo back the exact masked token sent upstream, just like a real LLM.
+      const echoedToken = parsedBody.input[0].content![0].text.replace("请联系 ", "");
+      const sse = [
+        `data: ${JSON.stringify({
+          type: "response.function_call_arguments.done",
+          item_id: "fc_1",
+          output_index: 0,
+          arguments: JSON.stringify({ person: echoedToken }),
+        })}`,
+        "",
+        `data: ${JSON.stringify({
+          type: "response.output_text.delta",
+          item_id: "msg_1",
+          output_index: 1,
+          content_index: 0,
+          delta: `已找到 ${echoedToken}`,
+        })}`,
+        "",
+        `data: ${JSON.stringify({
+          type: "response.completed",
+          response: { id: "resp_1", status: "completed", output: [] },
+        })}`,
+        "",
+        "",
+      ].join("\n");
+      return new Response(sse, {
+        status: 200,
+        headers: { "Content-Type": "text/event-stream" },
+      });
+    }) as typeof fetch;
+
+    const res = await app.request("/codex/responses", {
+      method: "POST",
+      body: JSON.stringify({
+        model: "gpt-5.5",
+        stream: true,
+        input: [
+          {
+            type: "message",
+            role: "user",
+            content: [{ type: "input_text", text: userText }],
+          },
+          {
+            type: "function_call_output",
+            call_id: "call_1",
+            output: toolText,
+          },
+        ],
+      }),
+      headers: {
+        Authorization: "Bearer chatgpt-token",
+        "Content-Type": "application/json",
+      },
+    });
+
+    expect(res.status).toBe(200);
+    const forwarded = JSON.parse(calls[0].body) as {
+      input: Array<{ content?: Array<{ text: string }>; output?: string }>;
+    };
+    // `[[PERSON_1]]` contains `"1"`, which must NOT be overwritten by `[[SALARY_1]]`.
+    expect(forwarded.input[0].content?.[0].text).toBe("请联系 [[PERSON_1]]");
+    expect(forwarded.input[1].output).toBe("月薪\n[[SALARY_1]]");
+
+    const responseText = await res.text();
+    const events = responseText
+      .split("\n")
+      .filter((line) => line.startsWith("data: "))
+      .map((line) => JSON.parse(line.slice(6)) as Record<string, unknown>);
+    const fnDone = events.find((e) => e.type === "response.function_call_arguments.done");
+    const textDelta = events.find((e) => e.type === "response.output_text.delta");
+    expect(JSON.parse(String(fnDone?.arguments))).toEqual({ person });
+    expect(textDelta?.delta).toBe(`已找到 ${person}`);
+  });
 });

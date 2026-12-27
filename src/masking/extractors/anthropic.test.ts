@@ -84,6 +84,57 @@ describe("Anthropic Text Extractor", () => {
         ],
       });
     });
+
+    test("preserves existing placeholders and performs single-pass remasking without nesting", () => {
+      const context: PlaceholderContext = {
+        mapping: {
+          "[[PERSON_779482]]": "林示例",
+          "[[SALARY_ffa80e]]": "8",
+          "[[ORG_NAME_a1b2c3]]": "KEY",
+        },
+        reverseMapping: {
+          林示例: "[[PERSON_779482]]",
+          "8": "[[SALARY_ffa80e]]",
+          KEY: "[[ORG_NAME_a1b2c3]]",
+        },
+        counters: { PERSON: 1, SALARY: 1, ORG_NAME: 1 },
+        irreversiblePlaceholders: ["[REDACTED_API_KEY_SK]"],
+      };
+      const request = createRequest([
+        {
+          role: "assistant",
+          content: [
+            {
+              type: "tool_use",
+              id: "tool_guard",
+              name: "search_notes",
+              input: {
+                existing: "[[PERSON_779482]]",
+                plain: "找林示例核对 2026-12-28 成本 8 元",
+                redacted: "[REDACTED_API_KEY_SK]",
+                org: "KEY",
+                exactNum: 8,
+                otherNum: 18,
+              },
+            },
+          ],
+        },
+      ]);
+
+      const result = remaskAnthropicToolUseHistory(request, context);
+      const block = (
+        result.messages[0].content as Array<{ type: string; input: Record<string, unknown> }>
+      )[0];
+
+      expect(block.input).toEqual({
+        existing: "[[PERSON_779482]]",
+        plain: "找[[PERSON_779482]]核对 2026-12-28 成本 [[SALARY_ffa80e]] 元",
+        redacted: "[REDACTED_API_KEY_SK]",
+        org: "[[ORG_NAME_a1b2c3]]",
+        exactNum: "[[SALARY_ffa80e]]",
+        otherNum: 18,
+      });
+    });
   });
 
   describe("extractTexts", () => {

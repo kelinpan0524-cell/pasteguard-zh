@@ -331,6 +331,62 @@ describe("OpenAI Text Extractor", () => {
       expect(toolCalls[1].function.arguments).toBe('{"email":"[[EMAIL_ADDRESS_1]]');
       expect(toolCalls[2].function.arguments).toBe(unsafeMalformed);
     });
+
+    test("preserves existing placeholders and ASCII boundaries when short known values exist", () => {
+      const context: PlaceholderContext = {
+        mapping: {
+          "[[PERSON_779482]]": "林示例",
+          "[[SALARY_ffa80e]]": "8",
+          "[[ORG_NAME_a1b2c3]]": "KEY",
+        },
+        reverseMapping: {
+          林示例: "[[PERSON_779482]]",
+          "8": "[[SALARY_ffa80e]]",
+          KEY: "[[ORG_NAME_a1b2c3]]",
+        },
+        counters: { PERSON: 1, SALARY: 1, ORG_NAME: 1 },
+        irreversiblePlaceholders: ["[REDACTED_API_KEY_SK]"],
+      };
+      const request = createRequest([
+        {
+          role: "assistant",
+          content: null,
+          tool_calls: [
+            {
+              id: "call_nested_guard",
+              type: "function",
+              function: {
+                name: "query",
+                arguments: JSON.stringify({
+                  existing: "[[PERSON_779482]]",
+                  plain: "林示例",
+                  redacted: "[REDACTED_API_KEY_SK]",
+                  date: "2026-12-28",
+                  num: 8,
+                  standalone: "成本 8 元",
+                  org: "KEY",
+                }),
+              },
+            },
+          ],
+          // biome-ignore lint/suspicious/noExplicitAny: testing passthrough tool-call arguments
+        } as any,
+      ]);
+
+      const result = remaskOpenAIToolCallArguments(request, [context]);
+      // biome-ignore lint/suspicious/noExplicitAny: inspecting passthrough tool-call arguments
+      const args = JSON.parse((result.messages[0] as any).tool_calls[0].function.arguments);
+
+      expect(args).toEqual({
+        existing: "[[PERSON_779482]]",
+        plain: "[[PERSON_779482]]",
+        redacted: "[REDACTED_API_KEY_SK]",
+        date: "2026-12-28",
+        num: "[[SALARY_ffa80e]]",
+        standalone: "成本 [[SALARY_ffa80e]] 元",
+        org: "[[ORG_NAME_a1b2c3]]",
+      });
+    });
   });
 
   describe("unmaskResponse", () => {

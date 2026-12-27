@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { type ResponsesRequest, responsesExtractor } from "./responses";
+import type { PlaceholderContext } from "../context";
+import { type ResponsesRequest, remaskResponsesKnownValues, responsesExtractor } from "./responses";
 
 describe("Responses Text Extractor", () => {
   test("infers roles for instructions, messages, tools, and MCP items", () => {
@@ -103,5 +104,84 @@ describe("Responses Text Extractor", () => {
         text: "Shell output for Dana dana@example.com",
       },
     ]);
+  });
+
+  test("remaskResponsesKnownValues preserves existing placeholders and ASCII boundaries in a single pass", () => {
+    const piiContext: PlaceholderContext = {
+      mapping: {
+        "[[PERSON_779482]]": "林示例",
+        "[[SALARY_ffa80e]]": "8",
+        "[[ORG_NAME_a1b2c3]]": "KEY",
+      },
+      reverseMapping: {
+        林示例: "[[PERSON_779482]]",
+        "8": "[[SALARY_ffa80e]]",
+        KEY: "[[ORG_NAME_a1b2c3]]",
+      },
+      counters: { PERSON: 1, SALARY: 1, ORG_NAME: 1 },
+      irreversiblePlaceholders: ["[REDACTED_API_KEY_SK]"],
+    };
+
+    const request: ResponsesRequest = {
+      model: "gpt-5.5",
+      input: [
+        {
+          type: "message",
+          role: "user",
+          content: [
+            {
+              type: "input_text",
+              text: "已脱敏 [[PERSON_779482]] 和 [REDACTED_API_KEY_SK]，历史未脱敏林示例，日期 2026-12-28，单号 order18928，成本 8 元，KEY 值",
+            },
+          ],
+        },
+        {
+          type: "function_call",
+          id: "fc_1",
+          call_id: "call_1",
+          name: "lookup",
+          arguments: JSON.stringify({
+            masked: "[[PERSON_779482]]",
+            plain: "林示例",
+            secret: "[REDACTED_API_KEY_SK]",
+            date: "2026-12-28",
+            orderId: "order18928",
+            exactNum: 8,
+            otherNum: 18928,
+            unitText: "成本8元",
+          }),
+        },
+        {
+          type: "function_call",
+          id: "fc_malformed",
+          call_id: "call_malformed",
+          name: "lookup",
+          arguments: '{"masked":"[[PERSON_779482]]","plain":"林示例","date":"2026-12-28"',
+        },
+      ],
+    };
+
+    const remasked = remaskResponsesKnownValues(request, piiContext);
+    const items = remasked.input as Array<{
+      content?: Array<{ text: string }>;
+      arguments?: string;
+    }>;
+
+    expect(items[0].content?.[0].text).toBe(
+      "已脱敏 [[PERSON_779482]] 和 [REDACTED_API_KEY_SK]，历史未脱敏[[PERSON_779482]]，日期 2026-12-28，单号 order18928，成本 [[SALARY_ffa80e]] 元，[[ORG_NAME_a1b2c3]] 值",
+    );
+    expect(JSON.parse(items[1].arguments!)).toEqual({
+      masked: "[[PERSON_779482]]",
+      plain: "[[PERSON_779482]]",
+      secret: "[REDACTED_API_KEY_SK]",
+      date: "2026-12-28",
+      orderId: "order18928",
+      exactNum: "[[SALARY_ffa80e]]",
+      otherNum: 18928,
+      unitText: "成本[[SALARY_ffa80e]]元",
+    });
+    expect(items[2].arguments).toBe(
+      '{"masked":"[[PERSON_779482]]","plain":"[[PERSON_779482]]","date":"2026-12-28"',
+    );
   });
 });
