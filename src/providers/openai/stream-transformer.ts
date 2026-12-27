@@ -31,6 +31,16 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
 }
 
+function hasOtherDeltaFields(delta: Record<string, unknown>): boolean {
+  for (const [key, value] of Object.entries(delta)) {
+    if (key === "content" || key === "reasoning_content") continue;
+    if (value === undefined || value === null || value === "") continue;
+    if (Array.isArray(value) && value.length === 0) continue;
+    return true;
+  }
+  return false;
+}
+
 function getSyntheticEventMetadata(event: Record<string, unknown>): EventMetadata {
   const metadata: EventMetadata = {};
   for (const key of SYNTHETIC_EVENT_METADATA_KEYS) {
@@ -48,9 +58,27 @@ export function createUnmaskingStream(
   const decoder = new TextDecoder();
   const encoder = new TextEncoder();
   let lineBuffer = "";
-  const restorer = new StreamRestorer({ piiContext, secretsContext, config });
-  const reasoningRestorer = new StreamRestorer({ piiContext, secretsContext, config });
+  const contentRestorers = new Map<number, StreamRestorer>();
+  const reasoningRestorers = new Map<number, StreamRestorer>();
   const argumentChannelsByPosition = new Map<string, ToolArgumentChannel>();
+
+  function getContentRestorer(choiceIndex: number): StreamRestorer {
+    let restorer = contentRestorers.get(choiceIndex);
+    if (!restorer) {
+      restorer = new StreamRestorer({ piiContext, secretsContext, config });
+      contentRestorers.set(choiceIndex, restorer);
+    }
+    return restorer;
+  }
+
+  function getReasoningRestorer(choiceIndex: number): StreamRestorer {
+    let restorer = reasoningRestorers.get(choiceIndex);
+    if (!restorer) {
+      restorer = new StreamRestorer({ piiContext, secretsContext, config });
+      reasoningRestorers.set(choiceIndex, restorer);
+    }
+    return restorer;
+  }
   const formatValue = createRestoreFormatter(config);
   const formatArgumentValue = (original: string) =>
     JSON.stringify(formatValue ? formatValue(original) : original).slice(1, -1);
@@ -232,40 +260,44 @@ export function createUnmaskingStream(
       }
 
       function flushReasoning() {
-        const flushed = reasoningRestorer.flush();
+        for (const [choiceIndex, reasoningRestorer] of reasoningRestorers.entries()) {
+          const flushed = reasoningRestorer.flush();
 
-        if (flushed) {
-          enqueueEvent({
-            id: `flush-reasoning-${Date.now()}`,
-            object: "chat.completion.chunk",
-            created: Math.floor(Date.now() / 1000),
-            choices: [
-              {
-                index: 0,
-                delta: { reasoning_content: flushed },
-                finish_reason: null,
-              },
-            ],
-          });
+          if (flushed) {
+            enqueueEvent({
+              id: `flush-reasoning-${Date.now()}`,
+              object: "chat.completion.chunk",
+              created: Math.floor(Date.now() / 1000),
+              choices: [
+                {
+                  index: choiceIndex,
+                  delta: { reasoning_content: flushed },
+                  finish_reason: null,
+                },
+              ],
+            });
+          }
         }
       }
 
       function flushContent() {
-        const flushed = restorer.flush();
+        for (const [choiceIndex, contentRestorer] of contentRestorers.entries()) {
+          const flushed = contentRestorer.flush();
 
-        if (flushed) {
-          enqueueEvent({
-            id: `flush-${Date.now()}`,
-            object: "chat.completion.chunk",
-            created: Math.floor(Date.now() / 1000),
-            choices: [
-              {
-                index: 0,
-                delta: { content: flushed },
-                finish_reason: null,
-              },
-            ],
-          });
+          if (flushed) {
+            enqueueEvent({
+              id: `flush-${Date.now()}`,
+              object: "chat.completion.chunk",
+              created: Math.floor(Date.now() / 1000),
+              choices: [
+                {
+                  index: choiceIndex,
+                  delta: { content: flushed },
+                  finish_reason: null,
+                },
+              ],
+            });
+          }
         }
       }
 
@@ -291,53 +323,94 @@ export function createUnmaskingStream(
           try {
             const parsed = JSON.parse(data);
             const hasRestoredToolArguments = isRecord(parsed) && restoreToolArguments(parsed);
-            const delta =
-              isRecord(parsed) &&
-              Array.isArray(parsed.choices) &&
-              isRecord(parsed.choices[0]) &&
-              isRecord(parsed.choices[0].delta)
-                ? parsed.choices[0].delta
-                : undefined;
-            const reasoning = delta?.reasoning_content;
-            const content = delta?.content;
 
             let touchedTextDelta = false;
             let hasVisibleTextDelta = false;
+            let hasFinishingChoice = false;
+            let hasOtherPayload = false;
 
-            if (delta && typeof reasoning === "string" && reasoning !== "") {
-              touchedTextDelta = true;
-              const restoredReasoning = reasoningRestorer.restoreChunk(reasoning);
-              delta.reasoning_content = restoredReasoning;
-              if (restoredReasoning) hasVisibleTextDelta = true;
-            }
+            if (isRecord(parsed) && Array.isArray(parsed.choices)) {
+              for (let idx = 0; idx < parsed.choices.length; idx++) {
+                const choiceValue = parsed.choices[idx];
+                if (!isRecord(choiceValue) || !isRecord(choiceValue.delta)) continue;
 
-            if (delta && typeof content === "string" && content !== "") {
-              touchedTextDelta = true;
-              const text = restorer.restoreChunk(content);
-              delta.content = text;
-              if (text) hasVisibleTextDelta = true;
-            } else if (delta && Array.isArray(content)) {
-              touchedTextDelta = true;
-              const processedContent = content.flatMap((part: OpenAIContentPart) => {
-                if (part.type !== "text" || typeof part.text !== "string") {
-                  return [part];
+                const choiceIndex = typeof choiceValue.index === "number" ? choiceValue.index : idx;
+                const finishing =
+                  choiceValue.finish_reason !== null && choiceValue.finish_reason !== undefined;
+                if (finishing) hasFinishingChoice = true;
+                const delta = choiceValue.delta;
+                if (hasOtherDeltaFields(delta)) hasOtherPayload = true;
+                const reasoning = delta.reasoning_content;
+                const content = delta.content;
+
+                if (typeof reasoning === "string" && reasoning !== "") {
+                  touchedTextDelta = true;
+                  const reasoningRestorer = getReasoningRestorer(choiceIndex);
+                  let restoredReasoning = reasoningRestorer.restoreChunk(reasoning);
+                  if (finishing) restoredReasoning += reasoningRestorer.flush();
+                  delta.reasoning_content = restoredReasoning;
+                  if (restoredReasoning) hasVisibleTextDelta = true;
+                } else if (finishing) {
+                  const flushedReasoning = reasoningRestorers.get(choiceIndex)?.flush();
+                  if (flushedReasoning) {
+                    touchedTextDelta = true;
+                    hasVisibleTextDelta = true;
+                    delta.reasoning_content = flushedReasoning;
+                  }
                 }
 
-                const text = restorer.restoreChunk(part.text);
+                if (typeof content === "string" && content !== "") {
+                  touchedTextDelta = true;
+                  const contentRestorer = getContentRestorer(choiceIndex);
+                  let text = contentRestorer.restoreChunk(content);
+                  if (finishing) text += contentRestorer.flush();
+                  delta.content = text;
+                  if (text) hasVisibleTextDelta = true;
+                } else if (Array.isArray(content)) {
+                  touchedTextDelta = true;
+                  const contentRestorer = getContentRestorer(choiceIndex);
+                  const processedContent = content.flatMap((part: OpenAIContentPart) => {
+                    if (part.type !== "text" || typeof part.text !== "string") {
+                      return [part];
+                    }
 
-                if (!text) {
-                  return [];
+                    const text = contentRestorer.restoreChunk(part.text);
+
+                    if (!text) {
+                      return [];
+                    }
+
+                    return [{ ...part, text }];
+                  });
+                  if (finishing) {
+                    const flushedContent = contentRestorer.flush();
+                    if (flushedContent) {
+                      processedContent.push({ type: "text", text: flushedContent });
+                    }
+                  }
+
+                  delta.content = processedContent;
+                  if (processedContent.length > 0) hasVisibleTextDelta = true;
+                } else if (finishing) {
+                  const flushedContent = contentRestorers.get(choiceIndex)?.flush();
+                  if (flushedContent) {
+                    touchedTextDelta = true;
+                    hasVisibleTextDelta = true;
+                    delta.content = flushedContent;
+                  }
                 }
-
-                return [{ ...part, text }];
-              });
-
-              delta.content = processedContent;
-              if (processedContent.length > 0) hasVisibleTextDelta = true;
+              }
             }
 
             if (touchedTextDelta) {
-              if (hasVisibleTextDelta || hasRestoredToolArguments) enqueueEvent(parsed);
+              if (
+                hasVisibleTextDelta ||
+                hasRestoredToolArguments ||
+                hasFinishingChoice ||
+                hasOtherPayload
+              ) {
+                enqueueEvent(parsed);
+              }
             } else if (hasRestoredToolArguments) {
               enqueueEvent(parsed);
             } else {

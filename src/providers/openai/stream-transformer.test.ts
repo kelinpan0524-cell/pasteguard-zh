@@ -801,4 +801,106 @@ describe("createUnmaskingStream", () => {
     expect(output).not.toContain("[[PERSON_1]]");
     expect(output).not.toContain("[[EMAIL_ADDRESS_1]]");
   });
+
+  test("flushes buffered content on finish_reason and isolates multiple choice indices", async () => {
+    const context = createMaskingContext();
+    context.mapping["[[PERSON_1]]"] = "Alice";
+    context.mapping["[[PERSON_2]]"] = "Bob";
+
+    const chunks = [
+      createSSEEvent({
+        choices: [
+          { index: 0, delta: { content: "Hi [[PERSON_1]] [" }, finish_reason: null },
+          { index: 1, delta: { content: "Yo [[PERSON_" }, finish_reason: null },
+        ],
+      }),
+      createSSEEvent({
+        choices: [
+          { index: 0, delta: {}, finish_reason: "stop" },
+          { index: 1, delta: { content: "2]]!" }, finish_reason: "stop" },
+        ],
+      }),
+    ];
+
+    const output = await consumeStream(
+      createUnmaskingStream(createSSEStream(chunks), context, defaultConfig),
+    );
+    const events = parseJsonEvents(output);
+
+    const choice0 = events
+      .flatMap((e) => e.choices)
+      .filter((c) => c.index === 0)
+      .map((c) => c.delta.content ?? "")
+      .join("");
+    const choice1 = events
+      .flatMap((e) => e.choices)
+      .filter((c) => c.index === 1)
+      .map((c) => c.delta.content ?? "")
+      .join("");
+
+    expect(choice0).toBe("Hi Alice [");
+    expect(choice1).toBe("Yo Bob!");
+    // Buffered "[" on choice 0 must already be flushed on the finish_reason chunk itself.
+    expect(events).toHaveLength(2);
+    expect(events[1].choices[0].finish_reason).toBe("stop");
+    expect(events[1].choices[0].delta.content).toBe("[");
+  });
+
+  test("preserves tool-call id and name in choice 0 when choice 1 buffers a partial placeholder", async () => {
+    const context = createMaskingContext();
+    context.mapping["[[PERSON_1]]"] = "Jane";
+
+    const chunks = [
+      createSSEEvent({
+        choices: [
+          {
+            index: 0,
+            delta: {
+              tool_calls: [
+                {
+                  index: 0,
+                  id: "call_abc",
+                  type: "function",
+                  function: { name: "lookup" },
+                },
+              ],
+            },
+            finish_reason: null,
+          },
+          { index: 1, delta: { content: "[[PER" }, finish_reason: null },
+        ],
+      }),
+      createSSEEvent({
+        choices: [
+          {
+            index: 0,
+            delta: { tool_calls: [{ index: 0, function: { arguments: "{}" } }] },
+            finish_reason: "tool_calls",
+          },
+          { index: 1, delta: { content: "SON_1]]" }, finish_reason: "stop" },
+        ],
+      }),
+      "data: [DONE]\n\n",
+    ];
+
+    const output = await consumeStream(
+      createUnmaskingStream(createSSEStream(chunks), context, defaultConfig),
+    );
+    const events = parseJsonEvents(output);
+
+    expect(events).toHaveLength(2);
+    expect(events[0].choices[0].delta.tool_calls?.[0]).toEqual({
+      index: 0,
+      id: "call_abc",
+      type: "function",
+      function: { name: "lookup" },
+    });
+    expect(collectToolArguments(events, 0, 0)).toBe("{}");
+    const choice1Text = events
+      .flatMap((e) => e.choices)
+      .filter((c) => c.index === 1)
+      .map((c) => c.delta.content ?? "")
+      .join("");
+    expect(choice1Text).toBe("Jane");
+  });
 });

@@ -1,8 +1,12 @@
-import { type Config, getConfig } from "../config";
+import { type Config, getConfig, getConfigRevision } from "../config";
 import type { PlaceholderContext } from "../masking/context";
 import { sanitizeOutboundToolDescriptions } from "../masking/tools-sanitizer";
 import type { RequestExtractor } from "../masking/types";
-import { getPIIDetector } from "../pii/detect";
+import {
+  DEFAULT_CACHE_MAX_ENTRIES,
+  DEFAULT_CACHE_TTL_SECONDS,
+  getPIIDetector,
+} from "../pii/detect";
 import { detectPII, maskPII, type PIIDetectResult } from "../pii/request";
 import {
   processSecretsRequest,
@@ -107,6 +111,32 @@ export async function processPrivacyPipeline<TRequest, TResponse>(
             ? detector.detectPII(text, { strictAllPrices: options.strictAllPrices })
             : detector.detectPII(text)
       : undefined;
+    const detectToolPIIMany =
+      piiEnabled && typeof detector.detectPIIMany === "function"
+        ? (texts: readonly string[]) =>
+            options?.strictAllPrices !== undefined
+              ? detector.detectPIIMany(texts, { strictAllPrices: options.strictAllPrices })
+              : detector.detectPIIMany(texts)
+        : undefined;
+    const piiCacheMaxEntries =
+      fallback?.pii_detection.cache_max_entries ?? DEFAULT_CACHE_MAX_ENTRIES;
+    const piiCacheTtlSeconds =
+      fallback?.pii_detection.cache_ttl_seconds ?? DEFAULT_CACHE_TTL_SECONDS;
+    const cleanCacheEnabled = piiCacheMaxEntries > 0 && piiCacheTtlSeconds > 0;
+    // Scope clean-description cache only when backed by the real detector, active config
+    // revision, and enabled PII cache limits.
+    const cleanCacheScopeKey =
+      cleanCacheEnabled && detectToolPIIMany && fallback && config === fallback
+        ? JSON.stringify([
+            getConfigRevision(),
+            piiEnabled,
+            Boolean(options?.strictAllPrices),
+            config.secrets_detection.enabled,
+            config.secrets_detection.action,
+            config.secrets_detection.entities,
+          ])
+        : undefined;
+    const cleanCacheTtlMs = piiCacheTtlSeconds * 1000;
 
     try {
       const sanitized = await sanitizeOutboundToolDescriptions(
@@ -118,6 +148,9 @@ export async function processPrivacyPipeline<TRequest, TResponse>(
           piiContext: piiMaskingContext,
           secretsContext: secretsResult.maskingContext,
           detectPII: detectToolPII,
+          detectPIIMany: detectToolPIIMany,
+          cleanCacheScopeKey,
+          cleanCacheTtlMs,
         },
       );
 

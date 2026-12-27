@@ -405,6 +405,16 @@ def test_astrlink_guard_live_onnx_and_unicode_token_windowing(monkeypatch, tmp_p
         assert "fake.person@example.test" in tail_by_t.get(EMAIL_ADDRESS, [])
         assert any("Sarah" in v for v in tail_by_t.get(PERSON, []))
 
+        # Regression: detect_astrlink_batch matches detect_astrlink from a cold window cache
+        astrlink_layer._clear_window_cache()
+        batch_inputs = [text, "", expanded_text, text]
+        batch_spans = astrlink_layer.detect_astrlink_batch(batch_inputs, score_threshold=0.7)
+        assert len(batch_spans) == len(batch_inputs)
+        assert batch_spans[1] == []
+        assert batch_spans[0] == astrlink_layer.detect_astrlink(text, score_threshold=0.7)
+        assert batch_spans[2] == tail_spans
+        assert batch_spans[3] == batch_spans[0]
+
         r_strict = tc.post(
             "/analyze", json={"text": text, "score_threshold": 0.7, "strict_all_prices": True}
         )

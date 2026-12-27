@@ -347,19 +347,71 @@ export function restorePlaceholders(
   context: PlaceholderContext,
   formatValue?: (original: string) => string,
 ): string {
-  let result = text;
+  const keys = Object.keys(context.mapping);
+  if (!text || keys.length === 0) return text;
 
-  // Sort placeholders by length descending to avoid partial replacements
-  const placeholders = Object.keys(context.mapping).sort((a, b) => b.length - a.length);
-
-  for (const placeholder of placeholders) {
-    const originalValue = context.mapping[placeholder];
-    const replacement = formatValue ? formatValue(originalValue) : originalValue;
-    // Replace all occurrences of the placeholder
-    result = result.split(placeholder).join(replacement);
+  // Fast path: standard placeholders contain "[" so plain chunks skip sorting and scanning.
+  if (!text.includes("[") && keys.every((key) => key.includes("["))) {
+    return text;
   }
 
-  return result;
+  // Single-pass non-overlapping restoration (longest placeholder wins on overlap)
+  // prevents a restored value containing another placeholder literal from being
+  // re-substituted on a subsequent iteration.
+  const placeholders = keys.sort((a, b) => b.length - a.length);
+  const candidates: Array<{ start: number; end: number; placeholder: string }> = [];
+
+  for (const placeholder of placeholders) {
+    if (!placeholder) continue;
+    let pos = 0;
+    const limit = text.length - placeholder.length;
+    while (pos <= limit) {
+      const start = text.indexOf(placeholder, pos);
+      if (start === -1) break;
+      candidates.push({ start, end: start + placeholder.length, placeholder });
+      pos = start + placeholder.length;
+    }
+  }
+
+  if (candidates.length === 0) return text;
+
+  let selected: Array<{ start: number; end: number; placeholder: string }>;
+  if (candidates.length === 1) {
+    selected = candidates;
+  } else {
+    candidates.sort((a, b) => b.placeholder.length - a.placeholder.length || a.start - b.start);
+    selected = [];
+    for (const candidate of candidates) {
+      let lo = 0;
+      let hi = selected.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (selected[mid].start < candidate.start) {
+          lo = mid + 1;
+        } else {
+          hi = mid;
+        }
+      }
+      if (
+        (lo > 0 && selected[lo - 1].end > candidate.start) ||
+        (lo < selected.length && candidate.end > selected[lo].start)
+      ) {
+        continue;
+      }
+      selected.splice(lo, 0, candidate);
+    }
+  }
+
+  const parts: string[] = [];
+  let cursor = 0;
+  for (const match of selected) {
+    const originalValue = context.mapping[match.placeholder];
+    const replacement = formatValue ? formatValue(originalValue) : originalValue;
+    parts.push(text.slice(cursor, match.start), replacement);
+    cursor = match.end;
+  }
+  parts.push(text.slice(cursor));
+  return parts.join("");
 }
 
 export function replaceWithPlaceholders<T extends Span>(

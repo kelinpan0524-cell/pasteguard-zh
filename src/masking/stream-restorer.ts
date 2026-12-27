@@ -52,22 +52,22 @@ export class StreamRestorer {
   }
 
   flush(): string {
-    let flushed = "";
+    let pending = "";
 
     if (this.options.piiContext && this.piiBuffer) {
-      flushed = flushMaskingBuffer(this.piiBuffer, this.options.piiContext, this.formatValue);
+      pending = flushMaskingBuffer(this.piiBuffer, this.options.piiContext, this.formatValue);
       this.piiBuffer = "";
     }
 
-    if (this.options.secretsContext && this.secretsBuffer) {
-      flushed += flushMaskingBuffer(
-        this.secretsBuffer,
-        this.options.secretsContext,
-        this.formatValue,
-      );
+    if (this.options.secretsContext) {
+      // secretsBuffer precedes piiBuffer chronologically (pii -> secrets pipeline),
+      // and any text flushed out of piiBuffer still needs to pass through secretsContext.
+      const combined = this.secretsBuffer + pending;
       this.secretsBuffer = "";
+      if (!combined) return "";
+      return flushMaskingBuffer(combined, this.options.secretsContext, this.formatValue);
     }
 
-    return flushed;
+    return pending;
   }
 }

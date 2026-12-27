@@ -156,19 +156,30 @@ def _phone_regions(phone_regions: list[str] | None) -> list[str]:
     return []
 
 
+# Every valid phone number across all regions (including 6-digit IT numbers,
+# vanity "1-800-FLOWERS", and Unicode-hyphen/fullwidth-digit variants) has at
+# least 4 digits (Python `\d` is Unicode-aware). Anchored with `^` + `.match()`
+# so digitless texts scan strictly in O(n) without quadratic `.search()` restarts.
+_HAS_FOUR_DIGITS_RE = re.compile(r"^(?:\D*\d){4}")
+
+
 def _phone(text: str, phone_regions: list[str] | None = None) -> list[Span]:
+    if _HAS_FOUR_DIGITS_RE.match(text) is None:
+        return []
     regions: list[str | None] = []
     regions.extend(_phone_regions(phone_regions))
     if not regions:
         regions.append(None)
     out: list[Span] = []
+    seen_coords: set[tuple[int, int]] = set()
     for candidate_region in regions:
         for match in phonenumbers.PhoneNumberMatcher(
             text, candidate_region, leniency=phonenumbers.Leniency.VALID
         ):
-            span = Span(PHONE_NUMBER, match.start, match.end, 1.0)
-            if not any(s.start == span.start and s.end == span.end for s in out):
-                out.append(span)
+            coord = (match.start, match.end)
+            if coord not in seen_coords:
+                seen_coords.add(coord)
+                out.append(Span(PHONE_NUMBER, match.start, match.end, 1.0))
     out.sort(key=lambda s: (s.start, -(s.end - s.start)))
     return [s for i, s in enumerate(out) if not any(overlaps(s, prev) for prev in out[:i])]
 

@@ -484,4 +484,87 @@ describe("pasteguard-zh protocol-aware tool description sanitizer & smart denyli
       rmSync(fixtureDirectory, { recursive: true, force: true });
     }
   });
+
+  test("sanitizeOutboundToolDescriptions batches PII detection and caches provably clean descriptions", async () => {
+    const batchCalls: string[][] = [];
+    const req = {
+      tools: [
+        {
+          type: "function",
+          function: {
+            name: "clean_tool",
+            description: "Reads synthetic workspace metadata.",
+            parameters: {
+              type: "object",
+              properties: {
+                path: { type: "string", description: "Relative file path." },
+              },
+            },
+          },
+        },
+        {
+          type: "function",
+          function: {
+            name: "contact_tool",
+            description: "Contacts lin@example.com for synthetic updates.",
+            parameters: { type: "object" },
+          },
+        },
+      ],
+    };
+
+    const detectPIIMany = async (texts: readonly string[]) => {
+      batchCalls.push([...texts]);
+      const out = new Map<
+        string,
+        Array<{ entity_type: string; start: number; end: number; score: number }>
+      >();
+      for (const text of texts) {
+        const idx = text.indexOf("lin@example.com");
+        out.set(
+          text,
+          idx >= 0
+            ? [{ entity_type: "EMAIL_ADDRESS", start: idx, end: idx + 15, score: 0.99 }]
+            : [],
+        );
+      }
+      return out;
+    };
+
+    const opts = {
+      denylist: [],
+      secretsConfig: {
+        enabled: true,
+        action: "mask" as const,
+        entities: ["API_KEY_SK" as const],
+        max_scan_chars: 200000,
+        log_detected_types: true,
+        scan_roles: ["user", "system"],
+      },
+      detectPIIMany,
+      cleanCacheScopeKey: `unit-test-scope-${Date.now()}`,
+      cleanCacheTtlMs: 60_000,
+    };
+
+    // Cold call: all 3 descriptions go into ONE single batched detectPIIMany call.
+    const r1 = await sanitizeOutboundToolDescriptions(req, {
+      ...opts,
+      piiContext: createPlaceholderContext(),
+    });
+    expect(batchCalls).toHaveLength(1);
+    expect(batchCalls[0]).toHaveLength(3);
+    expect(r1.request.tools[1].function.description).toContain("[[EMAIL_ADDRESS_1]]");
+    expect(r1.piiContext.mapping["[[EMAIL_ADDRESS_1]]"]).toBe("lin@example.com");
+
+    // Warm call: the 2 provably clean descriptions are skipped, while the dirty description
+    // still runs so the fresh piiContext always gets populated for response restoration.
+    const r2 = await sanitizeOutboundToolDescriptions(req, {
+      ...opts,
+      piiContext: createPlaceholderContext(),
+    });
+    expect(batchCalls).toHaveLength(2);
+    expect(batchCalls[1]).toEqual(["Contacts lin@example.com for synthetic updates."]);
+    expect(r2.request.tools[1].function.description).toContain("[[EMAIL_ADDRESS_1]]");
+    expect(r2.piiContext.mapping["[[EMAIL_ADDRESS_1]]"]).toBe("lin@example.com");
+  });
 });

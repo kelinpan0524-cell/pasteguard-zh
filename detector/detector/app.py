@@ -10,9 +10,16 @@ from fastapi import FastAPI
 from pydantic import BaseModel, Field
 
 from .deterministic import detect_deterministic
-from .entities import STRICT_PRICE, STRICT_PROFIT
+from .entities import STRICT_PRICE, STRICT_PROFIT, Span
 from .merge import merge
-from .semantic_backend import backend_info, detect_semantic, load_semantic_backend
+from .semantic_backend import (
+    backend_info,
+    detect_semantic,
+    detect_semantic_batch,
+    load_semantic_backend,
+)
+
+_DEFAULT_DETECT_SEMANTIC = detect_semantic
 
 MAX_BATCH_TEXTS = 128
 _QUIET_SUCCESS_PATHS = frozenset({"/health", "/analyze", "/analyze/batch"})
@@ -109,6 +116,25 @@ def _resolve_effective_entities(
     return effective_entities
 
 
+def _format_merged_entities(
+    text: str,
+    deterministic: list[Span],
+    semantic: list[Span],
+    effective_entities: list[str] | None,
+) -> list[Entity]:
+    spans = merge(deterministic, semantic, effective_entities, 0.0)
+    to_u16 = _utf16_mapper(text)
+    return [
+        Entity(
+            entity_type=s.entity_type,
+            start=to_u16(s.start),
+            end=to_u16(s.end),
+            score=round(s.score, 4),
+        )
+        for s in spans
+    ]
+
+
 def _analyze_single_text(
     text: str,
     phone_regions: list[str] | None,
@@ -125,17 +151,7 @@ def _analyze_single_text(
         strict_all_prices=strict_all_prices,
     )
     semantic = detect_semantic(text, score_threshold)
-    spans = merge(deterministic, semantic, effective_entities, 0.0)
-    to_u16 = _utf16_mapper(text)
-    return [
-        Entity(
-            entity_type=s.entity_type,
-            start=to_u16(s.start),
-            end=to_u16(s.end),
-            score=round(s.score, 4),
-        )
-        for s in spans
-    ]
+    return _format_merged_entities(text, deterministic, semantic, effective_entities)
 
 
 @asynccontextmanager
@@ -172,18 +188,27 @@ def analyze_batch(req: AnalyzeBatchRequest) -> list[list[Entity]]:
     if not req.texts:
         return []
     effective_entities = _resolve_effective_entities(req.entities, req.strict_all_prices)
-    memo: dict[str, list[Entity]] = {}
-    results: list[list[Entity]] = []
+    unique_texts: list[str] = []
+    seen: set[str] = set()
     for text in req.texts:
-        cached = memo.get(text)
-        if cached is None:
-            cached = _analyze_single_text(
+        if text and text not in seen:
+            seen.add(text)
+            unique_texts.append(text)
+
+    memo: dict[str, list[Entity]] = {"": []}
+    if unique_texts:
+        semantic_batch = (
+            detect_semantic_batch(unique_texts, req.score_threshold)
+            if detect_semantic is _DEFAULT_DETECT_SEMANTIC
+            else [detect_semantic(text, req.score_threshold) for text in unique_texts]
+        )
+        for text, semantic in zip(unique_texts, semantic_batch, strict=True):
+            deterministic = detect_deterministic(
                 text,
                 req.phone_regions,
                 effective_entities,
-                req.score_threshold,
-                req.strict_all_prices,
+                strict_all_prices=req.strict_all_prices,
             )
-            memo[text] = cached
-        results.append(list(cached))
-    return results
+            memo[text] = _format_merged_entities(text, deterministic, semantic, effective_entities)
+
+    return [list(memo[text]) for text in req.texts]
