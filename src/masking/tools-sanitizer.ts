@@ -44,10 +44,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
 export function maskHermesProfilePaths(text: string): string {
   if (!text.includes("/.hermes/profiles/")) return text;
   return text.replace(
@@ -70,6 +66,16 @@ function collectToolNames(tools: unknown[]): string[] {
   return [...names];
 }
 
+function isToolNameBoundaryChar(code: number): boolean {
+  return (
+    (code >= 48 && code <= 57) || // 0-9
+    (code >= 65 && code <= 90) || // A-Z
+    (code >= 97 && code <= 122) || // a-z
+    code === 95 || // _
+    code === 45 // -
+  );
+}
+
 function findProtectedToolNameSpans(
   text: string,
   toolNames: readonly string[],
@@ -78,11 +84,18 @@ function findProtectedToolNameSpans(
 
   const spans: Array<{ start: number; end: number }> = [];
   for (const name of toolNames) {
-    if (!name || !text.includes(name)) continue;
-    const regex = new RegExp(`(?<![A-Za-z0-9_-])${escapeRegExp(name)}(?![A-Za-z0-9_-])`, "g");
-    for (const match of text.matchAll(regex)) {
-      if (match.index === undefined) continue;
-      spans.push({ start: match.index, end: match.index + match[0].length });
+    if (!name) continue;
+    let index = text.indexOf(name);
+    while (index !== -1) {
+      const end = index + name.length;
+      const leftOk = index === 0 || !isToolNameBoundaryChar(text.charCodeAt(index - 1));
+      const rightOk = end === text.length || !isToolNameBoundaryChar(text.charCodeAt(end));
+      if (leftOk && rightOk) {
+        spans.push({ start: index, end });
+        index = text.indexOf(name, end);
+      } else {
+        index = text.indexOf(name, index + 1);
+      }
     }
   }
 

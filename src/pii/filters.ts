@@ -43,12 +43,222 @@ export function findLocalProfilePathEntities(
   return subtractPlaceholderOverlaps(text, matches, knownPlaceholders);
 }
 
-function findLiteralMatches(text: string, pattern: string, type: string): PIIEntity[] {
-  const matches: PIIEntity[] = [];
+const MAX_COMPILED_REGEX_CACHE = 4096;
+const ASCII_PRINTABLE_RE = /^[\x20-\x7e]+$/;
+const ZERO_MIN_QUANTIFIER_RE = /^\{0+(?:,\d*)?\}/;
+const VALID_QUANTIFIER_RE = /^\{\d+(?:,\d*)?\}/;
+const SAFE_PUNCTUATION_ESCAPE_RE = /^[^A-Za-z0-9]$/;
+
+interface CompiledDenylistRegex {
+  regex: RegExp;
+  caseInsensitive: boolean;
+  anchor: string | null;
+}
+
+const compiledDenylistRegexCache = new Map<string, CompiledDenylistRegex>();
+const compiledAnchoredAllowlistRegexCache = new Map<string, RegExp>();
+
+function setBoundedCache<K, V>(cache: Map<K, V>, key: K, value: V): void {
+  if (cache.size >= MAX_COMPILED_REGEX_CACHE) {
+    const oldestKey = cache.keys().next().value;
+    if (oldestKey !== undefined) {
+      cache.delete(oldestKey);
+    }
+  }
+  cache.set(key, value);
+}
+
+/**
+ * Extract a provably required literal substring from a JS regex pattern (non-`/u` mode).
+ *
+ * Soundness guarantee: whenever this returns a non-null `anchor`, every string matched by
+ * `pattern` must contain `anchor` (case-sensitively for `/g`, or ASCII case-insensitively
+ * for `/gi` when `anchor` is pure ASCII). Any complex or ambiguous construct (top-level `|`,
+ * hex/unicode/backreference escapes, unbalanced groups/classes) bails out to `null` so the
+ * caller falls back directly to the precompiled `RegExp`.
+ *
+ * This lets lookbehind-prefixed patterns such as `(?<![A-Za-z0-9])CODE(?![A-Za-z0-9])`
+ * skip non-matching spans via SIMD `indexOf` instead of running character-by-character
+ * lookbehind evaluation in JavaScriptCore/YARR.
+ */
+export function extractRequiredLiteralAnchor(pattern: string): string | null {
+  let best = "";
+  let cur = "";
+  let depth = 0;
+  let inClass = false;
+  let lastAtomWasLiteral = false;
+
+  const flush = () => {
+    if (cur.length > best.length) {
+      best = cur;
+    }
+    cur = "";
+    lastAtomWasLiteral = false;
+  };
+
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i];
+
+    if (inClass) {
+      if (ch === "\\") {
+        i++;
+        continue;
+      }
+      if (ch === "]") {
+        inClass = false;
+      }
+      continue;
+    }
+
+    if (ch === "[") {
+      if (depth === 0) flush();
+      inClass = true;
+      continue;
+    }
+
+    if (ch === "(") {
+      if (depth === 0) flush();
+      depth++;
+      continue;
+    }
+
+    if (ch === ")") {
+      depth--;
+      if (depth < 0) return null;
+      if (depth === 0) {
+        lastAtomWasLiteral = false;
+      }
+      continue;
+    }
+
+    if (depth > 0) {
+      if (ch === "\\") i++;
+      continue;
+    }
+
+    if (ch === "|") {
+      return null;
+    }
+
+    if (ch === "^" || ch === "$" || ch === ".") {
+      flush();
+      continue;
+    }
+
+    if (ch === "?" || ch === "*") {
+      if (lastAtomWasLiteral && cur.length > 0) {
+        cur = cur.slice(0, -1);
+      }
+      flush();
+      continue;
+    }
+
+    if (ch === "+") {
+      flush();
+      continue;
+    }
+
+    if (ch === "{") {
+      const rest = pattern.slice(i);
+      const validQuant = VALID_QUANTIFIER_RE.exec(rest);
+      if (validQuant) {
+        if (ZERO_MIN_QUANTIFIER_RE.test(validQuant[0]) && lastAtomWasLiteral && cur.length > 0) {
+          cur = cur.slice(0, -1);
+        }
+        flush();
+        i += validQuant[0].length - 1;
+      } else {
+        flush();
+      }
+      continue;
+    }
+
+    if (ch === "\\") {
+      const next = pattern[i + 1];
+      if (next === undefined) return null;
+      i++;
+      if (next === "t") {
+        cur += "\t";
+        lastAtomWasLiteral = true;
+      } else if (next === "n") {
+        cur += "\n";
+        lastAtomWasLiteral = true;
+      } else if (next === "r") {
+        cur += "\r";
+        lastAtomWasLiteral = true;
+      } else if ("dDwWsSbB".includes(next)) {
+        flush();
+      } else if (SAFE_PUNCTUATION_ESCAPE_RE.test(next)) {
+        cur += next;
+        lastAtomWasLiteral = true;
+      } else {
+        // Bail out conservatively on \x, \u, \c, \k, \p, \P, backreferences \0-\9, etc.
+        return null;
+      }
+      continue;
+    }
+
+    const code = ch.charCodeAt(0);
+    if (code >= 0xd800 && code <= 0xdfff) {
+      flush();
+      continue;
+    }
+
+    cur += ch;
+    lastAtomWasLiteral = true;
+  }
+
+  if (depth !== 0 || inClass) return null;
+  flush();
+  return best.length >= 2 ? best : null;
+}
+
+function getCompiledDenylistRegex(
+  pattern: string,
+  caseInsensitive: boolean,
+): CompiledDenylistRegex {
+  const key = `${caseInsensitive ? "1" : "0"}\0${pattern}`;
+  const cached = compiledDenylistRegexCache.get(key);
+  if (cached) return cached;
+
+  const regex = new RegExp(pattern, caseInsensitive ? "gi" : "g");
+  const rawAnchor = extractRequiredLiteralAnchor(pattern);
+  // Under JS non-`/u` `/gi`, pure ASCII characters only fold within ASCII, so
+  // `text.toLowerCase().indexOf(anchor.toLowerCase()) === -1` has zero false negatives.
+  const anchor =
+    rawAnchor && (!caseInsensitive || ASCII_PRINTABLE_RE.test(rawAnchor))
+      ? caseInsensitive
+        ? rawAnchor.toLowerCase()
+        : rawAnchor
+      : null;
+
+  const compiled: CompiledDenylistRegex = { regex, caseInsensitive, anchor };
+  setBoundedCache(compiledDenylistRegexCache, key, compiled);
+  return compiled;
+}
+
+function getCompiledAnchoredAllowlistRegex(pattern: string): RegExp {
+  const cached = compiledAnchoredAllowlistRegexCache.get(pattern);
+  if (cached) return cached;
+
+  // Anchor to the whole entity so a partial match can't un-mask a larger detected span.
+  const compiled = new RegExp(`^(?:${pattern})$`);
+  setBoundedCache(compiledAnchoredAllowlistRegexCache, pattern, compiled);
+  return compiled;
+}
+
+/** @internal Exposed for unit tests to verify compilation/caching behavior. */
+export function clearCompiledFilterCaches(): void {
+  compiledDenylistRegexCache.clear();
+  compiledAnchoredAllowlistRegexCache.clear();
+}
+
+function findLiteralMatches(text: string, pattern: string, type: string, out: PIIEntity[]): void {
+  if (!pattern) return;
   let index = text.indexOf(pattern);
 
   while (index !== -1) {
-    matches.push({
+    out.push({
       entity_type: type,
       start: index,
       end: index + pattern.length,
@@ -56,30 +266,31 @@ function findLiteralMatches(text: string, pattern: string, type: string): PIIEnt
     });
     index = text.indexOf(pattern, index + pattern.length);
   }
-
-  return matches;
 }
 
 function findRegexMatches(
   text: string,
-  pattern: string,
+  compiled: CompiledDenylistRegex,
   type: string,
-  caseInsensitive = false,
-): PIIEntity[] {
-  const regex = new RegExp(pattern, caseInsensitive ? "gi" : "g");
-  const matches: PIIEntity[] = [];
+  out: PIIEntity[],
+): void {
+  const { regex } = compiled;
+  regex.lastIndex = 0;
 
-  for (const match of text.matchAll(regex)) {
-    if (match.index === undefined || match[0].length === 0) continue;
-    matches.push({
-      entity_type: type,
-      start: match.index,
-      end: match.index + match[0].length,
-      score: DENYLIST_MATCH_SCORE,
-    });
+  let match = regex.exec(text);
+  while (match !== null) {
+    if (match[0].length === 0) {
+      regex.lastIndex = match.index + 1;
+    } else {
+      out.push({
+        entity_type: type,
+        start: match.index,
+        end: match.index + match[0].length,
+        score: DENYLIST_MATCH_SCORE,
+      });
+    }
+    match = regex.exec(text);
   }
-
-  return matches;
 }
 
 function placeholderSpans(
@@ -159,11 +370,28 @@ export function findDenylistedEntities(
 ): PIIEntity[] {
   if (denylist.length === 0 || !text) return [];
 
-  const matches = denylist.flatMap(({ pattern, type, regex, case_insensitive }) =>
-    regex
-      ? findRegexMatches(text, pattern, type, Boolean(case_insensitive))
-      : findLiteralMatches(text, pattern, type),
-  );
+  const matches: PIIEntity[] = [];
+  let lowerText: string | undefined;
+
+  for (const { pattern, type, regex, case_insensitive } of denylist) {
+    if (!regex) {
+      findLiteralMatches(text, pattern, type, matches);
+      continue;
+    }
+
+    const compiled = getCompiledDenylistRegex(pattern, Boolean(case_insensitive));
+    if (compiled.anchor !== null) {
+      if (compiled.caseInsensitive) {
+        if (lowerText === undefined) lowerText = text.toLowerCase();
+        if (lowerText.indexOf(compiled.anchor) === -1) continue;
+      } else if (text.indexOf(compiled.anchor) === -1) {
+        continue;
+      }
+    }
+
+    findRegexMatches(text, compiled, type, matches);
+  }
+
   const filtered = filterExactAllowlistedEntities(text, matches, allowlist);
   return subtractPlaceholderOverlaps(text, filtered, knownPlaceholders);
 }
@@ -247,8 +475,7 @@ export function filterAllowlistedEntities(
     const detectedText = text.slice(entity.start, entity.end);
     return !allowlist.some(({ pattern, regex }) => {
       if (regex) {
-        // Anchor to the whole entity so a partial match can't un-mask a larger detected span.
-        return new RegExp(`^(?:${pattern})$`).test(detectedText);
+        return getCompiledAnchoredAllowlistRegex(pattern).test(detectedText);
       }
       return detectedText === pattern || containsBoundedLiteral(pattern, detectedText);
     });
@@ -267,7 +494,7 @@ export function filterExactAllowlistedEntities(
     const detectedText = text.slice(entity.start, entity.end);
     return !allowlist.some(({ pattern, regex }) => {
       if (regex) {
-        return new RegExp(`^(?:${pattern})$`).test(detectedText);
+        return getCompiledAnchoredAllowlistRegex(pattern).test(detectedText);
       }
       return detectedText === pattern;
     });
