@@ -435,3 +435,22 @@ def test_astrlink_guard_live_onnx_and_unicode_token_windowing(monkeypatch, tmp_p
     # Clean up global backend reference
     monkeypatch.setattr(semantic_backend, "_backend", None)
     assert astrlink_layer.DEFAULT_MODEL == "QuantumNous/astrlink-guard"
+
+
+def test_bank_context_regex_linear_on_repeated_spaces_and_preserves_separators():
+    import time
+
+    for sample in [
+        "卡号6222021234567890123",
+        "卡号   6222021234567890123",
+        "卡号 :  6222021234567890123",
+        "银行账号：6222 0212 3456 7890 123",
+        "Bank Account = 6222-0212-3456-7890",
+    ]:
+        by_t = _by_type(sample, detect_cn_enterprise(sample))
+        assert BANK_ACCOUNT in by_t
+
+    adversarial = "卡号" + (" " * 10000) + "x"
+    t0 = time.perf_counter()
+    assert detect_cn_enterprise(adversarial) == []
+    assert (time.perf_counter() - t0) < 0.1
