@@ -15,6 +15,9 @@ const SYNTHETIC_EVENT_METADATA_KEYS = [
   "service_tier",
 ] as const;
 
+// Legacy delta.function_call shares the tool-call channels under an index no tool call uses.
+const FUNCTION_CALL_INDEX = -1;
+
 interface ToolArgumentChannel {
   choiceIndex: number;
   toolCallIndex: number;
@@ -142,46 +145,60 @@ export function createUnmaskingStream(
       const choiceIndex = choiceValue.index;
       const finishing =
         choiceValue.finish_reason !== null && choiceValue.finish_reason !== undefined;
-      let toolCalls = Array.isArray(choiceValue.delta.tool_calls)
-        ? choiceValue.delta.tool_calls.map((toolCallValue) => {
-            if (
-              !isRecord(toolCallValue) ||
-              typeof toolCallValue.index !== "number" ||
-              !isRecord(toolCallValue.function) ||
-              typeof toolCallValue.function.arguments !== "string"
-            ) {
-              return toolCallValue;
-            }
+      const { tool_calls, function_call } = choiceValue.delta;
+      let calls: unknown[] = [
+        ...(Array.isArray(tool_calls) ? tool_calls : []),
+        ...(isRecord(function_call)
+          ? [{ index: FUNCTION_CALL_INDEX, function: function_call }]
+          : []),
+      ].map((toolCallValue) => {
+        if (
+          !isRecord(toolCallValue) ||
+          typeof toolCallValue.index !== "number" ||
+          !isRecord(toolCallValue.function) ||
+          typeof toolCallValue.function.arguments !== "string"
+        ) {
+          return toolCallValue;
+        }
 
-            restoredArguments = true;
-            const channel = getArgumentChannel(choiceIndex, toolCallValue.index, metadata);
-            let restored = channel.restorer.restoreChunk(toolCallValue.function.arguments);
-            if (finishing) restored += channel.restorer.flush();
+        restoredArguments = true;
+        const channel = getArgumentChannel(choiceIndex, toolCallValue.index, metadata);
+        let restored = channel.restorer.restoreChunk(toolCallValue.function.arguments);
+        if (finishing) restored += channel.restorer.flush();
 
-            return {
-              ...toolCallValue,
-              function: { ...toolCallValue.function, arguments: restored },
-            };
-          })
-        : undefined;
+        return {
+          ...toolCallValue,
+          function: { ...toolCallValue.function, arguments: restored },
+        };
+      });
 
       if (finishing) {
         const flushedChannels = takeFlushedArgumentChannels(choiceIndex);
         if (flushedChannels.length > 0) {
           restoredArguments = true;
-          toolCalls = mergeFlushedArguments(toolCalls ?? [], flushedChannels);
+          calls = mergeFlushedArguments(calls, flushedChannels);
         }
       }
 
-      if (!toolCalls) return choiceValue;
+      if (calls.length === 0) return choiceValue;
 
       return {
         ...choiceValue,
-        delta: { ...choiceValue.delta, tool_calls: toolCalls },
+        delta: { ...choiceValue.delta, ...toCallFields(calls) },
       };
     });
 
     return restoredArguments;
+  }
+
+  function toCallFields(calls: unknown[]): Record<string, unknown> {
+    const isFunctionCall = (call: unknown) => isRecord(call) && call.index === FUNCTION_CALL_INDEX;
+    const functionCall = calls.find(isFunctionCall) as Record<string, unknown> | undefined;
+    const toolCalls = calls.filter((call) => !isFunctionCall(call));
+    return {
+      ...(toolCalls.length > 0 ? { tool_calls: toolCalls } : {}),
+      ...(functionCall ? { function_call: functionCall.function } : {}),
+    };
   }
 
   function takeFlushedArgumentChannels(choiceIndex?: number): FlushedArgumentChannel[] {
@@ -244,14 +261,9 @@ export function createUnmaskingStream(
             choices: [
               {
                 index: channel.choiceIndex,
-                delta: {
-                  tool_calls: [
-                    {
-                      index: channel.toolCallIndex,
-                      function: { arguments: text },
-                    },
-                  ],
-                },
+                delta: toCallFields([
+                  { index: channel.toolCallIndex, function: { arguments: text } },
+                ]),
                 finish_reason: null,
               },
             ],
@@ -327,12 +339,17 @@ export function createUnmaskingStream(
             let touchedTextDelta = false;
             let hasVisibleTextDelta = false;
             let hasFinishingChoice = false;
-            let hasOtherPayload = false;
+            let hasOtherPayload =
+              isRecord(parsed) && isRecord(parsed.usage) && Object.keys(parsed.usage).length > 0;
 
             if (isRecord(parsed) && Array.isArray(parsed.choices)) {
               for (let idx = 0; idx < parsed.choices.length; idx++) {
                 const choiceValue = parsed.choices[idx];
-                if (!isRecord(choiceValue) || !isRecord(choiceValue.delta)) continue;
+                if (!isRecord(choiceValue)) continue;
+                if (choiceValue.logprobs !== null && choiceValue.logprobs !== undefined) {
+                  hasOtherPayload = true;
+                }
+                if (!isRecord(choiceValue.delta)) continue;
 
                 const choiceIndex = typeof choiceValue.index === "number" ? choiceValue.index : idx;
                 const finishing =

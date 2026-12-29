@@ -804,4 +804,18 @@ describe("Zod schema preserves cache_control and unknown fields", () => {
     // biome-ignore lint/suspicious/noExplicitAny: testing unknown field preservation
     expect((result as any).custom_field).toBe("preserved");
   });
+
+  test("accepts Anthropic server-defined tools with dated types and rejects undated schema-less tools (#267)", () => {
+    const valid = AnthropicRequestSchema.safeParse({
+      ...base,
+      tools: [{ type: "web_search_20250305", name: "web_search", max_uses: 5 }],
+    });
+    expect(valid.success).toBe(true);
+
+    const invalid = AnthropicRequestSchema.safeParse({
+      ...base,
+      tools: [{ type: "custom", name: "missing_schema" }],
+    });
+    expect(invalid.success).toBe(false);
+  });
 });

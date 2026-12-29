@@ -903,4 +903,64 @@ describe("createUnmaskingStream", () => {
       .join("");
     expect(choice1Text).toBe("Jane");
   });
+
+  test("preserves usage and logprobs frames while text is buffered and restores legacy function_call deltas", async () => {
+    const context = createMaskingContext();
+    context.mapping["[[PERSON_1]]"] = "Jane";
+
+    const chunks = [
+      createSSEEvent({
+        choices: [
+          {
+            index: 0,
+            delta: { content: "[[PER" },
+            logprobs: { content: [{ token: "[[", logprob: -0.1 }] },
+            finish_reason: null,
+          },
+        ],
+        usage: { prompt_tokens: 10, completion_tokens: 2, total_tokens: 12 },
+      }),
+      createSSEEvent({
+        choices: [
+          {
+            index: 0,
+            delta: {
+              content: "SON_1]]",
+              function_call: { name: "lookup", arguments: '{"user":"[[PER' },
+            },
+            finish_reason: null,
+          },
+        ],
+      }),
+      createSSEEvent({
+        choices: [
+          {
+            index: 0,
+            delta: { function_call: { arguments: 'SON_1]]"}' } },
+            finish_reason: "function_call",
+          },
+        ],
+      }),
+      "data: [DONE]\n\n",
+    ];
+
+    const output = await consumeStream(
+      createUnmaskingStream(createSSEStream(chunks), context, defaultConfig),
+    );
+    const events = parseJsonEvents(output);
+
+    expect(events).toHaveLength(3);
+    expect((events[0] as unknown as { usage?: { total_tokens: number } }).usage?.total_tokens).toBe(
+      12,
+    );
+    expect((events[0].choices[0] as unknown as { logprobs?: unknown }).logprobs).toBeDefined();
+    const fnArgs = events
+      .map(
+        (e) =>
+          (e.choices[0]?.delta as unknown as { function_call?: { arguments?: string } })
+            ?.function_call?.arguments ?? "",
+      )
+      .join("");
+    expect(JSON.parse(fnArgs)).toEqual({ user: "Jane" });
+  });
 });

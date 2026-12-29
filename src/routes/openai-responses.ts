@@ -13,6 +13,7 @@ import { logRequest } from "../logging/logger";
 import { hasMaskedValues, type PlaceholderContext } from "../masking/context";
 import {
   appendResponsesInstructions,
+  dropCodexWorkspaces,
   type ResponsesRequest,
   type ResponsesResponse,
   remaskResponsesKnownValues,
@@ -79,7 +80,7 @@ function registerResponsesRoute(path: "/responses" | "/responses/") {
         );
       }
     }),
-    (c) => handleResponsesRequest(c, c.req.valid("json") as ResponsesRequest),
+    (c) => handleResponsesRequest(c, dropCodexWorkspaces(c.req.valid("json") as ResponsesRequest)),
   );
 }
 

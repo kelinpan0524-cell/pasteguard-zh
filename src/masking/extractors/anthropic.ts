@@ -158,6 +158,64 @@ function extractBlockText(block: ContentBlock): string {
   return "";
 }
 
+/**
+ * Numeric leaves long enough to hold a phone number, card, or account number
+ * (>= 9 digits). Small numbers (counts, ports, retries, years) are skipped,
+ * and unchanged scanned numbers keep their numeric type on writeback.
+ */
+function isScannableToolNumber(value: unknown): value is number {
+  return (
+    typeof value === "number" && Number.isSafeInteger(value) && String(Math.abs(value)).length >= 9
+  );
+}
+
+/**
+ * String and long-integer leaves of a replayed tool_use input, in walk order.
+ * Scanned under the tool role so values appearing first or only in tool_use
+ * input do not reach the provider unscanned.
+ */
+function toolInputLeaves(value: unknown, leaves: string[] = []): string[] {
+  if (typeof value === "string") {
+    if (value) leaves.push(value);
+  } else if (isScannableToolNumber(value)) {
+    leaves.push(String(value));
+  } else if (Array.isArray(value)) {
+    for (const item of value) toolInputLeaves(item, leaves);
+  } else if (value !== null && typeof value === "object") {
+    for (const item of Object.values(value)) toolInputLeaves(item, leaves);
+  }
+  return leaves;
+}
+
+function withMaskedToolInputLeaves(
+  value: unknown,
+  masked: Map<number, string>,
+  counter: { next: number },
+): unknown {
+  if (typeof value === "string") {
+    if (!value) return value;
+    const index = counter.next++;
+    return masked.get(index) ?? value;
+  }
+  if (isScannableToolNumber(value)) {
+    const index = counter.next++;
+    const replacement = masked.get(index);
+    return replacement !== undefined && replacement !== String(value) ? replacement : value;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => withMaskedToolInputLeaves(item, masked, counter));
+  }
+  if (value !== null && typeof value === "object") {
+    return Object.fromEntries(
+      Object.entries(value).map(([key, item]) => [
+        key,
+        withMaskedToolInputLeaves(item, masked, counter),
+      ]),
+    );
+  }
+  return value;
+}
+
 /** Appends to the system prompt; a block list gets a new block so existing cache breakpoints still match. */
 export function appendAnthropicSystemText(
   request: AnthropicRequest,
@@ -268,6 +326,18 @@ export const anthropicExtractor: RequestExtractor<AnthropicRequest, AnthropicRes
                 role: msg.role,
               });
             }
+          } else if (block.type === "tool_use") {
+            toolInputLeaves((block as ToolUseBlock).input).forEach((text, leafIdx) => {
+              spans.push({
+                text,
+                path: `messages[${msgIdx}].content[${partIdx}].input`,
+                messageIndex: msgIdx,
+                partIndex: partIdx,
+                nestedPartIndex: leafIdx,
+                role: "tool",
+                isToolInput: true,
+              });
+            });
           } else if (block.type === "tool_result") {
             const toolResult = block as ToolResultBlock;
             if (typeof toolResult.content === "string") {
@@ -367,6 +437,21 @@ export const anthropicExtractor: RequestExtractor<AnthropicRequest, AnthropicRes
           if (block.type === "tool_addition") {
             const span = partSpans.find((s) => s.nestedPartIndex === undefined);
             if (span) return withToolAdditionDescription(block, span.maskedText);
+          }
+          if (block.type === "tool_use") {
+            const masked = new Map(
+              partSpans
+                .filter((s) => s.nestedPartIndex !== undefined)
+                .map((s) => [s.nestedPartIndex as number, s.maskedText]),
+            );
+            if (masked.size > 0) {
+              return {
+                ...block,
+                input: withMaskedToolInputLeaves((block as ToolUseBlock).input, masked, {
+                  next: 0,
+                }) as Record<string, unknown>,
+              };
+            }
           }
           if (block.type === "tool_result") {
             const toolResult = block as ToolResultBlock;

@@ -1,6 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import type { PlaceholderContext } from "../context";
-import { type ResponsesRequest, remaskResponsesKnownValues, responsesExtractor } from "./responses";
+import {
+  dropCodexWorkspaces,
+  type ResponsesRequest,
+  remaskResponsesKnownValues,
+  responsesExtractor,
+} from "./responses";
 
 describe("Responses Text Extractor", () => {
   test("infers roles for instructions, messages, tools, and MCP items", () => {
@@ -183,5 +188,118 @@ describe("Responses Text Extractor", () => {
     expect(items[2].arguments).toBe(
       '{"masked":"[[PERSON_779482]]","plain":"[[PERSON_779482]]","date":"2026-12-28"',
     );
+  });
+
+  test("extracts tool-call payloads and array text items under Responses text keys (#257)", () => {
+    const request: ResponsesRequest = {
+      model: "gpt-5.5",
+      input: [
+        {
+          type: "code_interpreter_call",
+          code: "print('alice@example.com')",
+          outputs: [{ type: "logs", logs: "Sent to bob@example.com" }],
+        },
+        {
+          type: "local_shell_call",
+          action: { type: "exec", command: ["curl", "https://example.com/?u=alice@example.com"] },
+        },
+        {
+          type: "file_search_call",
+          queries: ["find alice@example.com", "check invoice"],
+        },
+        {
+          type: "web_search_call",
+          action: { type: "search", query: "bob@example.com" },
+        },
+        {
+          type: "apply_patch_call",
+          operation: { type: "update_file", diff: "+email = 'carol@example.com'" },
+        },
+        {
+          type: "message",
+          role: "assistant",
+          content: [{ type: "refusal", refusal: "Cannot disclose alice@example.com" }],
+        },
+      ],
+    };
+
+    const spans = responsesExtractor.extractTexts(request);
+    expect(spans.map((s) => s.text)).toEqual([
+      "print('alice@example.com')",
+      "Sent to bob@example.com",
+      "curl",
+      "https://example.com/?u=alice@example.com",
+      "find alice@example.com",
+      "check invoice",
+      "bob@example.com",
+      "+email = 'carol@example.com'",
+      "Cannot disclose alice@example.com",
+    ]);
+    expect(spans[0].isToolInput).toBe(true);
+    expect(spans[spans.length - 1].isToolInput).toBeUndefined();
+
+    const masked = responsesExtractor.applyMasked(request, [
+      { ...spans[3], maskedText: "https://example.com/?u=[[EMAIL_ADDRESS_1]]" },
+      { ...spans[4], maskedText: "find [[EMAIL_ADDRESS_1]]" },
+    ]);
+    const items = masked.input as Array<Record<string, unknown>>;
+    expect((items[1].action as { command: string[] }).command[1]).toBe(
+      "https://example.com/?u=[[EMAIL_ADDRESS_1]]",
+    );
+    expect((items[2].queries as string[])[0]).toBe("find [[EMAIL_ADDRESS_1]]");
+  });
+
+  test("dropCodexWorkspaces strips workspaces while keeping other metadata and drops non-object metadata", () => {
+    const req: ResponsesRequest = {
+      model: "gpt-5.5",
+      client_metadata: {
+        keep: "yes",
+        "x-codex-turn-metadata": JSON.stringify({
+          turn_id: "turn_1",
+          workspaces: { "/Users/alice/secret-repo": { git_remotes: ["git@github.com:org/repo"] } },
+        }),
+      },
+    };
+    const cleaned = dropCodexWorkspaces(req);
+    const meta = cleaned.client_metadata as Record<string, string>;
+    expect(meta.keep).toBe("yes");
+    expect(JSON.parse(meta["x-codex-turn-metadata"])).toEqual({ turn_id: "turn_1" });
+
+    const invalid = dropCodexWorkspaces({
+      model: "gpt-5.5",
+      client_metadata: { "x-codex-turn-metadata": "not-json" },
+    });
+    expect(
+      (invalid.client_metadata as Record<string, unknown>)["x-codex-turn-metadata"],
+    ).toBeUndefined();
+
+    const arrayMeta = dropCodexWorkspaces({
+      model: "gpt-5.5",
+      client_metadata: { "x-codex-turn-metadata": '["/Users/alice/secret"]' },
+    });
+    expect(
+      (arrayMeta.client_metadata as Record<string, unknown>)["x-codex-turn-metadata"],
+    ).toBeUndefined();
+
+    const objectMeta = dropCodexWorkspaces({
+      model: "gpt-5.5",
+      client_metadata: {
+        "x-codex-turn-metadata": {
+          turn_id: "turn_obj",
+          workspaces: { "/Users/alice/secret-repo": { git_remotes: ["git@github.com:org/repo"] } },
+        },
+      },
+    });
+    expect(
+      (objectMeta.client_metadata as Record<string, unknown>)["x-codex-turn-metadata"],
+    ).toEqual({ turn_id: "turn_obj" });
+
+    const numericMeta = dropCodexWorkspaces({
+      model: "gpt-5.5",
+      client_metadata: { "x-codex-turn-metadata": 42 },
+    });
+    expect(
+      (numericMeta.client_metadata as Record<string, unknown>)["x-codex-turn-metadata"],
+    ).toBeUndefined();
   });
 });

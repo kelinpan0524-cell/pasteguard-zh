@@ -818,5 +818,152 @@ describe("OpenAI Text Extractor", () => {
         "Verified alice@acme.example in tool output.",
       );
     });
+
+    test("extracts and masks replayed tool_calls and legacy function_call without colliding with reasoning_content", () => {
+      const request: OpenAIRequest = {
+        model: "gpt-4",
+        messages: [
+          {
+            role: "assistant",
+            content: null,
+            reasoning_content: "Thinking about Alice",
+            tool_calls: [
+              {
+                id: "call_1",
+                type: "function",
+                function: {
+                  name: "notify",
+                  arguments: JSON.stringify({
+                    email: "alice@example.com",
+                    count: 42,
+                  }),
+                },
+              },
+              {
+                id: "call_cut",
+                type: "function",
+                function: {
+                  name: "raw",
+                  arguments: '{"token":"\\u0073\\u006b-cut-secret',
+                },
+              },
+            ],
+            function_call: {
+              name: "legacy_notify",
+              arguments: '{"phone":"13800138000"}',
+            },
+          },
+        ],
+      };
+
+      const spans = openaiExtractor.extractTexts(request);
+      expect(spans.find((s) => s.path === "messages[0].reasoning_content")?.text).toBe(
+        "Thinking about Alice",
+      );
+      const emailSpan = spans.find(
+        (s) => s.path === "messages[0].tool_calls[0].function.arguments#0",
+      );
+      expect(emailSpan?.text).toBe("alice@example.com");
+      expect(emailSpan?.role).toBe("tool");
+      expect(emailSpan?.isToolInput).toBe(true);
+
+      const cutSpan = spans.find((s) => s.path === "messages[0].tool_calls[1].function.arguments");
+      expect(cutSpan?.text).toBe('{"token":"sk-cut-secret');
+      expect(cutSpan?.isSerializedJson).toBe(true);
+
+      const legacySpan = spans.find((s) => s.path === "messages[0].function_call.arguments#0");
+      expect(legacySpan?.text).toBe("13800138000");
+
+      const masked = openaiExtractor.applyMasked(request, [
+        {
+          path: "messages[0].reasoning_content",
+          maskedText: "Thinking about [[PERSON_1]]",
+          messageIndex: 0,
+          partIndex: -1,
+        },
+        {
+          path: "messages[0].tool_calls[0].function.arguments#0",
+          maskedText: "[[EMAIL_ADDRESS_1]]",
+          messageIndex: 0,
+          partIndex: -2,
+          nestedPartIndex: 0,
+        },
+        {
+          path: "messages[0].tool_calls[1].function.arguments",
+          maskedText: '{"token":[REDACTED_API_KEY_SK]',
+          messageIndex: 0,
+          partIndex: -2,
+          nestedPartIndex: 1,
+        },
+        {
+          path: "messages[0].function_call.arguments#0",
+          maskedText: "[[PHONE_NUMBER_1]]",
+          messageIndex: 0,
+          partIndex: -3,
+        },
+      ]);
+
+      expect(masked.messages[0].reasoning_content).toBe("Thinking about [[PERSON_1]]");
+      const maskedCalls = (
+        masked.messages[0] as unknown as { tool_calls: Array<{ function: { arguments: string } }> }
+      ).tool_calls;
+      expect(JSON.parse(maskedCalls[0].function.arguments)).toEqual({
+        email: "[[EMAIL_ADDRESS_1]]",
+        count: 42,
+      });
+      // Bare irreversible placeholder outside quotes gets quoted cleanly.
+      expect(maskedCalls[1].function.arguments).toBe('{"token":"[REDACTED_API_KEY_SK]"');
+      const maskedLegacy = (
+        masked.messages[0] as unknown as { function_call: { arguments: string } }
+      ).function_call;
+      expect(JSON.parse(maskedLegacy.arguments)).toEqual({ phone: "[[PHONE_NUMBER_1]]" });
+
+      // Legacy function_call is also remasked and unmasked.
+      const ctx: PlaceholderContext = {
+        mapping: { "[[PHONE_NUMBER_1]]": "13800138000" },
+        reverseMapping: { "13800138000": "[[PHONE_NUMBER_1]]" },
+        counters: { PHONE_NUMBER: 1 },
+      };
+      const remasked = remaskOpenAIToolCallArguments(request, [ctx]);
+      expect(
+        JSON.parse(
+          (remasked.messages[0] as unknown as { function_call: { arguments: string } })
+            .function_call.arguments,
+        ),
+      ).toEqual({ phone: "[[PHONE_NUMBER_1]]" });
+
+      const unmaskedResp = openaiExtractor.unmaskResponse(
+        {
+          id: "resp_legacy",
+          object: "chat.completion",
+          created: 1,
+          model: "gpt-4",
+          choices: [
+            {
+              index: 0,
+              message: {
+                role: "assistant",
+                content: null,
+                function_call: {
+                  name: "legacy_notify",
+                  arguments: '{"phone":"[[PHONE_NUMBER_1]]"}',
+                },
+              },
+              finish_reason: "function_call",
+            },
+          ],
+        },
+        ctx,
+      );
+      expect(
+        JSON.parse(
+          (
+            unmaskedResp.choices[0].message as unknown as {
+              function_call: { arguments: string };
+            }
+          ).function_call.arguments,
+        ),
+      ).toEqual({ phone: "13800138000" });
+    });
   });
 });

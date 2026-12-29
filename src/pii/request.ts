@@ -2,7 +2,7 @@
  * PII request helpers - detect and mask PII in requests
  */
 
-import type { PlaceholderContext } from "../masking/context";
+import type { MaskReplaceOptions, PlaceholderContext } from "../masking/context";
 import type { RequestExtractor } from "../masking/types";
 import { type DetectPIIOptions, getPIIDetector, type PIIDetectionResult } from "./detect";
 import { createMaskingContext, maskRequest } from "./mask";
@@ -44,6 +44,7 @@ export function maskPII<TRequest, TResponse>(
   detection: PIIDetectionResult,
   extractor: RequestExtractor<TRequest, TResponse>,
   existingContext?: PlaceholderContext,
+  options?: MaskReplaceOptions,
 ): PIIMaskResult<TRequest> {
   if (!detection.hasPII) {
     return {
@@ -52,7 +53,7 @@ export function maskPII<TRequest, TResponse>(
     };
   }
 
-  const result = maskRequest(request, detection, extractor, existingContext);
+  const result = maskRequest(request, detection, extractor, existingContext, options);
 
   return {
     request: result.request,

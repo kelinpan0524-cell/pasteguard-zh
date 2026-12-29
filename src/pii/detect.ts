@@ -232,7 +232,8 @@ export class PIIDetector {
     const analyzeEndpoint = `${detectorUrl}/analyze`;
 
     const request: AnalyzeRequest = {
-      text,
+      // The detector fails on half of an emoji; U+FFFD has the same length, so offsets still fit.
+      text: text.toWellFormed(),
       phone_regions: piiConfig.phone_regions,
       entities: piiConfig.entities,
       score_threshold: piiConfig.score_threshold,
@@ -293,7 +294,8 @@ export class PIIDetector {
     const batchEndpoint = `${detectorUrl}/analyze/batch`;
 
     const request: AnalyzeBatchRequest = {
-      texts,
+      // Replace unpaired UTF-16 surrogates with equal-length U+FFFD so offsets remain aligned.
+      texts: texts.map((text) => text.toWellFormed()),
       phone_regions: piiConfig.phone_regions,
       entities: piiConfig.entities,
       score_threshold: piiConfig.score_threshold,

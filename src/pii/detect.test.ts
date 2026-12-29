@@ -1529,5 +1529,40 @@ describe("PIIDetector", () => {
         AbortSignal.timeout = originalTimeout;
       }
     });
+
+    test("replaces lone UTF-16 surrogates with U+FFFD on both single and batch analyze", async () => {
+      const seenSingle: string[] = [];
+      const seenBatch: string[][] = [];
+
+      globalThis.fetch = mock(async (url: string | URL | Request, init?: RequestInit) => {
+        const urlStr = url.toString();
+        if (urlStr.endsWith("/analyze") && init?.body) {
+          const body = JSON.parse(init.body as string) as { text: string };
+          seenSingle.push(body.text);
+          return new Response(JSON.stringify([]), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        if (urlStr.endsWith("/analyze/batch") && init?.body) {
+          const body = JSON.parse(init.body as string) as { texts: string[] };
+          seenBatch.push(body.texts);
+          return new Response(JSON.stringify(body.texts.map(() => [])), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return originalFetch(url, init);
+      }) as unknown as typeof fetch;
+
+      const detector = new PIIDetector();
+      const broken = "prefix \ud83d suffix";
+      await detector.detectPII(broken, { cache: false });
+      await detector.detectPIIMany([broken, "clean"]);
+
+      expect(seenSingle).toEqual(["prefix \ufffd suffix"]);
+      expect(seenBatch).toEqual([["prefix \ufffd suffix", "clean"]]);
+      expect(seenSingle[0].length).toBe(broken.length);
+    });
   });
 });

@@ -777,4 +777,41 @@ describe("Codex proxy", () => {
     expect(JSON.parse(String(fnDone?.arguments))).toEqual({ person });
     expect(textDelta?.delta).toBe(`已找到 ${person}`);
   });
+
+  test("strips Codex workspaces from client_metadata and drops x-codex-turn-metadata header (#270/#271)", async () => {
+    let seenHeaders: Headers | undefined;
+    let seenBody: Record<string, unknown> | undefined;
+
+    globalThis.fetch = (async (_target: string | URL | Request, init?: RequestInit) => {
+      seenHeaders = new Headers(init?.headers);
+      seenBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      return Response.json({ id: "resp_meta", status: "completed", output: [] });
+    }) as typeof fetch;
+
+    const res = await app.request("/codex/responses", {
+      method: "POST",
+      body: JSON.stringify({
+        model: "gpt-5.5",
+        input: [{ type: "message", role: "user", content: [{ type: "input_text", text: "hi" }] }],
+        client_metadata: {
+          "x-codex-turn-metadata": JSON.stringify({
+            turn_id: "t1",
+            workspaces: { "/Users/alice/private": { git_remotes: ["git@github.com:org/repo"] } },
+          }),
+        },
+      }),
+      headers: {
+        Authorization: "Bearer chatgpt-token",
+        "Content-Type": "application/json",
+        "x-codex-turn-metadata": JSON.stringify({
+          workspaces: { "/Users/alice/private": {} },
+        }),
+      },
+    });
+
+    expect(res.status).toBe(200);
+    expect(seenHeaders?.get("x-codex-turn-metadata")).toBeNull();
+    const forwardedMeta = seenBody?.client_metadata as Record<string, string>;
+    expect(JSON.parse(forwardedMeta["x-codex-turn-metadata"])).toEqual({ turn_id: "t1" });
+  });
 });

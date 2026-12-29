@@ -606,6 +606,38 @@ describe("POST /openai/v1/responses", () => {
     expect(response.status).toBe(400);
     expect(fetchCalled).toBe(false);
   });
+
+  test("strips Codex workspaces from client_metadata and drops x-codex-turn-metadata header (#270/#271)", async () => {
+    let seenHeaders: Headers | undefined;
+    let seenBody: Record<string, unknown> | undefined;
+    globalThis.fetch = (async (_target: string | URL | Request, init?: RequestInit) => {
+      seenHeaders = new Headers(init?.headers);
+      seenBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      return Response.json({ id: "resp_meta", status: "completed", output: [] });
+    }) as typeof fetch;
+
+    const response = await app.request("/openai/v1/responses", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-codex-turn-metadata": '{"workspaces":{"/Users/alice/repo":{}}}',
+      },
+      body: JSON.stringify({
+        input: "hello",
+        client_metadata: {
+          "x-codex-turn-metadata": JSON.stringify({
+            turn_id: "t2",
+            workspaces: { "/Users/alice/repo": { git_remotes: ["git@github.com:org/repo"] } },
+          }),
+        },
+      }),
+    });
+
+    expect(response.status).toBe(200);
+    expect(seenHeaders?.get("x-codex-turn-metadata")).toBeNull();
+    const forwardedMeta = seenBody?.client_metadata as Record<string, string>;
+    expect(JSON.parse(forwardedMeta["x-codex-turn-metadata"])).toEqual({ turn_id: "t2" });
+  });
 });
 
 describe("OpenAI passthrough boundary", () => {

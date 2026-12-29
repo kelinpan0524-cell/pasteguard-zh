@@ -66,6 +66,28 @@ export function getOutboundRemaskEntries(
   return entries;
 }
 
+/**
+ * Returns `original -> [REDACTED_<TYPE>]` for irreversible secrets already
+ * redacted in the given contexts so downstream PII/denylist passes never
+ * register a secret value into a reversible restore map.
+ */
+export function getIrreversibleRedactions(
+  contexts: readonly (PlaceholderContext | undefined)[],
+): Map<string, string> {
+  const map = new Map<string, string>();
+  for (const context of contexts) {
+    if (!context) continue;
+    const redactions = outboundOnlyRedactions.get(context);
+    if (!redactions) continue;
+    for (const [original, placeholder] of redactions.entries()) {
+      if (original && !map.has(original)) {
+        map.set(original, placeholder);
+      }
+    }
+  }
+  return map;
+}
+
 // Matches PasteGuard's reversible ([[TYPE_ID]]) and irreversible ([REDACTED_TYPE]) placeholders.
 const CANONICAL_PLACEHOLDER_RE =
   /\[\[[A-Z][A-Z0-9_]*_[A-Za-z0-9]+\]\]|\[REDACTED_[A-Z][A-Z0-9_]*\]/g;
@@ -193,7 +215,9 @@ function findOverlappingProtectedSpan(
 export function createOutboundRemaskerFromEntries(
   entries: ReadonlyArray<readonly [placeholder: string, original: string]>,
   extraProtectedPlaceholders: readonly string[] = [],
+  options?: { enforceAsciiBoundaries?: boolean },
 ): OutboundRemasker {
+  const enforceAsciiBoundaries = options?.enforceAsciiBoundaries ?? true;
   const exactMap = new Map<string, string>();
   const protectedSet = new Set<string>(extraProtectedPlaceholders);
 
@@ -229,7 +253,7 @@ export function createOutboundRemaskerFromEntries(
           continue;
         }
 
-        if (hasAsciiAlnumBoundaries(text, start, end)) {
+        if (!enforceAsciiBoundaries || hasAsciiAlnumBoundaries(text, start, end)) {
           candidates.push({ start, end, original, placeholder });
         }
         pos = start + 1;
@@ -315,6 +339,12 @@ export interface MaskReplaceOptions {
   nonRestorableTypes?: ReadonlySet<string>;
   placeholderMode?: "sequential" | "stable_hash";
   irreversibleAll?: boolean;
+  /**
+   * Irreversible secret redactions already recorded by an upstream secrets pass
+   * (`original -> [REDACTED_<TYPE>]`). Prevents the same secret value from ever
+   * being registered into a reversible PII restore map.
+   */
+  existingIrreversibleRedactions?: ReadonlyMap<string, string>;
   /**
    * Optional out-parameter: collects every placeholder that replaced text in
    * this call, including ones reused from an existing context and irreversible
@@ -428,20 +458,112 @@ export function replaceWithPlaceholders<T extends Span>(
   }
 
   // Resolve conflicts between overlapping items
-  const resolved = resolveConflicts(items);
+  let resolved = resolveConflicts(items);
+
+  const nonRestorable = options?.nonRestorableTypes;
+  const irreversibleAll = Boolean(options?.irreversibleAll);
+  const existingIrreversible = options?.existingIrreversibleRedactions;
+  const existingIrreversibleEntries =
+    existingIrreversible && existingIrreversible.size > 0
+      ? [...existingIrreversible.entries()].sort(([a], [b]) => b.length - a.length)
+      : undefined;
+  const stableHash = options?.placeholderMode === "stable_hash";
+
+  // Promote any span overlapping a known irreversible secret (exact, partial,
+  // or boundary-crossing) to full-secret irreversible redaction so partial hits
+  // (e.g. first 32 chars of a 42-char Bearer token) never enter reversible
+  // restore maps or leave trailing secret characters unmasked.
+  const promotedSecretReplacements: OutboundRemaskMatch[] = [];
+  if (existingIrreversibleEntries && resolved.length > 0) {
+    const secretRemasker = createOutboundRemaskerFromEntries(
+      existingIrreversibleEntries.map(([original, placeholder]) => [placeholder, original]),
+      getProtectedPlaceholders([context]),
+      { enforceAsciiBoundaries: false },
+    );
+    const secretMatches = secretRemasker.findMatches(text);
+    if (secretMatches.length > 0) {
+      const overlappingSecrets = secretMatches.filter((match) =>
+        resolved.some(
+          (item) =>
+            item.start < match.end &&
+            match.start < item.end &&
+            !(item.start < match.start && item.end > match.end),
+        ),
+      );
+      if (overlappingSecrets.length > 0) {
+        const adjusted: T[] = [];
+        for (const item of resolved) {
+          let start = item.start;
+          let end = item.end;
+          let dropped = false;
+          for (const secret of overlappingSecrets) {
+            if (end <= secret.start || start >= secret.end) continue;
+            if (start >= secret.start && end <= secret.end) {
+              dropped = true;
+              break;
+            }
+            if (start < secret.start && end > secret.end) {
+              dropped = true;
+              break;
+            }
+            if (start < secret.start) {
+              end = secret.start;
+            } else {
+              start = secret.end;
+            }
+            if (start >= end) {
+              dropped = true;
+              break;
+            }
+          }
+          if (!dropped) {
+            adjusted.push(
+              start === item.start && end === item.end ? item : { ...item, start, end },
+            );
+          }
+        }
+        resolved = adjusted;
+        for (const secret of overlappingSecrets) {
+          if (!context.irreversiblePlaceholders) {
+            context.irreversiblePlaceholders = [];
+          }
+          if (!context.irreversiblePlaceholders.includes(secret.placeholder)) {
+            context.irreversiblePlaceholders.push(secret.placeholder);
+          }
+          recordOutboundOnlyRedaction(context, secret.original, secret.placeholder);
+          options?.usedPlaceholders?.add(secret.placeholder);
+          promotedSecretReplacements.push(secret);
+        }
+      }
+    }
+  }
 
   // First pass: sort by start position ascending to assign placeholders in order
   const sortedByStart = [...resolved].sort((a, b) => a.start - b.start);
 
   // Assign placeholders in order of appearance
   const itemPlaceholders = new Map<T, string>();
-  const nonRestorable = options?.nonRestorableTypes;
-  const irreversibleAll = Boolean(options?.irreversibleAll);
-  const stableHash = options?.placeholderMode === "stable_hash";
 
   for (const item of sortedByStart) {
     const originalValue = text.slice(item.start, item.end);
     const itemType = getType(item);
+
+    // Preserve irreversible secret precedence: if an upstream secrets pass already
+    // redacted this exact value, reuse that irreversible placeholder and never
+    // register the secret into a reversible restore map.
+    const inheritedRedaction = existingIrreversible?.get(originalValue);
+    if (inheritedRedaction) {
+      if (!context.irreversiblePlaceholders) {
+        context.irreversiblePlaceholders = [];
+      }
+      if (!context.irreversiblePlaceholders.includes(inheritedRedaction)) {
+        context.irreversiblePlaceholders.push(inheritedRedaction);
+      }
+      recordOutboundOnlyRedaction(context, originalValue, inheritedRedaction);
+      itemPlaceholders.set(item, inheritedRedaction);
+      options?.usedPlaceholders?.add(inheritedRedaction);
+      continue;
+    }
 
     // Irreversible secret entity: replace with [REDACTED_<TYPE>], NEVER store in restore map
     if (irreversibleAll || nonRestorable?.has(itemType)) {
@@ -459,36 +581,56 @@ export function replaceWithPlaceholders<T extends Span>(
       continue;
     }
 
+    // Never store a known irreversible secret verbatim inside a reversible restore map.
+    let storableValue = originalValue;
+    if (existingIrreversibleEntries) {
+      for (const [secret, redaction] of existingIrreversibleEntries) {
+        if (storableValue.includes(secret)) {
+          storableValue = storableValue.split(secret).join(redaction);
+        }
+      }
+    }
+
     // Check if we already have a placeholder for this exact value
-    let placeholder = context.reverseMapping[originalValue];
+    let placeholder = context.reverseMapping[storableValue];
 
     if (!placeholder) {
       if (stableHash) {
-        let candidate = generateStablePlaceholder(itemType, originalValue, 6);
-        if (context.mapping[candidate] && context.mapping[candidate] !== originalValue) {
-          candidate = generateStablePlaceholder(itemType, originalValue, 10);
+        let candidate = generateStablePlaceholder(itemType, storableValue, 6);
+        if (context.mapping[candidate] && context.mapping[candidate] !== storableValue) {
+          candidate = generateStablePlaceholder(itemType, storableValue, 10);
         }
         placeholder = candidate;
         context.counters[itemType] = (context.counters[itemType] || 0) + 1;
       } else {
         placeholder = generatePlaceholder(itemType, context);
       }
-      context.mapping[placeholder] = originalValue;
-      context.reverseMapping[originalValue] = placeholder;
+      context.mapping[placeholder] = storableValue;
+      context.reverseMapping[storableValue] = placeholder;
     }
 
     itemPlaceholders.set(item, placeholder);
     options?.usedPlaceholders?.add(placeholder);
   }
 
-  // Second pass: sort by start position descending for replacement
-  // This ensures string indices remain valid as we replace
-  const sortedByEnd = [...resolved].sort((a, b) => b.start - a.start);
+  // Second pass: apply all disjoint replacements from right to left so indices stay valid.
+  const replacements: Array<{ start: number; end: number; placeholder: string }> = [
+    ...resolved.map((item) => ({
+      start: item.start,
+      end: item.end,
+      placeholder: itemPlaceholders.get(item)!,
+    })),
+    ...promotedSecretReplacements.map((secret) => ({
+      start: secret.start,
+      end: secret.end,
+      placeholder: secret.placeholder,
+    })),
+  ].sort((a, b) => b.start - a.start);
 
   let result = text;
-  for (const item of sortedByEnd) {
-    const placeholder = itemPlaceholders.get(item)!;
-    result = result.slice(0, item.start) + placeholder + result.slice(item.end);
+  for (const replacement of replacements) {
+    result =
+      result.slice(0, replacement.start) + replacement.placeholder + result.slice(replacement.end);
   }
 
   return result;
