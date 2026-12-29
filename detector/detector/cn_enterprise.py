@@ -60,7 +60,7 @@ def _valid_uscc(code: str) -> bool:
 # Context-anchored bank account (12-25 digits; avoids Snowflakes / order IDs)
 _BANK_CONTEXT_RE = re.compile(
     r"(?:银行账号|对公账号|收款账号|付款账号|打款账号|开户账号|账户号码|银行卡号|卡号|收款账户|付款账户|对公账户|开户行账号|Bank\s*Account|Account\s*No\.?)"
-    r"\s*[:：=]?\s*"
+    r"(?:\s*[:：=])?\s*"
     r"((?<!\d)\d{4}(?:[\s\-]?\d{3,5}){2,5}(?!\d))",
     re.IGNORECASE,
 )
