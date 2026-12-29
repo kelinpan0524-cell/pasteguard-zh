@@ -22,10 +22,10 @@ dependencies = [
 [project.optional-dependencies]
 dev = ["pytest>=8", "httpx>=0.27", "ruff>=0.6", "pyright>=1.1"]
 gliner = [
-    "gliner>=0.2.30,<0.3",
-    "huggingface-hub>=1,<2",
+    "gliner>=0.2.31,<0.3",
+    "huggingface-hub>=2.4,<3",
     "torch>=2.6",
-    "transformers[sentencepiece]>=5.10.0,<5.23",
+    "transformers[sentencepiece]>=5.25.0,<5.28",
 ]
 
 [dependency-groups]
