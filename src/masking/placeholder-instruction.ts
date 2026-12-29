@@ -4,7 +4,7 @@ import type { RestoreContexts } from "./restorer";
 // Use [[TYPE_ID]] instead of a real placeholder because providers such as the Responses API
 // may echo instructions back and PasteGuard would restore a real placeholder to private data.
 export const PLACEHOLDER_INSTRUCTION =
-  "This conversation contains placeholders in the form [[TYPE_ID]] that stand for private data. When you refer to that data, copy the placeholder exactly as written, including both pairs of square brackets and the exact suffix. Never shorten, reformat, translate, replace with an index number, or invent placeholders.";
+  "This conversation contains placeholders in the form [[TYPE_ID]] that stand for private data. When you refer to that data, copy the placeholder exactly as written, including both pairs of square brackets and the exact suffix. Use them in files, commands, and tool calls like the real values: the real value is filled in before anything is written or run. Never shorten, reformat, translate, replace with an index number, or invent placeholders.";
 
 /**
  * Adds the placeholder preservation note to an upstream masked request when

@@ -32,6 +32,7 @@ import { maskSecrets } from "../secrets/mask";
 import type { SecretEntityType } from "../secrets/patterns/types";
 import {
   createPlaceholderContext,
+  getIrreversibleRedactions,
   type MaskReplaceOptions,
   type PlaceholderContext,
 } from "./context";
@@ -548,6 +549,43 @@ function applyToolEntry(tool: unknown, state: SanitizeState): { value: unknown; 
   }
 
   return { value: changed ? next : tool, changed };
+}
+
+/**
+ * Pre-scans outbound tool descriptions for irreversible secrets (pure regex,
+ * no detector HTTP calls) so PII/denylist masking on messages and replayed
+ * tool calls already knows about secrets introduced only in tool descriptions.
+ */
+export function collectToolDescriptionIrreversibleRedactions(
+  tools: readonly unknown[],
+  secretsConfig: SecretsDetectionConfig,
+  secretsMaskOptions?: MaskReplaceOptions,
+): Map<string, string> {
+  if (!secretsConfig.enabled || tools.length === 0) {
+    return new Map();
+  }
+
+  const state: SanitizeState = {
+    allowlist: [],
+    denylist: [],
+    secretsConfig,
+    piiContext: createPlaceholderContext(),
+    secretsContext: createPlaceholderContext(),
+    secretsMaskOptions,
+    protectedToolNames: [],
+    piiEntities: [],
+    secretTypes: new Set<SecretEntityType>(),
+    cleanCacheTtlMs: 0,
+    prepared: [],
+    preparedCursor: 0,
+    detectedByText: new Map<string, PIIEntity[]>(),
+  };
+
+  for (const tool of tools) {
+    collectToolEntry(tool, state);
+  }
+
+  return getIrreversibleRedactions([state.secretsContext]);
 }
 
 export async function sanitizeOutboundToolDescriptions<T extends Record<string, unknown>>(

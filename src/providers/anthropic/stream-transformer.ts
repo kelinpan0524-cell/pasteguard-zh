@@ -515,6 +515,24 @@ export function createAnthropicUnmaskingStream(
           }
         }
 
+        if (parsed.type === "message_delta" || parsed.type === "message_stop") {
+          // If upstream omitted content_block_stop for a text block, emit its
+          // buffered tail before end-of-message frames so clients do not lose it.
+          for (const index of [...textRestorers.keys()]) {
+            const flushedText = flushTextBlock(index);
+            if (flushedText) {
+              const flushEvent = {
+                type: "content_block_delta",
+                index,
+                delta: { type: "text_delta", text: flushedText },
+              };
+              pendingFrames.push({
+                output: `event: content_block_delta\ndata: ${JSON.stringify(flushEvent)}\n\n`,
+              });
+            }
+          }
+        }
+
         if (
           parsed.type === "content_block_delta" &&
           parsed.delta?.type === "text_delta" &&

@@ -1,6 +1,9 @@
 import { type Config, getConfig, getConfigRevision } from "../config";
-import type { PlaceholderContext } from "../masking/context";
-import { sanitizeOutboundToolDescriptions } from "../masking/tools-sanitizer";
+import { getIrreversibleRedactions, type PlaceholderContext } from "../masking/context";
+import {
+  collectToolDescriptionIrreversibleRedactions,
+  sanitizeOutboundToolDescriptions,
+} from "../masking/tools-sanitizer";
 import type { RequestExtractor } from "../masking/types";
 import {
   DEFAULT_CACHE_MAX_ENTRIES,
@@ -81,9 +84,43 @@ export async function processPrivacyPipeline<TRequest, TResponse>(
   }
 
   let piiMaskingContext: PlaceholderContext | undefined;
+  const fallbackConfig = getFallbackConfig();
+  const maskToolDescriptions = config.masking?.mask_tool_descriptions ?? true;
+  const rawTools =
+    maskToolDescriptions &&
+    workingRequest &&
+    typeof workingRequest === "object" &&
+    Array.isArray((workingRequest as Record<string, unknown>).tools)
+      ? ((workingRequest as Record<string, unknown>).tools as unknown[])
+      : [];
+  const secretsIrreversible =
+    config.masking?.secrets_irreversible ?? fallbackConfig?.masking.secrets_irreversible ?? true;
+  const secretsMaskOptions = secretsIrreversible ? { irreversibleAll: true } : undefined;
+  const existingIrreversibleRedactions = getIrreversibleRedactions([secretsResult.maskingContext]);
+  if (
+    rawTools.length > 0 &&
+    config.secrets_detection.enabled &&
+    config.secrets_detection.action === "mask"
+  ) {
+    for (const [original, placeholder] of collectToolDescriptionIrreversibleRedactions(
+      rawTools,
+      config.secrets_detection,
+      secretsMaskOptions,
+    )) {
+      if (!existingIrreversibleRedactions.has(original)) {
+        existingIrreversibleRedactions.set(original, placeholder);
+      }
+    }
+  }
 
   if (config.mode === "mask") {
-    const masked = maskPII(workingRequest, piiResult.detection, extractor);
+    const masked = maskPII(
+      workingRequest,
+      piiResult.detection,
+      extractor,
+      undefined,
+      existingIrreversibleRedactions.size > 0 ? { existingIrreversibleRedactions } : undefined,
+    );
     workingRequest = masked.request;
     piiMaskingContext = masked.maskingContext;
   }
@@ -92,15 +129,8 @@ export async function processPrivacyPipeline<TRequest, TResponse>(
   // Runs in BOTH `mask` mode (masks descriptions into shared piiMaskingContext) and `route` mode
   // (detects PII/secrets in tool descriptions so sensitive tools route locally instead of leaking to cloud).
   let finalRequestAfterSecrets = requestAfterSecrets;
-  const maskToolDescriptions = config.masking?.mask_tool_descriptions ?? true;
-  if (
-    maskToolDescriptions &&
-    workingRequest &&
-    typeof workingRequest === "object" &&
-    Array.isArray((workingRequest as Record<string, unknown>).tools) &&
-    ((workingRequest as Record<string, unknown>).tools as unknown[]).length > 0
-  ) {
-    const fallback = getFallbackConfig();
+  if (rawTools.length > 0) {
+    const fallback = fallbackConfig;
     const allowlist = config.masking?.allowlist ?? fallback?.masking.allowlist ?? [];
     const denylist = config.masking?.denylist ?? fallback?.masking.denylist ?? [];
     const piiEnabled = config.pii_detection?.enabled ?? fallback?.pii_detection.enabled ?? true;
@@ -147,6 +177,11 @@ export async function processPrivacyPipeline<TRequest, TResponse>(
           secretsConfig: config.secrets_detection,
           piiContext: piiMaskingContext,
           secretsContext: secretsResult.maskingContext,
+          secretsMaskOptions,
+          piiMaskOptions:
+            existingIrreversibleRedactions.size > 0
+              ? { existingIrreversibleRedactions }
+              : undefined,
           detectPII: detectToolPII,
           detectPIIMany: detectToolPIIMany,
           cleanCacheScopeKey,

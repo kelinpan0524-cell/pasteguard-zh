@@ -11,6 +11,10 @@ export interface TextSpan {
   partIndex: number;
   nestedPartIndex?: number;
   role?: string;
+  /** A string in the arguments of an earlier tool call. */
+  isToolInput?: boolean;
+  /** The text is serialized JSON, so known values stand in it with JSON escapes. */
+  isSerializedJson?: boolean;
 }
 
 export interface MaskedSpan {

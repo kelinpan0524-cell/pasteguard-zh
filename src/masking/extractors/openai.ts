@@ -54,26 +54,30 @@ function unmaskToolCalls(
       return toolCall;
     }
 
-    const functionCall = toolCall.function;
-    if (
-      typeof functionCall !== "object" ||
-      functionCall === null ||
-      !("arguments" in functionCall) ||
-      typeof functionCall.arguments !== "string"
-    ) {
-      return toolCall;
-    }
-
-    return {
-      ...toolCall,
-      function: {
-        ...functionCall,
-        arguments: restorePlaceholders(functionCall.arguments, context, (original) =>
-          JSON.stringify(formatValue ? formatValue(original) : original).slice(1, -1),
-        ),
-      },
-    };
+    return { ...toolCall, function: unmaskFunctionCall(toolCall.function, context, formatValue) };
   });
+}
+
+function unmaskFunctionCall(
+  functionCall: unknown,
+  context: PlaceholderContext,
+  formatValue?: (original: string) => string,
+): unknown {
+  if (
+    typeof functionCall !== "object" ||
+    functionCall === null ||
+    !("arguments" in functionCall) ||
+    typeof functionCall.arguments !== "string"
+  ) {
+    return functionCall;
+  }
+
+  return {
+    ...functionCall,
+    arguments: restorePlaceholders(functionCall.arguments, context, (original) =>
+      JSON.stringify(formatValue ? formatValue(original) : original).slice(1, -1),
+    ),
+  };
 }
 
 function findJsonStringEnd(serialized: string, start: number): number {
@@ -211,6 +215,182 @@ function remaskSerializedJsonValues(serialized: string, remasker: OutboundRemask
   return parts.join("");
 }
 
+interface ArgumentLeaf {
+  start: number;
+  end: number;
+  text: string;
+}
+
+/**
+ * String and number value leaves of serialized tool-call arguments, in
+ * document order, or undefined when the arguments are not valid JSON.
+ * Object keys are not leaves, matching the Anthropic tool_use walk.
+ */
+function argumentLeaves(serialized: string): ArgumentLeaf[] | undefined {
+  try {
+    JSON.parse(serialized);
+  } catch {
+    return undefined;
+  }
+
+  const leaves: ArgumentLeaf[] = [];
+  let index = 0;
+  while (index < serialized.length) {
+    const character = serialized[index];
+    if (character === '"') {
+      const end = findJsonStringEnd(serialized, index);
+      if (end === -1) return undefined;
+      let next = end + 1;
+      while (isJsonWhitespace(serialized[next])) next++;
+      if (serialized[next] !== ":") {
+        const decoded = decodeJsonStringToken(serialized.slice(index, end + 1));
+        if (decoded?.decoded) {
+          leaves.push({ start: index, end: end + 1, text: decoded.decoded });
+        }
+      }
+      index = end + 1;
+      continue;
+    }
+    if (character === "-" || (character >= "0" && character <= "9")) {
+      const end = findJsonNumberEnd(serialized, index);
+      if (end !== -1) {
+        leaves.push({ start: index, end, text: serialized.slice(index, end) });
+        index = end;
+        continue;
+      }
+    }
+    index++;
+  }
+  return leaves;
+}
+
+/**
+ * Decodes `\uXXXX` escapes of one string token whose character can stand unescaped.
+ */
+function decodeSafeStringToken(token: string): string {
+  const contentEnd = token.length - 1;
+  const hex4At = (start: number): number | undefined => {
+    if (start + 4 > contentEnd) return undefined;
+    const hex = token.slice(start, start + 4);
+    return /^[0-9a-fA-F]{4}$/.test(hex) ? Number.parseInt(hex, 16) : undefined;
+  };
+
+  let decoded = '"';
+  let index = 1;
+  while (index < contentEnd) {
+    if (token[index] !== "\\") {
+      decoded += token[index];
+      index++;
+      continue;
+    }
+    const code = token[index + 1] === "u" ? hex4At(index + 2) : undefined;
+    if (code === undefined) {
+      decoded += token.slice(index, Math.min(index + 2, contentEnd));
+      index += 2;
+      continue;
+    }
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const low =
+        token[index + 6] === "\\" && token[index + 7] === "u" ? hex4At(index + 8) : undefined;
+      if (low !== undefined && low >= 0xdc00 && low <= 0xdfff) {
+        decoded += String.fromCharCode(code, low);
+        index += 12;
+        continue;
+      }
+    }
+    const safe =
+      code >= 0x20 && code !== 0x22 && code !== 0x5c && !(code >= 0xd800 && code <= 0xdfff);
+    decoded += safe ? String.fromCharCode(code) : token.slice(index, index + 6);
+    index += 6;
+  }
+  return `${decoded}"`;
+}
+
+/**
+ * For arguments that are not valid JSON, decodes safe `\uXXXX` escapes inside
+ * string tokens (including cut-off trailing strings) so escapes cannot hide secrets.
+ */
+function decodeSafeUnicodeEscapes(serialized: string): string {
+  const parts: string[] = [];
+  let copyFrom = 0;
+  let index = 0;
+  while (index < serialized.length) {
+    if (serialized[index] !== '"') {
+      index++;
+      continue;
+    }
+    const end = findJsonStringEnd(serialized, index);
+    if (end === -1) {
+      const decoded = decodeSafeStringToken(`${serialized.slice(index)}"`).slice(0, -1);
+      return parts.join("") + serialized.slice(copyFrom, index) + decoded;
+    }
+    const token = serialized.slice(index, end + 1);
+    const decoded = decodeSafeStringToken(token);
+    if (decoded !== token) {
+      parts.push(serialized.slice(copyFrom, index), decoded);
+      copyFrom = end + 1;
+    }
+    index = end + 1;
+  }
+  if (parts.length === 0) return serialized;
+  parts.push(serialized.slice(copyFrom));
+  return parts.join("");
+}
+
+/** Quotes reversible or irreversible placeholders left bare outside JSON strings. */
+function quoteBarePlaceholders(serialized: string): string {
+  const parts: string[] = [];
+  let copyFrom = 0;
+  let index = 0;
+  while (index < serialized.length) {
+    if (serialized[index] === '"') {
+      const end = findJsonStringEnd(serialized, index);
+      if (end === -1) break;
+      index = end + 1;
+      continue;
+    }
+    const match = /^(?:\[\[[A-Za-z0-9_-]+\]\]|\[REDACTED_[A-Za-z0-9_-]+\])/.exec(
+      serialized.slice(index),
+    );
+    if (match) {
+      parts.push(serialized.slice(copyFrom, index), `"${match[0]}"`);
+      index += match[0].length;
+      copyFrom = index;
+      continue;
+    }
+    index++;
+  }
+  if (parts.length === 0) return serialized;
+  parts.push(serialized.slice(copyFrom));
+  return parts.join("");
+}
+
+function maskedArguments(
+  original: string,
+  basePath: string,
+  maskedByPath: Map<string, string>,
+): string | undefined {
+  const leaves = argumentLeaves(original);
+  if (!leaves) {
+    const masked = maskedByPath.get(basePath);
+    if (masked === undefined || masked === decodeSafeUnicodeEscapes(original)) return undefined;
+    return quoteBarePlaceholders(masked);
+  }
+  const parts: string[] = [];
+  let copyFrom = 0;
+  let changed = false;
+  leaves.forEach((leaf, leafIdx) => {
+    const masked = maskedByPath.get(`${basePath}#${leafIdx}`);
+    if (masked === undefined || masked === leaf.text) return;
+    parts.push(original.slice(copyFrom, leaf.start), JSON.stringify(masked));
+    copyFrom = leaf.end;
+    changed = true;
+  });
+  if (!changed) return undefined;
+  parts.push(original.slice(copyFrom));
+  return parts.join("");
+}
+
 export function remaskOpenAIToolCallArguments(
   request: OpenAIRequest,
   contexts: readonly (PlaceholderContext | undefined)[],
@@ -219,40 +399,47 @@ export function remaskOpenAIToolCallArguments(
 
   if (remasker.entries.length === 0) return request;
 
+  const remaskCall = (functionCall: unknown): unknown => {
+    if (
+      typeof functionCall !== "object" ||
+      functionCall === null ||
+      !("arguments" in functionCall) ||
+      typeof functionCall.arguments !== "string"
+    ) {
+      return functionCall;
+    }
+    const remasked = remaskSerializedJsonValues(functionCall.arguments, remasker);
+    return remasked === functionCall.arguments
+      ? functionCall
+      : { ...functionCall, arguments: remasked };
+  };
+
   let requestChanged = false;
   const messages = request.messages.map((message) => {
-    if (message.role !== "assistant" || !Array.isArray(message.tool_calls)) return message;
+    if (message.role !== "assistant") return message;
 
     let messageChanged = false;
-    const toolCalls = message.tool_calls.map((toolCall) => {
-      if (typeof toolCall !== "object" || toolCall === null || !("function" in toolCall)) {
-        return toolCall;
-      }
-
-      const functionCall = toolCall.function;
-      if (
-        typeof functionCall !== "object" ||
-        functionCall === null ||
-        !("arguments" in functionCall) ||
-        typeof functionCall.arguments !== "string"
-      ) {
-        return toolCall;
-      }
-
-      const remasked = remaskSerializedJsonValues(functionCall.arguments, remasker);
-
-      if (remasked === functionCall.arguments) return toolCall;
-
-      messageChanged = true;
-      return {
-        ...toolCall,
-        function: { ...functionCall, arguments: remasked },
-      };
-    });
+    const toolCalls = Array.isArray(message.tool_calls)
+      ? message.tool_calls.map((toolCall) => {
+          if (typeof toolCall !== "object" || toolCall === null || !("function" in toolCall)) {
+            return toolCall;
+          }
+          const remasked = remaskCall(toolCall.function);
+          if (remasked === toolCall.function) return toolCall;
+          messageChanged = true;
+          return { ...toolCall, function: remasked };
+        })
+      : undefined;
+    const functionCall = remaskCall(message.function_call);
+    if (functionCall !== message.function_call) messageChanged = true;
 
     if (!messageChanged) return message;
     requestChanged = true;
-    return { ...message, tool_calls: toolCalls };
+    return {
+      ...message,
+      ...(toolCalls ? { tool_calls: toolCalls } : {}),
+      ...(functionCall ? { function_call: functionCall } : {}),
+    };
   });
 
   return requestChanged ? { ...request, messages } : request;
@@ -316,6 +503,61 @@ export const openaiExtractor: RequestExtractor<OpenAIRequest, OpenAIResponse> = 
           role: msg.role,
         });
       }
+
+      // Scan replayed tool-call and legacy function_call arguments under the tool role
+      // so PII/secrets appearing first or only in tool calls do not reach the provider.
+      const pushArgumentSpans = (
+        argumentsText: string,
+        basePath: string,
+        partIndex: number,
+        nestedPartIndex?: number,
+      ) => {
+        const leaves = argumentLeaves(argumentsText);
+        if (!leaves) {
+          spans.push({
+            text: decodeSafeUnicodeEscapes(argumentsText),
+            path: basePath,
+            messageIndex: msgIdx,
+            partIndex,
+            nestedPartIndex,
+            role: "tool",
+            isToolInput: true,
+            isSerializedJson: true,
+          });
+          return;
+        }
+        leaves.forEach((leaf, leafIdx) => {
+          spans.push({
+            text: leaf.text,
+            path: `${basePath}#${leafIdx}`,
+            messageIndex: msgIdx,
+            partIndex,
+            nestedPartIndex,
+            role: "tool",
+            isToolInput: true,
+          });
+        });
+      };
+
+      const toolCalls = (msg as { tool_calls?: unknown }).tool_calls;
+      if (Array.isArray(toolCalls)) {
+        toolCalls.forEach((toolCall, toolIdx) => {
+          const fn = (toolCall as { function?: { arguments?: unknown } })?.function;
+          if (typeof fn?.arguments === "string" && fn.arguments) {
+            pushArgumentSpans(
+              fn.arguments,
+              `messages[${msgIdx}].tool_calls[${toolIdx}].function.arguments`,
+              -2,
+              toolIdx,
+            );
+          }
+        });
+      }
+
+      const legacy = (msg as { function_call?: { arguments?: unknown } }).function_call;
+      if (typeof legacy?.arguments === "string" && legacy.arguments) {
+        pushArgumentSpans(legacy.arguments, `messages[${msgIdx}].function_call.arguments`, -3);
+      }
     }
 
     return spans;
@@ -328,14 +570,17 @@ export const openaiExtractor: RequestExtractor<OpenAIRequest, OpenAIResponse> = 
       if (span.path) {
         byPath.set(span.path, span.maskedText);
       }
-      byIndex.set(`${span.messageIndex}:${span.partIndex}`, span.maskedText);
+      byIndex.set(
+        `${span.messageIndex}:${span.partIndex}:${span.nestedPartIndex ?? ""}`,
+        span.maskedText,
+      );
     }
 
     const maskedMessages = request.messages.map((msg, msgIdx) => {
       let nextMsg = msg;
 
       if (typeof msg.content === "string") {
-        const masked = byPath.get(`messages[${msgIdx}].content`) ?? byIndex.get(`${msgIdx}:0`);
+        const masked = byPath.get(`messages[${msgIdx}].content`) ?? byIndex.get(`${msgIdx}:0:`);
         if (masked !== undefined) {
           nextMsg = { ...nextMsg, content: masked };
         }
@@ -343,7 +588,7 @@ export const openaiExtractor: RequestExtractor<OpenAIRequest, OpenAIResponse> = 
         const transformedContent = msg.content.map((part: OpenAIContentPart, partIdx: number) => {
           const masked =
             byPath.get(`messages[${msgIdx}].content[${partIdx}].text`) ??
-            byIndex.get(`${msgIdx}:${partIdx}`);
+            byIndex.get(`${msgIdx}:${partIdx}:`);
           if (part.type === "text" && masked !== undefined) {
             return { ...part, text: masked };
           }
@@ -354,9 +599,44 @@ export const openaiExtractor: RequestExtractor<OpenAIRequest, OpenAIResponse> = 
 
       if (typeof msg.reasoning_content === "string") {
         const maskedReasoning =
-          byPath.get(`messages[${msgIdx}].reasoning_content`) ?? byIndex.get(`${msgIdx}:-1`);
+          byPath.get(`messages[${msgIdx}].reasoning_content`) ?? byIndex.get(`${msgIdx}:-1:`);
         if (maskedReasoning !== undefined) {
           nextMsg = { ...nextMsg, reasoning_content: maskedReasoning };
+        }
+      }
+
+      const toolCalls = (msg as { tool_calls?: unknown }).tool_calls;
+      if (Array.isArray(toolCalls)) {
+        let toolCallsChanged = false;
+        const maskedToolCalls = toolCalls.map((toolCall, toolIdx) => {
+          const fn = (toolCall as { function?: Record<string, unknown> })?.function;
+          if (!fn || typeof fn.arguments !== "string") return toolCall;
+          const masked = maskedArguments(
+            fn.arguments,
+            `messages[${msgIdx}].tool_calls[${toolIdx}].function.arguments`,
+            byPath,
+          );
+          if (masked === undefined) return toolCall;
+          toolCallsChanged = true;
+          return { ...toolCall, function: { ...fn, arguments: masked } };
+        });
+        if (toolCallsChanged) {
+          nextMsg = { ...nextMsg, tool_calls: maskedToolCalls };
+        }
+      }
+
+      const legacy = (msg as { function_call?: Record<string, unknown> }).function_call;
+      if (legacy && typeof legacy.arguments === "string") {
+        const legacyMasked = maskedArguments(
+          legacy.arguments,
+          `messages[${msgIdx}].function_call.arguments`,
+          byPath,
+        );
+        if (legacyMasked !== undefined) {
+          nextMsg = {
+            ...nextMsg,
+            function_call: { ...legacy, arguments: legacyMasked },
+          };
         }
       }
 
@@ -387,6 +667,15 @@ export const openaiExtractor: RequestExtractor<OpenAIRequest, OpenAIResponse> = 
               : {}),
             ...(Array.isArray(toolCalls)
               ? { tool_calls: unmaskToolCalls(toolCalls, context, formatValue) }
+              : {}),
+            ...(choice.message.function_call
+              ? {
+                  function_call: unmaskFunctionCall(
+                    choice.message.function_call,
+                    context,
+                    formatValue,
+                  ),
+                }
               : {}),
           },
         };

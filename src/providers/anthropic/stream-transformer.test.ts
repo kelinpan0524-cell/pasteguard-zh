@@ -724,4 +724,33 @@ describe("createAnthropicUnmaskingStream", () => {
       email: "jane@example.com",
     });
   });
+
+  test("flushes buffered text tail before message_delta/message_stop when content_block_stop is omitted (#264)", async () => {
+    const context = createMaskingContext();
+    context.mapping["[[PERSON_1]]"] = "Jane";
+
+    const chunks = [
+      createTextDelta("Hello [[PERSON_1]] [", 1),
+      `event: message_delta\ndata: ${JSON.stringify({ type: "message_delta", delta: { stop_reason: "end_turn" } })}\n\n`,
+      `event: message_stop\ndata: ${JSON.stringify({ type: "message_stop" })}\n\n`,
+    ];
+
+    const result = await consumeStream(
+      createAnthropicUnmaskingStream(createSSEStream(chunks), context, defaultConfig),
+    );
+    const events = parseDataEvents(result);
+
+    const text = events
+      .filter((e) => e.type === "content_block_delta" && e.index === 1)
+      .map((e) => e.delta?.text ?? "")
+      .join("");
+    const lastTextPos = events.findLastIndex(
+      (e) => e.type === "content_block_delta" && e.index === 1,
+    );
+    const messageDeltaPos = events.findIndex((e) => e.type === "message_delta");
+
+    expect(text).toBe("Hello Jane [");
+    expect(lastTextPos).toBeGreaterThanOrEqual(0);
+    expect(lastTextPos).toBeLessThan(messageDeltaPos);
+  });
 });

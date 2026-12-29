@@ -459,12 +459,15 @@ describe("detectSecrets - Bearer Tokens", () => {
     entities: ["BEARER_TOKEN"],
   };
 
-  test("detects Bearer token", () => {
+  test("detects Bearer token and captures only the token after the prefix", () => {
+    const token = bearerToken.replace(/^Bearer\s+/, "");
     const text = `Authorization: ${bearerToken}`;
     const result = detectSecrets(text, bearerConfig);
     expect(result.detected).toBe(true);
     expect(result.matches).toHaveLength(1);
     expect(result.matches[0].type).toBe("BEARER_TOKEN");
+    expect(result.locations).toHaveLength(1);
+    expect(text.slice(result.locations![0].start, result.locations![0].end)).toBe(token);
   });
 
   test("detects bearer token (lowercase)", () => {

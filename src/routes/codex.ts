@@ -11,6 +11,7 @@ import {
   appendResponsesInstructions,
   type ResponsesRequest as CodexResponsesRequest,
   type ResponsesResponse as CodexResponsesResponse,
+  dropCodexWorkspaces,
   remaskResponsesKnownValues,
   responsesExtractor,
 } from "../masking/extractors/responses";
@@ -66,7 +67,7 @@ codexRoutes.post(
   }),
   async (c) => {
     const startTime = Date.now();
-    const request = c.req.valid("json") as CodexResponsesRequest;
+    const request = dropCodexWorkspaces(c.req.valid("json") as CodexResponsesRequest);
     const config = getConfig();
     const strictAllPrices = getEffectiveStrictAllPrices(c.req.header("x-pasteguard-strict-prices"));
 

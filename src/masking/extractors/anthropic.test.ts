@@ -1137,5 +1137,58 @@ describe("Anthropic Text Extractor", () => {
 
       expect(block.cache_control).toEqual({ type: "ephemeral" });
     });
+
+    test("extracts and masks nested string and long-integer leaves in replayed tool_use input", () => {
+      const request = createRequest([
+        {
+          role: "assistant",
+          content: [
+            {
+              type: "tool_use",
+              id: "toolu_1",
+              name: "send_mail",
+              input: {
+                to: "alice@example.com",
+                phone: 13800138000,
+                unchangedOrder: 987654321,
+                smallCount: 12345678,
+                tags: ["urgent", "bob@example.com"],
+                retries: 2,
+              },
+            },
+          ],
+        },
+      ]);
+
+      const spans = anthropicExtractor.extractTexts(request);
+      expect(spans.map((s) => s.text)).toEqual([
+        "alice@example.com",
+        "13800138000",
+        "987654321",
+        "urgent",
+        "bob@example.com",
+      ]);
+      expect(spans.every((s) => s.role === "tool" && s.isToolInput === true)).toBe(true);
+
+      const masked = anthropicExtractor.applyMasked(request, [
+        { ...spans[0], maskedText: "[[EMAIL_ADDRESS_1]]" },
+        { ...spans[1], maskedText: "[[PHONE_NUMBER_1]]" },
+        { ...spans[2], maskedText: "987654321" },
+        { ...spans[4], maskedText: "[[EMAIL_ADDRESS_2]]" },
+      ]);
+
+      const content = masked.messages[0].content;
+      if (!Array.isArray(content) || content[0].type !== "tool_use") {
+        throw new Error("expected tool_use block");
+      }
+      expect(content[0].input).toEqual({
+        to: "[[EMAIL_ADDRESS_1]]",
+        phone: "[[PHONE_NUMBER_1]]",
+        unchangedOrder: 987654321,
+        smallCount: 12345678,
+        tags: ["urgent", "[[EMAIL_ADDRESS_2]]"],
+        retries: 2,
+      });
+    });
   });
 });
