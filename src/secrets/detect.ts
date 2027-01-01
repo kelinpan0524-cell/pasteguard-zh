@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHmac, randomBytes } from "node:crypto";
 import { getConfigRevision, type SecretsDetectionConfig } from "../config";
 import type { RequestExtractor, TextSpan } from "../masking/types";
 import { patternDetectors } from "./patterns";
@@ -26,8 +26,12 @@ interface SecretsCacheEntry {
   bytes: number;
 }
 
-// Pure-offset, zero-raw-text LRU cache keyed solely by SHA-256 digest of
-// (schemaVersion, configRevision, max_scan_chars, enabledTypes, text.length, text).
+// Ephemeral per-process 256-bit HMAC key for keying pure-offset secrets cache entries.
+const EPHEMERAL_SECRETS_CACHE_KEY = randomBytes(32);
+const KNOWN_SECRET_TYPES: readonly string[] = patternDetectors.flatMap((d) => d.patterns);
+
+// Pure-offset, zero-raw-text LRU cache keyed solely by HMAC-SHA256 digest of
+// (schemaVersion, configRevision, enabledTypeBits, textToScan.length, textToScan).
 const secretsCache = new Map<string, SecretsCacheEntry>();
 let secretsCacheBytes = 0;
 let lastSecretsConfigRevision = getConfigRevision();
@@ -152,19 +156,23 @@ function writeSecretsCache(
   secretsCacheBytes += bytes;
 }
 
-function buildSecretsConfigHeader(
-  revision: number,
-  maxScanChars: number,
-  enabledTypes: ReadonlySet<string>,
-): string {
-  return JSON.stringify(["secrets-raw-v1", revision, maxScanChars, [...enabledTypes].sort()]);
+function buildEnabledTypeBits(enabledTypes: ReadonlySet<string>): string {
+  let bits = "";
+  for (let i = 0; i < KNOWN_SECRET_TYPES.length; i++) {
+    bits += enabledTypes.has(KNOWN_SECRET_TYPES[i]) ? "1" : "0";
+  }
+  return bits;
 }
 
-function buildSecretsCacheKey(header: string, text: string): string {
-  return createHash("sha256")
+function buildSecretsConfigHeader(revision: number, enabledTypes: ReadonlySet<string>): string {
+  return `secrets-raw-v1\0${revision}\0${buildEnabledTypeBits(enabledTypes)}`;
+}
+
+function buildSecretsCacheKey(header: string, textToScan: string): string {
+  return createHmac("sha256", EPHEMERAL_SECRETS_CACHE_KEY)
     .update(header)
-    .update(`\0${text.length}\0`)
-    .update(text)
+    .update(`\0${textToScan.length}\0`)
+    .update(textToScan)
     .digest("hex");
 }
 
@@ -246,7 +254,7 @@ export function detectSecrets(
   }
 
   const textToScan = config.max_scan_chars > 0 ? text.slice(0, config.max_scan_chars) : text;
-  const header = buildSecretsConfigHeader(revision, config.max_scan_chars, enabledTypes);
+  const header = buildSecretsConfigHeader(revision, enabledTypes);
   const key = buildSecretsCacheKey(header, textToScan);
   const cached = readSecretsCache(key);
   if (cached !== undefined) {
@@ -287,7 +295,7 @@ export function detectSecretsInSpans(
   const revision = syncSecretsConfigRevision();
   const scanRoles = new Set(config.scan_roles);
   const enabledTypes = new Set(config.entities);
-  const header = buildSecretsConfigHeader(revision, config.max_scan_chars, enabledTypes);
+  const header = buildSecretsConfigHeader(revision, enabledTypes);
 
   const matchCounts = new Map<string, number>();
   const spanLocations: SecretLocation[][] = spans.map((span) => {
