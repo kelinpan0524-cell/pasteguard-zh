@@ -10,9 +10,24 @@ import { detectPattern } from "./utils";
 const BENIGN_SK_IDENTIFIER_RE = /^(?:sk(?:_[a-z]{1,14}){3,}|sk(?:-[a-z]{1,14}){3,})$/;
 const KNOWN_SK_VENDOR_PREFIX_RE = /^sk[-_](?:live|test|proj|ant|svcacct|admin|or)[-_]/;
 
+// Precompiled global regexes (matchAll clones RegExp state per call, so module-scope is safe).
+const SK_PATTERN = /(?<![a-z0-9_-])sk[-_][a-zA-Z0-9_-]{20,}/g;
+const AWS_PATTERN = /(?<![A-Za-z0-9_-])AKIA[0-9A-Z]{16}(?![A-Za-z0-9])/g;
+const GITHUB_PATTERN = /(?<![A-Za-z0-9_-])gh[pousr]_[a-zA-Z0-9]{36,}/g;
+
 export function isBenignSkIdentifier(candidate: string): boolean {
   if (!BENIGN_SK_IDENTIFIER_RE.test(candidate)) return false;
   return !KNOWN_SK_VENDOR_PREFIX_RE.test(candidate);
+}
+
+function mayContainGithubToken(text: string): boolean {
+  return (
+    text.includes("ghp_") ||
+    text.includes("gho_") ||
+    text.includes("ghu_") ||
+    text.includes("ghs_") ||
+    text.includes("ghr_")
+  );
 }
 
 /**
@@ -38,10 +53,10 @@ export const apiKeysDetector: PatternDetector = {
     // - Anthropic: sk-ant-api03-... (~100 chars)
     // - Stripe: sk_test_..., sk_live_... (24-32 chars after prefix)
     // - RevenueCat, Moyasar: sk_... (various lengths)
-    if (enabledTypes.has("API_KEY_SK")) {
-      const skPattern = /(?<![a-z0-9_-])sk[-_][a-zA-Z0-9_-]{20,}/g;
+    // Provably exact pre-check: SK_PATTERN is case-sensitive and requires literal `sk-` or `sk_`.
+    if (enabledTypes.has("API_KEY_SK") && (text.includes("sk-") || text.includes("sk_"))) {
       let count = 0;
-      for (const match of text.matchAll(skPattern)) {
+      for (const match of text.matchAll(SK_PATTERN)) {
         if (match.index === undefined) continue;
         if (isBenignSkIdentifier(match[0])) continue;
         count++;
@@ -56,16 +71,16 @@ export const apiKeysDetector: PatternDetector = {
       }
     }
 
-    // AWS access keys: AKIA followed by 16 uppercase alphanumeric chars
-    if (enabledTypes.has("API_KEY_AWS")) {
-      const awsPattern = /(?<![A-Za-z0-9_-])AKIA[0-9A-Z]{16}(?![A-Za-z0-9])/g;
-      detectPattern(text, awsPattern, "API_KEY_AWS", matches, locations);
+    // AWS access keys: AKIA followed by 16 uppercase alphanumeric chars.
+    // Provably exact pre-check: AWS_PATTERN is case-sensitive and requires literal `AKIA`.
+    if (enabledTypes.has("API_KEY_AWS") && text.includes("AKIA")) {
+      detectPattern(text, AWS_PATTERN, "API_KEY_AWS", matches, locations);
     }
 
-    // GitHub tokens: ghp_, gho_, ghu_, ghs_, ghr_ followed by 36+ alphanumeric chars
-    if (enabledTypes.has("API_KEY_GITHUB")) {
-      const githubPattern = /(?<![A-Za-z0-9_-])gh[pousr]_[a-zA-Z0-9]{36,}/g;
-      detectPattern(text, githubPattern, "API_KEY_GITHUB", matches, locations);
+    // GitHub tokens: ghp_, gho_, ghu_, ghs_, ghr_ followed by 36+ alphanumeric chars.
+    // Provably exact pre-check: GITHUB_PATTERN is case-sensitive and requires one of the 5 prefixes.
+    if (enabledTypes.has("API_KEY_GITHUB") && mayContainGithubToken(text)) {
+      detectPattern(text, GITHUB_PATTERN, "API_KEY_GITHUB", matches, locations);
     }
 
     return {

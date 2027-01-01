@@ -17,10 +17,18 @@
  */
 
 import { createHash } from "node:crypto";
-import type { AllowlistPattern, DenylistPattern, SecretsDetectionConfig } from "../config";
+import {
+  type AllowlistPattern,
+  type DenylistPattern,
+  getConfigRevision,
+  type SecretsDetectionConfig,
+} from "../config";
 import {
   filterAllowlistedEntities,
-  findDenylistedEntities,
+  filterExactAllowlistedEntities,
+  findDenylistedEntitiesWithTextHash,
+  getAllowlistFingerprint,
+  getDenylistFingerprint,
   mergeDenylistEntities,
   type PIIEntity,
   subtractPlaceholderOverlaps,
@@ -42,44 +50,108 @@ const HERMES_PROFILE_PATH_RE =
 
 const MAX_SCHEMA_DEPTH = 64;
 const MAX_CLEAN_TOOL_DESC_CACHE = 4096;
+const MAX_CLEAN_TOOL_DESC_CACHE_BYTES = 1 * 1024 * 1024;
 const DEFAULT_CLEAN_TOOL_DESC_TTL_MS = 600_000;
+const CLEAN_DESC_ENTRY_BYTES = 192;
 
-// Bounded LRU cache of provably clean tool description hashes (zero profile paths,
-// zero secrets, zero PII, zero denylist hits). Never stores descriptions that had
-// any match, so masking contexts are always populated identically on every request.
+// Bounded LRU cache of unconditionally clean tool description SHA-256 digests:
+// ONLY descriptions with zero profile paths, zero raw secrets, zero raw pre-allowlist PII hits,
+// and zero raw pre-allowlist denylist hits (BEFORE allowlist, `knownPlaceholders`, and
+// `protectedToolNames`) are cached. Any description with any raw hit NEVER enters this cache
+// so allowlist, `protectedToolNames`, `knownPlaceholders`, `maskSecrets`, and `maskPII` are
+// always recomputed per request with zero cross-request context pollution.
 const cleanToolDescCache = new Map<string, number>();
+let cleanToolDescCacheBytes = 0;
+let lastCleanDescConfigRevision = getConfigRevision();
 
 export function clearCleanToolDescriptionCache(): void {
   cleanToolDescCache.clear();
+  cleanToolDescCacheBytes = 0;
+}
+
+function syncCleanDescConfigRevision(): number {
+  const rev = getConfigRevision();
+  if (rev !== lastCleanDescConfigRevision) {
+    lastCleanDescConfigRevision = rev;
+    clearCleanToolDescriptionCache();
+  }
+  return rev;
+}
+
+function deleteCleanDescCacheEntry(key: string): void {
+  if (cleanToolDescCache.delete(key)) {
+    cleanToolDescCacheBytes = Math.max(0, cleanToolDescCacheBytes - CLEAN_DESC_ENTRY_BYTES);
+  }
 }
 
 function buildCleanDescCacheKey(scopeKey: string, text: string): string {
-  return createHash("sha256").update(scopeKey).update("\0").update(text).digest("hex");
+  return createHash("sha256")
+    .update("clean-tool-desc-v2\0")
+    .update(scopeKey)
+    .update(`\0${text.length}\0`)
+    .update(text)
+    .digest("hex");
 }
 
 function isCleanDescCached(key: string): boolean {
-  const expiresAt = cleanToolDescCache.get(key);
-  if (expiresAt === undefined) return false;
-  if (expiresAt <= Date.now()) {
+  try {
+    const expiresAt = cleanToolDescCache.get(key);
+    if (expiresAt === undefined) return false;
+    if (typeof expiresAt !== "number" || !Number.isFinite(expiresAt) || expiresAt <= Date.now()) {
+      deleteCleanDescCacheEntry(key);
+      return false;
+    }
     cleanToolDescCache.delete(key);
+    cleanToolDescCache.set(key, expiresAt);
+    return true;
+  } catch {
+    deleteCleanDescCacheEntry(key);
     return false;
   }
-  cleanToolDescCache.delete(key);
-  cleanToolDescCache.set(key, expiresAt);
-  return true;
 }
 
-function markCleanDescCached(key: string, ttlMs: number): void {
+function markCleanDescCached(key: string, ttlMs: number, requestRevision: number): void {
+  syncCleanDescConfigRevision();
+  if (getConfigRevision() !== requestRevision) return;
   if (ttlMs <= 0) return;
-  if (cleanToolDescCache.has(key)) {
-    cleanToolDescCache.delete(key);
-  }
-  while (cleanToolDescCache.size >= MAX_CLEAN_TOOL_DESC_CACHE) {
+
+  deleteCleanDescCacheEntry(key);
+  while (
+    cleanToolDescCache.size >= MAX_CLEAN_TOOL_DESC_CACHE ||
+    cleanToolDescCacheBytes + CLEAN_DESC_ENTRY_BYTES > MAX_CLEAN_TOOL_DESC_CACHE_BYTES
+  ) {
     const oldest = cleanToolDescCache.keys().next().value;
     if (oldest === undefined) break;
-    cleanToolDescCache.delete(oldest);
+    deleteCleanDescCacheEntry(oldest);
   }
   cleanToolDescCache.set(key, Date.now() + ttlMs);
+  cleanToolDescCacheBytes += CLEAN_DESC_ENTRY_BYTES;
+}
+
+export function getCleanToolDescriptionCacheStats(): {
+  entries: number;
+  bytes: number;
+  maxEntries: number;
+  maxBytes: number;
+} {
+  syncCleanDescConfigRevision();
+  return {
+    entries: cleanToolDescCache.size,
+    bytes: cleanToolDescCacheBytes,
+    maxEntries: MAX_CLEAN_TOOL_DESC_CACHE,
+    maxBytes: MAX_CLEAN_TOOL_DESC_CACHE_BYTES,
+  };
+}
+
+/** @internal Test-only inspection helper to verify zero raw sensitive text is stored in cache. */
+export function getCleanToolDescriptionCacheSnapshotForTest(): {
+  keys: string[];
+  values: number[];
+} {
+  return {
+    keys: [...cleanToolDescCache.keys()],
+    values: [...cleanToolDescCache.values()],
+  };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -156,7 +228,7 @@ export interface ToolSanitizerOptions {
   secretsMaskOptions?: MaskReplaceOptions;
   /**
    * Optional cache scope key (incorporating config revision, strictness, and
-   * secrets/PII flags). When provided, provably clean tool descriptions skip
+   * secrets/PII flags). When provided, unconditionally clean tool descriptions skip
    * redundant denylist/secrets/detector work on warm requests.
    */
   cleanCacheScopeKey?: string;
@@ -193,6 +265,7 @@ interface SanitizeState {
   secretTypes: Set<SecretEntityType>;
   cleanScopeKey?: string;
   cleanCacheTtlMs: number;
+  requestRevision: number;
   prepared: PreparedDescription[];
   preparedCursor: number;
   detectedByText: Map<string, PIIEntity[]>;
@@ -227,7 +300,7 @@ function prepareDescription(text: string, state: SanitizeState): void {
   let out = maskHermesProfilePaths(text);
   let hadSecretOrProfile = out !== text;
 
-  // 2. Run regular secrets detection & masking (irreversible by default -> [REDACTED_<TYPE>])
+  // 2. Run regular secrets detection (hits pure-offset raw secrets cache) & ALWAYS mask per request
   if (state.secretsConfig.enabled) {
     const sec = detectSecrets(out, { ...state.secretsConfig, action: "mask" });
     if (sec.locations && sec.locations.length > 0) {
@@ -262,7 +335,7 @@ function finalizeNextDescription(state: SanitizeState): string {
 
   let out = entry.postSecret;
 
-  // 3. Run regular PII / CN-enterprise / denylist masking using the SAME piiContext
+  // 3. Recompute request-scoped `knownPlaceholders` and `protectedToolNames` on every call.
   const knownPlaceholders = [
     ...Object.keys(state.secretsContext.mapping),
     ...(state.secretsContext.irreversiblePlaceholders ?? []),
@@ -274,27 +347,36 @@ function finalizeNextDescription(state: SanitizeState): string {
   const toolNameSpans = findProtectedToolNameSpans(out, state.protectedToolNames);
 
   const detectedPII = state.detectedByText.get(out) ?? [];
+  const allowlistedPII = filterAllowlistedEntities(out, detectedPII, state.allowlist);
   const filteredPII = subtractProtectedSpans(
-    subtractPlaceholderOverlaps(
-      out,
-      filterAllowlistedEntities(out, detectedPII, state.allowlist),
-      knownPlaceholders,
-    ),
+    subtractPlaceholderOverlaps(out, allowlistedPII, knownPlaceholders),
     toolNameSpans,
   );
 
+  // Track pre-allowlist raw denylist hits (backed by pure-offset raw denylist cache) BEFORE
+  // applying exact allowlist, placeholder, and tool-name exemptions so cleanToolDescCache
+  // strictly caches descriptions with zero raw hits.
+  const rawUnfilteredDenylisted = findDenylistedEntitiesWithTextHash(out, state.denylist, [], []);
+  const rawDenylisted =
+    rawUnfilteredDenylisted.length > 0
+      ? filterExactAllowlistedEntities(out, rawUnfilteredDenylisted, state.allowlist)
+      : [];
   const denylisted = subtractProtectedSpans(
-    findDenylistedEntities(out, state.denylist, knownPlaceholders, state.allowlist),
+    subtractPlaceholderOverlaps(out, rawDenylisted, knownPlaceholders),
     toolNameSpans,
   );
 
+  const hadRawHit =
+    entry.hadSecretOrProfile || detectedPII.length > 0 || rawUnfilteredDenylisted.length > 0;
   const entitiesToMask = mergeDenylistEntities(filteredPII, denylisted);
   if (entitiesToMask.length > 0) {
     const maskedPII = maskPII(out, entitiesToMask, state.piiContext, state.piiMaskOptions);
     out = maskedPII.masked;
     state.piiEntities.push(...entitiesToMask);
-  } else if (!entry.hadSecretOrProfile && entry.cleanKey) {
-    markCleanDescCached(entry.cleanKey, state.cleanCacheTtlMs);
+  } else if (!hadRawHit && entry.cleanKey) {
+    // Cache ONLY unconditionally clean descriptions (zero raw matches before allowlist,
+    // `knownPlaceholders`, or `protectedToolNames` exemptions).
+    markCleanDescCached(entry.cleanKey, state.cleanCacheTtlMs, state.requestRevision);
   }
 
   return out;
@@ -553,8 +635,9 @@ function applyToolEntry(tool: unknown, state: SanitizeState): { value: unknown; 
 
 /**
  * Pre-scans outbound tool descriptions for irreversible secrets (pure regex,
- * no detector HTTP calls) so PII/denylist masking on messages and replayed
- * tool calls already knows about secrets introduced only in tool descriptions.
+ * backed by pure-offset raw secrets cache, no detector HTTP calls) so PII/denylist
+ * masking on messages and replayed tool calls already knows about secrets
+ * introduced only in tool descriptions.
  */
 export function collectToolDescriptionIrreversibleRedactions(
   tools: readonly unknown[],
@@ -576,6 +659,7 @@ export function collectToolDescriptionIrreversibleRedactions(
     piiEntities: [],
     secretTypes: new Set<SecretEntityType>(),
     cleanCacheTtlMs: 0,
+    requestRevision: getConfigRevision(),
     prepared: [],
     preparedCursor: 0,
     detectedByText: new Map<string, PIIEntity[]>(),
@@ -592,6 +676,7 @@ export async function sanitizeOutboundToolDescriptions<T extends Record<string, 
   request: T,
   options: ToolSanitizerOptions,
 ): Promise<ToolSanitizeResult<T>> {
+  const requestRevision = syncCleanDescConfigRevision();
   const piiContext = options.piiContext ?? createPlaceholderContext();
   const secretsContext = options.secretsContext ?? createPlaceholderContext();
 
@@ -607,16 +692,25 @@ export async function sanitizeOutboundToolDescriptions<T extends Record<string, 
     };
   }
 
+  const allowlist = options.allowlist ?? [];
+  const denylist = options.denylist;
   const protectedToolNames = collectToolNames(rawTools);
+  // Scope unconditional-clean cache by caller scopeKey + configRevision + secrets config +
+  // denylist/allowlist digests. Deliberately excludes `protectedToolNames` because ONLY
+  // unconditionally clean descriptions (zero raw matches before allowlist/tool-name/placeholder
+  // exemptions) are ever cached.
+  const secretsScope = JSON.stringify([
+    options.secretsConfig.enabled,
+    options.secretsConfig.max_scan_chars,
+    [...options.secretsConfig.entities].sort(),
+  ]);
   const cleanScopeKey = options.cleanCacheScopeKey
-    ? `${options.cleanCacheScopeKey}\0${createHash("sha256")
-        .update([...protectedToolNames].sort().join("\0"))
-        .digest("hex")}`
+    ? `${requestRevision}\0${options.cleanCacheScopeKey}\0${secretsScope}\0${getDenylistFingerprint(denylist)}\0${getAllowlistFingerprint(allowlist)}`
     : undefined;
 
   const state: SanitizeState = {
-    allowlist: options.allowlist ?? [],
-    denylist: options.denylist,
+    allowlist,
+    denylist,
     secretsConfig: options.secretsConfig,
     piiContext,
     secretsContext,
@@ -627,12 +721,13 @@ export async function sanitizeOutboundToolDescriptions<T extends Record<string, 
     secretTypes: new Set<SecretEntityType>(),
     cleanScopeKey,
     cleanCacheTtlMs: options.cleanCacheTtlMs ?? DEFAULT_CLEAN_TOOL_DESC_TTL_MS,
+    requestRevision,
     prepared: [],
     preparedCursor: 0,
     detectedByText: new Map<string, PIIEntity[]>(),
   };
 
-  // Pass 1: Walk tool descriptions, skip cached-clean entries, apply profile-path + secrets masking.
+  // Pass 1: Walk tool descriptions, skip cached unconditionally-clean entries, apply profile-path + secrets masking.
   for (const tool of rawTools) {
     collectToolEntry(tool, state);
   }

@@ -1,6 +1,18 @@
 import type { PatternDetector, SecretLocation, SecretsMatch } from "./types";
 import { detectPattern } from "./utils";
 
+// Precompiled global regexes and provably sound ASCII pre-checks (avoid scanning every
+// identifier run with `{0,128}` when the required suffix or URL marker is absent).
+const ENV_PASSWORD_PRECHECK_RE = /password|_pwd/i;
+const ENV_PASSWORD_PATTERN =
+  /[A-Za-z_][A-Za-z0-9_]{0,128}(?:PASSWORD|_PWD)\s*[=:]\s*['"]?[^\s'"]{8,}['"]?/gi;
+
+const ENV_SECRET_PRECHECK_RE = /_secret/i;
+const ENV_SECRET_PATTERN = /[A-Za-z_][A-Za-z0-9_]{0,128}_SECRET\s*[=:]\s*['"]?[^\s'"]{8,}['"]?/gi;
+
+const CONNECTION_STRING_PATTERN =
+  /(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|amqps?):\/\/[^:@\s]*:[^@\s]+@[^\s'"]+/gi;
+
 /**
  * Environment variables detector
  *
@@ -21,27 +33,22 @@ export const envVarsDetector: PatternDetector = {
     // The variable-name run is length-bounded ({0,128}) so a long, non-matching
     // run of word characters cannot force quadratic backtracking (ReDoS); real
     // env var names are far shorter than this bound.
-    if (enabledTypes.has("ENV_PASSWORD")) {
-      const passwordPattern =
-        /[A-Za-z_][A-Za-z0-9_]{0,128}(?:PASSWORD|_PWD)\s*[=:]\s*['"]?[^\s'"]{8,}['"]?/gi;
-      detectPattern(text, passwordPattern, "ENV_PASSWORD", matches, locations);
+    if (enabledTypes.has("ENV_PASSWORD") && ENV_PASSWORD_PRECHECK_RE.test(text)) {
+      detectPattern(text, ENV_PASSWORD_PATTERN, "ENV_PASSWORD", matches, locations);
     }
 
     // Environment variable secret patterns: _SECRET suffix with value (8+ chars)
     // Case-insensitive for variable name, supports = and : assignment, quoted/unquoted values
     // The variable-name run is length-bounded ({0,128}) to prevent quadratic
     // backtracking (ReDoS) on long non-matching word-character runs.
-    if (enabledTypes.has("ENV_SECRET")) {
-      const secretPattern = /[A-Za-z_][A-Za-z0-9_]{0,128}_SECRET\s*[=:]\s*['"]?[^\s'"]{8,}['"]?/gi;
-      detectPattern(text, secretPattern, "ENV_SECRET", matches, locations);
+    if (enabledTypes.has("ENV_SECRET") && ENV_SECRET_PRECHECK_RE.test(text)) {
+      detectPattern(text, ENV_SECRET_PATTERN, "ENV_SECRET", matches, locations);
     }
 
     // Database connection strings with embedded passwords (user:password@host format)
     // Supports: postgres, postgresql, mysql, mariadb, mongodb, mongodb+srv, redis, amqp, amqps
-    if (enabledTypes.has("CONNECTION_STRING")) {
-      const connectionPattern =
-        /(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|amqps?):\/\/[^:@\s]*:[^@\s]+@[^\s'"]+/gi;
-      detectPattern(text, connectionPattern, "CONNECTION_STRING", matches, locations);
+    if (enabledTypes.has("CONNECTION_STRING") && text.includes("://") && text.includes("@")) {
+      detectPattern(text, CONNECTION_STRING_PATTERN, "CONNECTION_STRING", matches, locations);
     }
 
     return {

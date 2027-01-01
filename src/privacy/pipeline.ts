@@ -158,11 +158,17 @@ export async function processPrivacyPipeline<TRequest, TResponse>(
     const cleanCacheScopeKey =
       cleanCacheEnabled && detectToolPIIMany && fallback && config === fallback
         ? JSON.stringify([
+            "clean-desc-v2",
             getConfigRevision(),
             piiEnabled,
+            fallback.pii_detection.detector_url,
+            fallback.pii_detection.phone_regions,
+            fallback.pii_detection.entities,
+            fallback.pii_detection.score_threshold,
             Boolean(options?.strictAllPrices),
             config.secrets_detection.enabled,
             config.secrets_detection.action,
+            config.secrets_detection.max_scan_chars,
             config.secrets_detection.entities,
           ])
         : undefined;
