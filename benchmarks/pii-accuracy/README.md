@@ -1,13 +1,13 @@
 # PII accuracy benchmark
 
 This benchmark targets the analyzer `/analyze` endpoint on `http://localhost:3000/analyze` by
-default. The request/response contract is the analyzer contract, so the same corpus can also be
-pointed at another compatible analyzer endpoint with `--url`.
+default (`PII_BENCHMARK_ANALYZE_URL` or `--url` overrides it). When running against
+PasteGuard-ZH's local detector service, pass `--url http://localhost:5002/analyze`.
 
-The corpus only includes entities exposed by Pasteguard's default PII configuration:
-`PERSON`, `EMAIL_ADDRESS`, `PHONE_NUMBER`, `CREDIT_CARD`, `IBAN_CODE`, `IP_ADDRESS`, and
-`LOCATION`. Cases are not skipped dynamically; if the active runtime cannot analyze a configured
-language or entity, the benchmark fails.
+The corpus covers the 9 multilingual baseline entities in `taxonomy.ts`:
+`PERSON`, `EMAIL_ADDRESS`, `PHONE_NUMBER`, `CREDIT_CARD`, `IBAN_CODE`, `IP_ADDRESS`,
+`LOCATION`, `VAT_CODE`, and `CN_RESIDENT_ID`. Cases are not skipped dynamically; if the active
+runtime cannot analyze a configured language or entity, the benchmark fails.
 
 The corpus covers the European image language set: `en`, `de`, `es`, `fr`, `it`, `nl`, `pl`,
 `pt`, and `ro`.

@@ -957,7 +957,7 @@
     <section class="hero">
       <div class="container">
         <div class="preview">
-          <div><div class="hero-eyebrow">PASTEGUARD-ZH / 0.11</div>
+          <div><div class="hero-eyebrow">PASTEGUARD-ZH / 0.13.1</div>
           <h1 data-i18n="hero_title">把报价交给 AI 前，先看它能看到什么。</h1>
           <p class="hero-sub" data-i18n="hero_sub">在本地识别客户代号、成本和凭据。普通报价与毛利率默认可见，需要隐藏时切换严格模式。</p>
           <div class="hero-cta"><a class="btn-primary" href="#demo" data-i18n="cta_demo">对比脱敏前后</a><a class="btn-outline-light" href="#quickstart" data-i18n="cta_start">部署指南</a></div></div>
@@ -1093,15 +1093,15 @@
         <div class="features-grid">
           <div class="feature-card">
             <h3><span class="dot"></span>保住云端 Prompt Caching</h3>
-            <p>开启 <code>placeholder_mode: stable_hash</code> 后，同一敏感值在多轮会话中固定映射到同一带盐哈希代号，不再击穿前缀缓存。</p>
+            <p>开启 <code>placeholder_mode: stable_hash</code>（配合固定 <code>PASTEGUARD_HASH_SALT</code>）固定带盐哈希代号；可选 <code>placeholder_instruction</code> 与 <code>denylist_scan_roles</code> 提升还原率并独立覆盖多角色。</p>
           </div>
           <div class="feature-card">
             <h3><span class="dot"></span>保留工具参数结构</h3>
-            <p>仅遍历协议定义的 <code>description</code> 字段（绝不触碰 <code>enum</code>/<code>const</code>/<code>default</code>/<code>examples</code>），自动掩盖本机 <code>~/.hermes/profiles/&lt;name&gt;</code> 路径，仅豁免已注册精确工具名。</p>
+            <p>仅遍历协议定义的 <code>description</code> 字段（绝不触碰 <code>enum</code>/<code>const</code>/<code>default</code>/<code>examples</code>），覆盖历史工具调用参数、掩盖 <code>~/.hermes/profiles/&lt;name&gt;</code> 并剥离 Codex 工作区元数据。</p>
           </div>
           <div class="feature-card">
             <h3><span class="dot"></span>内置看板与 Fail-Closed 鉴权</h3>
-            <p><code>/api/policy</code> 默认拒绝浏览器 <code>Origin</code>/跨站请求，未配置 <code>server.policy_token</code> 或 <code>dashboard.auth</code> 时 Fail-Closed 返回 403；可选启用内置 Dashboard 审计。</p>
+            <p><code>/api/policy</code> 与 <code>/api/policy/reload</code> 默认拒绝浏览器跨站请求，未配置 <code>server.policy_token</code> 或 <code>dashboard.auth</code> 时 Fail-Closed 返回 403；支持隐私策略面板与审计看板。</p>
           </div>
         </div>
       </div>
@@ -1257,6 +1257,7 @@
           "docker run --rm -p 127.0.0.1:3000:3000 \\",
           "  -v \"$(pwd)/config.yaml:/pasteguard/config.yaml:ro\" \\",
           "  -v \"$(pwd)/data:/pasteguard/data\" \\",
+          "  -e PASTEGUARD_HASH_SALT=\"replace-with-fixed-random-salt\" \\",
           "  -e PASTEGUARD_POLICY_FILE=/pasteguard/data/config.yaml.privacy-policy \\",
           "  -e PASTEGUARD_POLICY_TOKEN=\"replace-with-strong-random-token\" \\",
           "  pasteguard-zh:latest"

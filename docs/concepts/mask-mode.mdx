@@ -46,6 +46,12 @@ providers:
 masking:
   show_markers: false
   marker_text: "[protected]"
+  placeholder_mode: sequential       # or "stable_hash" (set PASTEGUARD_HASH_SALT)
+  placeholder_instruction: false     # set true to append placeholder-copying guidance
+  secrets_irreversible: true
+  non_restorable_types:
+    - COMMON_SECRET
+  mask_tool_descriptions: true
   allowlist:
     - pattern: "Company Name Inc."
     - pattern: 'TEST-\d+'
@@ -56,14 +62,33 @@ masking:
     - pattern: 'CUST-\d{6}'
       type: CUSTOMER_ID
       regex: true
+  # denylist_scan_roles: [user, tool, function, mcp, system]
 ```
 
 | Option | Default | Description |
 |--------|---------|-------------|
 | `show_markers` | `false` | Add visual markers around unmasked values |
 | `marker_text` | `[protected]` | Marker text if enabled |
-| `allowlist` | `[]` | Text patterns that are never masked; set `regex: true` for regex patterns |
-| `denylist` | `[]` | Text patterns masked with the configured `type`; set `regex: true` for regex patterns |
+| `placeholder_mode` | `sequential` | `sequential` (`[[PERSON_1]]`) or `stable_hash` (`[[PERSON_a91f2c]]`, keyed HMAC preserving Prompt Caching across turns). Set a fixed `PASTEGUARD_HASH_SALT` in production so placeholders remain restorable after restarts; PasteGuard warns at startup if unset. |
+| `placeholder_instruction` | `false` | When `true` and an upstream request contains reversible placeholders, appends a short system note instructing the model to preserve `[[TYPE_ID]]` verbatim. Never added for irreversible-only requests. |
+| `secrets_irreversible` | `true` | Replace detected secret types with irreversible `[REDACTED_<TYPE>]` placeholders and never store them in restore maps |
+| `non_restorable_types` | `["COMMON_SECRET"]` | Additional entity types kept irreversible as `[REDACTED_<TYPE>]`. Only secret entity types (`SecretEntityTypes` + `COMMON_SECRET`) are permitted; non-secret types are rejected at config validation. |
+| `mask_tool_descriptions` | `true` | Mask protocol-defined tool `description` and JSON Schema `description` fields (plus local `~/.hermes/profiles/<name>` paths) while keeping tool names, parameter keys, and `enum`/`const`/`default`/`examples` untouched |
+| `allowlist` | `[]` | Patterns exempted from masking (`regex: true` for anchored full-value regex; literal entries match exact value or bounded token inside the allowlist pattern, and override exact matching denylist entries) |
+| `denylist` | `[]` | Text or regex patterns always masked with the configured `type` |
+| `denylist_scan_roles` | Follows `pii_detection.scan_roles` | Optional independent role list for denylist matching (e.g. scan `system`/`developer` with fast denylist rules without running the semantic detector on those roles) |
+
+#### Placeholder Instruction (`placeholder_instruction`)
+
+When `masking.placeholder_instruction: true` and an upstream request contains at least one reversible placeholder, PasteGuard appends this note:
+
+> This conversation contains placeholders in the form [[TYPE_ID]] that stand for private data. When you refer to that data, copy the placeholder exactly as written, including both pairs of square brackets and the exact suffix. Use them in files, commands, and tool calls like the real values: the real value is filled in before anything is written or run. Never shorten, reformat, translate, replace with an index number, or invent placeholders.
+
+| API | Where the note goes |
+|-----|---------------------|
+| OpenAI Chat Completions (`/openai/v1/chat/completions`) | Appended to the leading `system`/`developer` message, or prepended as a `system` message |
+| OpenAI Responses (`/openai/v1/responses`) & Codex (`/codex/responses`) | Appended to `instructions` (or set when absent; non-string `instructions` left unchanged) |
+| Anthropic Messages (`/anthropic/v1/messages`) | Appended to `system` (preserves string or content-block array format) |
 
 ### Conversation Persistence
 

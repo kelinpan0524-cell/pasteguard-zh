@@ -111,7 +111,7 @@ PasteGuard-ZH 把「发云端保护」和「回包可读性」分得很清楚：
 - **稳定哈希代号（Prompt Caching 友好）与固定盐值**：开启 `masking.placeholder_mode: stable_hash` 后，同一敏感实体在多轮对话里映射为固定密钥哈希代号，避免云端前缀变化导致 Prompt Caching 失效。**生产部署务必配置固定环境变量 `PASTEGUARD_HASH_SALT`**（否则重启后随机盐会更换，历史会话占位符无法还原；未设置时启动日志会告警提醒）。配合可选的 `masking.placeholder_instruction: true`，会在含可逆占位符的出境请求里自动提醒模型原样抄写 `[[TYPE_ID]]`，减少模型改写或只写序号导致的还原失败。
 - **黑名单独立角色与流式长连接保护**：可选 `masking.denylist_scan_roles` 允许黑名单词表单独覆盖 `system` 等角色而无需对这些角色调用慢速识别模型；SSE 流式响应期间自动关闭 Bun 空闲超时（结束后恢复基础超时，上限 255s），兼容慢思考模型长停顿而不截断非流式请求。
 - **通用私有词表与回环自检工具**：[`tools/wordlist/`](tools/wordlist/README.md) 提供完全去公司化的 Excel/CSV/TSV 清洗导入、多词表 JSON → `config.yaml` 编译（含 `keep_regex` 强校验、短代码区分大小写与保 inode 原地刷新）及纯虚构数据回环自检脚本。
-- **协议级 Agent / MCP 工具说明脱敏**：默认 `mask_tool_descriptions: true`，仅遍历协议定义的工具 `description` 与 JSON Schema `description`（绝不触碰 `enum`、`const`、`default`、`examples`），走常规密钥 + PII/企业规则 + 词表管线并与主消息共用还原上下文；自动掩盖本机 `~/.hermes/profiles/<name>` 路径（无论是否带尾斜杠），仅豁免已注册的精确工具名；`mask` 与 `route` 双模式全覆盖，并同步对 OpenAI / Anthropic / Responses / Codex 历史工具参数重遮蔽。
+- **协议级 Agent / MCP 工具说明脱敏**：默认 `mask_tool_descriptions: true`，仅遍历协议定义的工具 `description` 与 JSON Schema `description`（绝不触碰 `enum`、`const`、`default`、`examples`），走常规密钥 + PII/企业规则 + 词表管线并与主消息共用还原上下文；自动掩盖本机 `~/.hermes/profiles/<name>` 路径（无论是否带尾斜杠），仅豁免已注册的精确工具名；`mask` 与 `route` 双模式全覆盖，同步对 OpenAI / Anthropic / Responses / Codex 历史工具参数重遮蔽，并剥离 Codex `x-codex-turn-metadata` 请求头与 `workspaces` 元数据。
 - **防降级策略热切换、配置热重载与内置看板**：支持 `GET/POST /api/policy`、鉴权热重载 `POST /api/policy/reload`（修改 `config.yaml` 与词表后免重启秒级生效）以及单次请求头 `X-PasteGuard-Strict-Prices: 1`；管理员开启严格模式后，客户端请求头或请求体**只能升级、绝不能降级**。
 
 ---
@@ -124,12 +124,12 @@ PasteGuard-ZH 把「发云端保护」和「回包可读性」分得很清楚：
 
 ### 方式 A：Docker 一体化镜像（推荐）
 
-镜像内置 Bun 隐私网关（容器内默认 `:3000`）+ Python AstrLink ONNX 检测器（`:5002`）+ 离线验证过的 35MB 模型权重。注意：`config.zh-enterprise.example.yaml` 默认面向本机原生运行（`127.0.0.1:3100`），放入容器时需将容器内监听改为 `0.0.0.0:3000`（与 Dockerfile `EXPOSE 3000` / `HEALTHCHECK` 对齐），同时在宿主机仅发布到 `127.0.0.1:3000`：
+镜像内置 Bun 隐私网关（容器内默认 `:3000`）+ Python AstrLink ONNX 检测器（`:5002`）+ 离线验证过的 35MB 模型权重。注意：`config.zh-enterprise.example.yaml` 默认面向本机原生运行（回环 `:3100`，见模板内 `server` 段），放入容器时需将容器内监听改为 `0.0.0.0` 和 `3000`（与 Dockerfile `EXPOSE 3000` / `HEALTHCHECK` 对齐），同时在宿主机仅发布到 `127.0.0.1:3000`：
 
 ```bash
 # 1. 复制中文企业模板并适配容器内监听地址（真实配置放仓库外私密目录；密钥通过 -e 环境变量传入）
 cp config.zh-enterprise.example.yaml config.yaml
-sed -e 's/^  host: 127\.0\.0\.1/  host: 0.0.0.0/' -e 's/^  port: 3100/  port: 3000/' config.yaml > config.docker.yaml \
+sed -e 's/^  host: 127\.0\.0\.1/  host: 0.0.0.0/' -e '/^server:/,/^$/ s/3100/3000/' config.yaml > config.docker.yaml \
   && mv config.docker.yaml config.yaml
 mkdir -p data
 # 注意：容器以非 root 用户 UID 65532 运行（docker/Dockerfile）。
@@ -141,6 +141,7 @@ docker build -f docker/Dockerfile -t pasteguard-zh:latest .
 docker run --rm -p 127.0.0.1:3000:3000 \
   -v "$(pwd)/config.yaml:/pasteguard/config.yaml:ro" \
   -v "$(pwd)/data:/pasteguard/data" \
+  -e PASTEGUARD_HASH_SALT="replace-with-fixed-random-salt" \
   -e PASTEGUARD_POLICY_FILE=/pasteguard/data/config.yaml.privacy-policy \
   -e PASTEGUARD_POLICY_TOKEN="replace-with-strong-random-token" \
   pasteguard-zh:latest
@@ -148,7 +149,7 @@ docker run --rm -p 127.0.0.1:3000:3000 \
 
 ### 方式 B：本机原生运行（无需 Docker，零 PyTorch）
 
-本机原生运行直接使用 `config.zh-enterprise.example.yaml` 默认的 **`127.0.0.1:3100`**（无需改动监听地址）：
+本机原生运行直接使用 `config.zh-enterprise.example.yaml` 默认的本机回环 **`:3100`**（无需改动监听地址；如改用 `config.example.yaml` 则默认监听 `:3000`）：
 
 ```bash
 # 1. 启动 35MB ONNX 检测器（Python 3.11–3.14 + uv）
@@ -156,7 +157,7 @@ cd detector
 uv sync --locked
 .venv/bin/uvicorn detector.app:app --host 127.0.0.1 --port 5002
 
-# 2. 另开终端启动 Bun 隐私代理（监听 http://127.0.0.1:3100）
+# 2. 另开终端启动 Bun 隐私代理（监听地址由 config.yaml 中 server 段决定，中文模板默认 :3100）
 bun install --frozen-lockfile
 cp config.zh-enterprise.example.yaml config.yaml && chmod 600 config.yaml
 bun run src/index.ts
@@ -200,9 +201,9 @@ client = OpenAI(base_url="http://127.0.0.1:3000/openai/v1")
 以下仅适用于读取这些变量的 Codex 与 OpenAI 兼容客户端，且 `/openai/v1` 的上游必须已指向 DeepSeek。**不要把下例用于 DSH 的 Messages 通道，也不要全局导出。** 保留现有 `NO_PROXY` 条目。
 
 ```bash
-# 本机原生运行示例（:3100；若走 Docker 则改为 :3000）
-HERMES_CODEX_BASE_URL=http://127.0.0.1:3100/codex
-DEEPSEEK_BASE_URL=http://127.0.0.1:3100/openai/v1
+# 默认示例（:3000；若按方式 B 使用 config.zh-enterprise.example.yaml 本机运行，改为 :3100）
+HERMES_CODEX_BASE_URL=http://127.0.0.1:3000/codex
+DEEPSEEK_BASE_URL=http://127.0.0.1:3000/openai/v1
 NO_PROXY=localhost,127.0.0.1
 ```
 

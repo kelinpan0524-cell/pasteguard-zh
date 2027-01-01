@@ -3,23 +3,37 @@ title: Semantic Backends
 description: Select and verify the semantic detector backend
 ---
 
-PasteGuard's detector combines two independent layers:
+PasteGuard-ZH's detector combines two independent layers:
 
-- The **deterministic layer** validates structured values such as email addresses,
-  phone numbers, credit cards, IBANs, IP addresses, VAT numbers, and Chinese
-  Resident ID numbers.
-- The **semantic backend** detects names, locations, and street addresses.
+- The **deterministic & Chinese enterprise layer** validates structured values
+  (emails, phone numbers, credit cards, IBANs, IP addresses, EU VAT numbers,
+  Chinese Resident IDs, GB 32100 USCC tax codes) and applies Chinese 3-tier
+  business rules (`detector/detector/cn_enterprise.py`: bank accounts, BOM/floor
+  costs, salaries, company names, store names, landlines, addresses, table
+  columns, and optional strict prices/margins).
+- The **semantic backend** detects names, locations, addresses, and unanchored
+  secrets (`COMMON_SECRET` under AstrLink).
 
-Changing the backend does not affect deterministic detection.
+Changing the backend does not affect deterministic or Chinese business rules.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `DETECTOR_BACKEND` | `gliner` | Semantic backend to load |
-| `DETECTOR_MODEL` | Backend default | Model identifier or local model directory |
+| `DETECTOR_BACKEND` | `astrlink` | Semantic backend to load: `astrlink` (default), `gliner` (optional), or `none` |
+| `DETECTOR_MODEL` | Backend default | Model identifier or local model directory (`QuantumNous/astrlink-guard` for `astrlink`; `urchade/gliner_multi_pii-v1` for `gliner`) |
+| `ASTRLINK_CACHE_DIR` | `/opt/models` (Docker) | Local cache directory for SHA-256 verified AstrLink Guard ONNX files |
 
-GLiNER is currently the only supported backend. Unknown backends and invalid
-models fail during startup. See [GLiNER](/configuration/gliner) for model and
-tuning options.
+Supported backends:
+
+- **`astrlink` (default)** — 35MB `QuantumNous/astrlink-guard` int8 ONNX
+  (Apache-2.0, zero PyTorch, ~6–15ms CPU), with unconditional SHA-256
+  verification across all 4 model files and a 508-token overlapping sliding window.
+- **`gliner` (optional)** — Multilingual GLiNER backend; requires installing the
+  optional `gliner` extra (`uv sync --locked --extra gliner`). See
+  [GLiNER](/configuration/gliner).
+- **`none`** — Deterministic and Chinese enterprise rules only (no semantic NER
+  model loaded).
+
+Unknown backends and invalid models fail during startup.
 
 ## Verify the Backend
 
@@ -32,12 +46,12 @@ curl http://localhost:5002/health
 ```json
 {
   "status": "ok",
-  "backend": "gliner",
-  "model": "urchade/gliner_multi_pii-v1"
+  "backend": "astrlink",
+  "model": "QuantumNous/astrlink-guard"
 }
 ```
 
-For local checkpoints, `model` is the resolved path.
+For local checkpoints (including `/opt/models` in Docker), `model` is the resolved path.
 
 <Note>
 The proxy health endpoint on port `3000` reports detector availability. Backend

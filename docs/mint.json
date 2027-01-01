@@ -28,7 +28,7 @@
   "topbarLinks": [
     {
       "name": "GitHub",
-      "url": "https://github.com/sgasser/pasteguard"
+      "url": "https://github.com/kelinpan0524-cell/pasteguard-zh"
     }
   ],
   "navigation": [
@@ -81,6 +81,6 @@
     }
   ],
   "footerSocials": {
-    "github": "https://github.com/sgasser/pasteguard"
+    "github": "https://github.com/kelinpan0524-cell/pasteguard-zh"
   }
 }

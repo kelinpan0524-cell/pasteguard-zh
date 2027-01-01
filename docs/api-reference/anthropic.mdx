@@ -145,6 +145,6 @@ PasteGuard adds headers to indicate PII and secrets handling:
 PasteGuard scans configured text roles in Anthropic requests. By default it scans:
 
 - **User messages** — String content or text blocks
-- **Tool results** — Text content in tool responses
+- **Tool results & calls** — Text content in tool results and arguments of earlier `tool_use` calls
 
 Assistant messages and system prompts are available as scan roles, but are skipped by default. Add them to `pii_detection.scan_roles` or `secrets_detection.scan_roles` if you want PasteGuard to inspect them.
