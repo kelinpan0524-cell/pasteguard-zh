@@ -462,17 +462,58 @@ function containsBoundedLiteral(haystack: string, needle: string): boolean {
   return false;
 }
 
+// Benign pure-lowercase code identifiers and relative source paths that NER models
+// occasionally misclassify as COMMON_SECRET near words like `secret` or `token`
+// (e.g. `config.secrets_detection.scan_roles`, `kanban_task_status_transition`,
+// `src/pii/filters.ts`). Anything containing uppercase letters, known secret prefixes,
+// overly long unbroken identifier segments, or high-digit token runs is NEVER exempted.
+const BENIGN_COMMON_SECRET_DOTTED_RE = /^[a-z][a-z_]{0,31}(?:\.[a-z][a-z_]{0,31})+$/;
+const BENIGN_COMMON_SECRET_SNAKE_RE = /^[a-z]{1,16}(?:_[a-z]{1,16}){2,}$/;
+const BENIGN_COMMON_SECRET_SOURCE_PATH_RE =
+  /^(?:[a-z][a-z0-9._-]{0,31}\/){1,8}[a-z][a-z0-9._-]{0,48}\.(?:ts|tsx|js|jsx|mjs|cjs|py|go|rs|java|kt|swift|rb|php|sh|bash|zsh|md|mdx|json|ya?ml|toml|sql|css|scss|html|xml|vue|svelte|c|cc|cpp|h|hpp)$/;
+const KNOWN_SECRET_PREFIX_RE =
+  /^(?:sk|pk|rk|gh[pousr]|github_pat|glpat|whsec|xox[baprs]|npm|pypi|hf)[-_]/i;
+const LONG_UNBROKEN_ALPHA_RUN_RE = /[a-z]{25,}/;
+const HIGH_DIGIT_TOKEN_RUN_RE = /(?=(?:[a-z]*\d){4})[a-z0-9]{12,}/;
+
+export function isBenignCommonSecretCodeIdentifier(detectedText: string): boolean {
+  if (KNOWN_SECRET_PREFIX_RE.test(detectedText)) return false;
+  if (BENIGN_COMMON_SECRET_DOTTED_RE.test(detectedText)) {
+    const segments = detectedText.split(".");
+    return !segments.some(
+      (segment) => KNOWN_SECRET_PREFIX_RE.test(segment) || LONG_UNBROKEN_ALPHA_RUN_RE.test(segment),
+    );
+  }
+  if (BENIGN_COMMON_SECRET_SNAKE_RE.test(detectedText)) return true;
+  if (
+    !detectedText.includes("..") &&
+    !detectedText.includes("//") &&
+    BENIGN_COMMON_SECRET_SOURCE_PATH_RE.test(detectedText)
+  ) {
+    const segments = detectedText.split("/");
+    return !segments.some(
+      (segment) => KNOWN_SECRET_PREFIX_RE.test(segment) || HIGH_DIGIT_TOKEN_RUN_RE.test(segment),
+    );
+  }
+  return false;
+}
+
 export function filterAllowlistedEntities(
   text: string,
   entities: PIIEntity[],
   allowlist: AllowlistPattern[],
 ): PIIEntity[] {
-  if (allowlist.length === 0) return entities;
-
   return entities.filter((entity) => {
     if (isStrictCommercialEntity(entity)) return true;
     if (!hasAsciiTokenBoundaries(text, entity.start, entity.end)) return true;
     const detectedText = text.slice(entity.start, entity.end);
+    if (
+      entity.entity_type === "COMMON_SECRET" &&
+      isBenignCommonSecretCodeIdentifier(detectedText)
+    ) {
+      return false;
+    }
+    if (allowlist.length === 0) return true;
     return !allowlist.some(({ pattern, regex }) => {
       if (regex) {
         return getCompiledAnchoredAllowlistRegex(pattern).test(detectedText);

@@ -85,6 +85,48 @@ describe("Anthropic Text Extractor", () => {
       });
     });
 
+    test("keeps placeholders intact when known values match placeholder names or touch brackets (#278 + PR #17)", () => {
+      const request = createRequest([
+        {
+          role: "assistant",
+          content: [
+            {
+              type: "tool_use",
+              id: "tool_brackets",
+              name: "run",
+              input: {
+                named: "LOCATION: [[LOCATION_1]] and [[LOCATION_a1b2c3]]",
+                adjacent: "[[TEAM_1]]]Mira Reed",
+                sharedBracket: "[[TEAM_1]]Mira Reed",
+              },
+            },
+          ],
+        },
+      ]);
+      const context: PlaceholderContext = {
+        mapping: {
+          "[[LOCATION_1]]": "Goethestraße 7a",
+          "[[LOCATION_2]]": "LOCATION",
+          "[[TEAM_1]]": "[[team=atlas]]",
+          "[[OWNER_1]]": "]Mira Reed",
+        },
+        reverseMapping: {},
+        counters: { LOCATION: 2, TEAM: 1, OWNER: 1 },
+      };
+
+      const result = remaskAnthropicToolUseHistory(request, context);
+      const content = result.messages[0].content;
+      if (!Array.isArray(content) || content[0].type !== "tool_use") {
+        throw new Error("expected tool_use block");
+      }
+      expect(content[0].input).toEqual({
+        named: "[[LOCATION_2]]: [[LOCATION_1]] and [[LOCATION_a1b2c3]]",
+        adjacent: "[[TEAM_1]][[OWNER_1]]",
+        // PR #17 placeholder-integrity contract: never corrupt [[TEAM_1]]'s closing bracket
+        sharedBracket: "[[TEAM_1]]Mira Reed",
+      });
+    });
+
     test("preserves existing placeholders and performs single-pass remasking without nesting", () => {
       const context: PlaceholderContext = {
         mapping: {
@@ -1188,6 +1230,92 @@ describe("Anthropic Text Extractor", () => {
         smallCount: 12345678,
         tags: ["urgent", "[[EMAIL_ADDRESS_2]]"],
         retries: 2,
+      });
+    });
+
+    test("numeric tool_use boundary: 8 digits unscanned, 9 digits & negatives scanned, floats skipped (#276)", () => {
+      const request = createRequest([
+        {
+          role: "assistant",
+          content: [
+            {
+              type: "tool_use",
+              id: "toolu_2",
+              name: "pay",
+              input: {
+                eight: 12345678,
+                nine: 123456789,
+                neg: -123456789,
+                float: 123456789.5,
+                nested: { list: [4111111111111111] },
+                count: 3,
+              },
+            },
+          ],
+        },
+      ]);
+      const spans = anthropicExtractor.extractTexts(request);
+      expect(spans.map((span) => span.text)).toEqual([
+        "123456789",
+        "-123456789",
+        "4111111111111111",
+      ]);
+
+      const unchanged = anthropicExtractor.applyMasked(
+        request,
+        spans.map((span) => ({ ...span, maskedText: span.text })),
+      );
+      const content = unchanged.messages[0].content;
+      if (!Array.isArray(content) || content[0].type !== "tool_use") {
+        throw new Error("expected tool_use block");
+      }
+      expect(content[0].input).toEqual({
+        eight: 12345678,
+        nine: 123456789,
+        neg: -123456789,
+        float: 123456789.5,
+        nested: { list: [4111111111111111] },
+        count: 3,
+      });
+    });
+
+    test("mixed string and numeric leaves keep order including duplicate numbers (#276)", () => {
+      const request = createRequest([
+        {
+          role: "assistant",
+          content: [
+            {
+              type: "tool_use",
+              id: "toolu_3",
+              name: "pay",
+              input: {
+                email: "first@example.com",
+                card: 4111111111111111,
+                nested: ["second@example.com", 4111111111111111, 12345678],
+              },
+            },
+          ],
+        },
+      ]);
+      const spans = anthropicExtractor.extractTexts(request);
+      expect(spans.map((span) => span.text)).toEqual([
+        "first@example.com",
+        "4111111111111111",
+        "second@example.com",
+        "4111111111111111",
+      ]);
+      const result = anthropicExtractor.applyMasked(
+        request,
+        spans.map((span, index) => ({ ...span, maskedText: `[[MASK_${index + 1}]]` })),
+      );
+      const content = result.messages[0].content;
+      if (!Array.isArray(content) || content[0].type !== "tool_use") {
+        throw new Error("expected tool_use block");
+      }
+      expect(content[0].input).toEqual({
+        email: "[[MASK_1]]",
+        card: "[[MASK_2]]",
+        nested: ["[[MASK_3]]", "[[MASK_4]]", 12345678],
       });
     });
   });

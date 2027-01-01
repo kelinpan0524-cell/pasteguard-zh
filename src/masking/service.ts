@@ -17,6 +17,7 @@ import {
   replaceWithPlaceholders,
   restorePlaceholders,
 } from "../masking/context";
+import { maskSerializedJson } from "./extractors/openai";
 import type { MaskedSpan, TextSpan } from "./types";
 
 export type { PlaceholderContext } from "../masking/context";
@@ -67,6 +68,16 @@ export function maskSpans<T extends Span>(
     ? { ...options, usedPlaceholders }
     : { usedPlaceholders };
   const maskedSpans: MaskedSpan[] = [];
+  const maskText = (text: string, items: T[], restoreOnly = false) =>
+    replaceWithPlaceholders(
+      text,
+      items,
+      ctx,
+      getType,
+      generatePlaceholder,
+      resolveConflicts,
+      restoreOnly ? { ...replaceOptions, restoreOnly: true } : replaceOptions,
+    );
 
   for (let i = 0; i < spans.length; i++) {
     const span = spans[i];
@@ -84,19 +95,17 @@ export function maskSpans<T extends Span>(
       continue;
     }
 
-    const maskedText = replaceWithPlaceholders(
-      span.text,
-      items,
-      ctx,
-      getType,
-      generatePlaceholder,
-      resolveConflicts,
-      replaceOptions,
-    );
+    const maskedJson = span.isSerializedJson
+      ? maskSerializedJson(span.text, resolveConflicts(items), (text, item, isPart) =>
+          maskText(text, [{ ...item, start: 0, end: text.length }], isPart),
+        )
+      : undefined;
+    // Also runs for JSON, so that the search for known values finds its text where another text quotes it.
+    const maskedRaw = maskText(span.text, items);
 
     maskedSpans.push({
       path: span.path,
-      maskedText,
+      maskedText: maskedJson ?? maskedRaw,
       messageIndex: span.messageIndex,
       partIndex: span.partIndex,
       nestedPartIndex: span.nestedPartIndex,

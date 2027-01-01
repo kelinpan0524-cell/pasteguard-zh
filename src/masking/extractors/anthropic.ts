@@ -164,9 +164,7 @@ function extractBlockText(block: ContentBlock): string {
  * and unchanged scanned numbers keep their numeric type on writeback.
  */
 function isScannableToolNumber(value: unknown): value is number {
-  return (
-    typeof value === "number" && Number.isSafeInteger(value) && String(Math.abs(value)).length >= 9
-  );
+  return typeof value === "number" && /^-?\d{9,}$/.test(String(value));
 }
 
 /**

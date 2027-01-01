@@ -40,8 +40,11 @@ const originalFetch = globalThis.fetch;
 const config = getConfig();
 const originalMode = config.mode;
 const originalSecretsAction = config.secrets_detection.action;
+const originalSecretsIrreversible = config.masking.secrets_irreversible;
+const originalPlaceholderMode = config.masking.placeholder_mode;
 const originalShowMarkers = config.masking.show_markers;
 const originalMarkerText = config.masking.marker_text;
+const originalRequestTimeout = config.server.request_timeout;
 
 interface CapturedRequest {
   url: string;
@@ -54,8 +57,11 @@ afterEach(() => {
   globalThis.fetch = originalFetch;
   config.mode = originalMode;
   config.secrets_detection.action = originalSecretsAction;
+  config.masking.secrets_irreversible = originalSecretsIrreversible;
+  config.masking.placeholder_mode = originalPlaceholderMode;
   config.masking.show_markers = originalShowMarkers;
   config.masking.marker_text = originalMarkerText;
+  config.server.request_timeout = originalRequestTimeout;
   mockAnalyzeRequest.mockResolvedValue({
     hasPII: false,
     spanEntities: [],
@@ -813,5 +819,374 @@ describe("Codex proxy", () => {
     expect(seenHeaders?.get("x-codex-turn-metadata")).toBeNull();
     const forwardedMeta = seenBody?.client_metadata as Record<string, string>;
     expect(JSON.parse(forwardedMeta["x-codex-turn-metadata"])).toEqual({ turn_id: "t1" });
+  });
+
+  test.each([
+    {
+      name: "keeps the line break when the detector takes its n for a part of the address",
+      args: { text: "to\nbob@example.com" },
+      entity: "EMAIL_ADDRESS",
+      found: "nbob@example.com",
+      masked: '{"text":"to\\n[[EMAIL_ADDRESS_1]]"}',
+    },
+    {
+      name: "masks a letter whose escape the detector finds only in part",
+      args: '{"to":"\\u003c\\u00e9lodie@example.com\\u003e"}',
+      entity: "EMAIL_ADDRESS",
+      found: "u00e9lodie@example.com",
+      masked: '{"to":"\\u003c[[EMAIL_ADDRESS_1]]\\u003e"}',
+    },
+    {
+      name: "keeps the closing quote after an .env line (irreversible secrets default)",
+      args: { cmd: "cat > .env <<EOF\nDB_PASSWORD=hunter22secret" },
+      masked: '{"cmd":"cat > .env <<EOF\\n[REDACTED_ENV_PASSWORD]"}',
+      restored: { cmd: "cat > .env <<EOF\n[REDACTED_ENV_PASSWORD]" },
+    },
+    {
+      name: "keeps the closing quote after an .env line (reversible secrets)",
+      args: { cmd: "cat > .env <<EOF\nDB_PASSWORD=hunter22secret" },
+      secretsIrreversible: false,
+      masked: '{"cmd":"cat > .env <<EOF\\n[[ENV_PASSWORD_1]]"}',
+    },
+    {
+      name: "masks a password in arguments with millions of escapes",
+      args: { cmd: `echo DB_PASSWORD=hunter22secret ${"\n".repeat(1_500_000)}` },
+      masked: `{"cmd":"echo [REDACTED_ENV_PASSWORD] ${"\\n".repeat(1_500_000)}"}`,
+      restored: { cmd: `echo [REDACTED_ENV_PASSWORD] ${"\n".repeat(1_500_000)}` },
+    },
+    {
+      name: "quotes the placeholder of a number",
+      args: { card: 4111111111111111, count: 3 },
+      entity: "CREDIT_CARD",
+      found: "4111111111111111",
+      masked: '{"card":"[[CREDIT_CARD_1]]","count":3}',
+      restored: { card: "4111111111111111", count: 3 },
+    },
+    {
+      name: "masks each key and value of a multi-token secret irreversibly without remasking ordinary keys",
+      args: '{"db":"postgres://localhost/app","constructor":false,"user":"bob@example.com"}',
+      command: "add user",
+      masked:
+        '{"db":"[REDACTED_CONNECTION_STRING]","[REDACTED_CONNECTION_STRING]":false,"[REDACTED_CONNECTION_STRING]":"[REDACTED_CONNECTION_STRING]"}',
+      maskedCommand: "add user",
+      restored: {
+        db: "[REDACTED_CONNECTION_STRING]",
+        "[REDACTED_CONNECTION_STRING]": "[REDACTED_CONNECTION_STRING]",
+      },
+    },
+    {
+      name: "masks each key and value of a multi-token secret reversibly without remasking ordinary keys",
+      args: '{"db":"postgres://localhost/app","constructor":false,"user":"bob@example.com"}',
+      command: "add user",
+      secretsIrreversible: false,
+      masked:
+        '{"db":"[[CONNECTION_STRING_1]]","[[CONNECTION_STRING_2]]":false,"[[CONNECTION_STRING_3]]":"[[CONNECTION_STRING_4]]"}',
+      maskedCommand: "add user",
+    },
+    {
+      name: "masks a two-line address from the arguments in another tool call",
+      args: { to: "Goethestraße 7a\n80336 München" },
+      command: "echo 'Goethestraße 7a\n80336 München'",
+      entity: "LOCATION",
+      found: "Goethestraße 7a\\n80336 München",
+      masked: '{"to":"[[LOCATION_1]]"}',
+      maskedCommand: "echo '[[LOCATION_1]]'",
+    },
+    {
+      name: "masks a two-line address where another tool call quotes the arguments",
+      args: { to: "Goethestraße 7a\n80336 München" },
+      command: 'send({"to":"Goethestraße 7a\\n80336 München"})',
+      entity: "LOCATION",
+      found: "Goethestraße 7a\\n80336 München",
+      masked: '{"to":"[[LOCATION_1]]"}',
+      maskedCommand: 'send({"to":"[[LOCATION_2]]"})',
+    },
+  ])(
+    "serialized JSON arguments (#279): $name",
+    async ({
+      args,
+      command = "ls",
+      entity,
+      found,
+      masked,
+      maskedCommand,
+      restored,
+      secretsIrreversible = true,
+    }) => {
+      config.masking.secrets_irreversible = secretsIrreversible;
+      const text = typeof args === "string" ? args : JSON.stringify(args);
+      const start = text.indexOf(found ?? "");
+      const hits = found
+        ? [{ entity_type: String(entity), start, end: start + found.length, score: 0.9 }]
+        : [];
+      mockAnalyzeRequest.mockResolvedValueOnce({
+        hasPII: hits.length > 0,
+        spanEntities: [hits, []],
+        allEntities: hits,
+        scanTimeMs: 1,
+      });
+      let upstreamBody: { input: Array<Record<string, unknown>> } | undefined;
+      globalThis.fetch = (async (_target: string | URL | Request, init?: RequestInit) => {
+        upstreamBody = JSON.parse(String(init?.body));
+        return Response.json({ id: "resp_1", output: upstreamBody?.input });
+      }) as typeof fetch;
+
+      const response = await app.request("/codex/responses", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model: "gpt-5.5",
+          input: [
+            { type: "function_call", call_id: "c1", name: "run", arguments: text },
+            { type: "custom_tool_call", call_id: "c2", name: "exec", input: command },
+          ],
+        }),
+      });
+
+      expect(response.status).toBe(200);
+      expect(upstreamBody?.input[0].arguments).toBe(masked);
+      expect(upstreamBody?.input[1].input).toBe(maskedCommand ?? command);
+      const { output } = (await response.json()) as { output: Array<Record<string, string>> };
+      expect(JSON.parse(output[0].arguments)).toEqual(restored ?? JSON.parse(text));
+      expect(output[1].input).toBe(command);
+    },
+  );
+
+  test("serialized JSON arguments (#279) preserve stable_hash placeholders and local_shell_call dotted env keys (#276)", async () => {
+    config.masking.placeholder_mode = "stable_hash";
+    const email = "bob@example.com";
+    const argsText = JSON.stringify({ text: `to\n${email}` });
+    const found = `n${email}`;
+    const start = argsText.indexOf(found);
+    mockAnalyzeRequest.mockResolvedValueOnce({
+      hasPII: true,
+      spanEntities: [
+        [{ entity_type: "EMAIL_ADDRESS", start, end: start + found.length, score: 0.9 }],
+        [{ entity_type: "EMAIL_ADDRESS", start: 0, end: email.length, score: 0.9 }],
+      ],
+      allEntities: [
+        { entity_type: "EMAIL_ADDRESS", start, end: start + found.length, score: 0.9 },
+        { entity_type: "EMAIL_ADDRESS", start: 0, end: email.length, score: 0.9 },
+      ],
+      scanTimeMs: 1,
+    });
+
+    let upstreamBody:
+      | {
+          input: Array<{
+            arguments?: string;
+            action?: { env?: Record<string, string> };
+          }>;
+        }
+      | undefined;
+    globalThis.fetch = (async (_target: string | URL | Request, init?: RequestInit) => {
+      upstreamBody = JSON.parse(String(init?.body));
+      return Response.json({ id: "resp_hash", output: upstreamBody?.input });
+    }) as unknown as typeof fetch;
+
+    const response = await app.request("/codex/responses", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: "gpt-5.5",
+        input: [
+          { type: "function_call", call_id: "c1", name: "run", arguments: argsText },
+          {
+            type: "local_shell_call",
+            action: {
+              type: "exec",
+              env: { "service.owner[0]": email },
+            },
+          },
+        ],
+      }),
+    });
+
+    expect(response.status).toBe(200);
+    const parsedArgs = JSON.parse(upstreamBody?.input[0].arguments ?? "{}") as { text: string };
+    expect(parsedArgs.text).toMatch(/^to\n\[\[EMAIL_ADDRESS_[0-9a-f]{6}\]\]$/);
+    const hashToken = parsedArgs.text.slice(3);
+    expect(upstreamBody?.input[1].action?.env).toEqual({ "service.owner[0]": hashToken });
+    const body = (await response.json()) as {
+      output: Array<{ arguments?: string; action?: { env?: Record<string, string> } }>;
+    };
+    expect(JSON.parse(body.output[0].arguments ?? "{}")).toEqual({ text: `to\n${email}` });
+    expect(body.output[1].action?.env).toEqual({ "service.owner[0]": email });
+  });
+
+  test("passthrough retries transient transport errors and strips compression/framing headers", async () => {
+    let attempts = 0;
+    globalThis.fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+      attempts++;
+      if (attempts === 1) {
+        const err = new Error("socket connection was closed unexpectedly");
+        (err as Error & { code?: string }).code = "ECONNRESET";
+        throw err;
+      }
+      expect(init?.method).toBe("GET");
+      expect(init?.body).toBeUndefined();
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: {
+          "content-type": "application/json",
+          "content-encoding": "gzip",
+          "content-length": "999",
+          "transfer-encoding": "chunked",
+          "x-request-id": "req_retry_ok",
+        },
+      });
+    }) as unknown as typeof fetch;
+
+    const res = await app.request("/codex/models?client_version=0.13.1", {
+      method: "GET",
+      headers: { Authorization: "Bearer chatgpt-token" },
+    });
+
+    expect(attempts).toBe(2);
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-encoding")).toBeNull();
+    expect(res.headers.get("content-length")).toBeNull();
+    expect(res.headers.get("transfer-encoding")).toBeNull();
+    expect(res.headers.get("x-request-id")).toBe("req_retry_ok");
+    expect(await res.json()).toEqual({ ok: true });
+  });
+
+  test("passthrough does not retry non-idempotent POST requests on transient transport errors", async () => {
+    let attempts = 0;
+    globalThis.fetch = (async () => {
+      attempts++;
+      const err = new Error("socket connection was closed unexpectedly");
+      (err as Error & { code?: string }).code = "ECONNRESET";
+      throw err;
+    }) as unknown as typeof fetch;
+
+    const res = await app.request("/codex/files", {
+      method: "POST",
+      headers: { "Content-Type": "application/octet-stream" },
+      body: new TextEncoder().encode("synthetic upload payload"),
+    });
+
+    expect(attempts).toBe(1);
+    expect(res.status).toBe(502);
+    expect(await res.json()).toMatchObject({
+      error: { type: "server_error", code: "upstream_error" },
+    });
+  });
+
+  test.each([
+    { method: "HEAD", status: 200 },
+    { method: "DELETE", status: 204 },
+    { method: "POST", status: 205 },
+    { method: "GET", status: 304 },
+  ])(
+    "passthrough handles null-body response ($method -> $status) without throwing",
+    async ({ method, status }) => {
+      const seen: {
+        method: string;
+        body: BodyInit | null | undefined;
+        contentLength: string | null;
+      } = {
+        method: "",
+        body: undefined,
+        contentLength: null,
+      };
+      globalThis.fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+        seen.method = init?.method ?? "";
+        seen.body = init?.body;
+        seen.contentLength = new Headers(init?.headers).get("content-length");
+        // Simulate upstream Response carrying a stream body even on null-body statuses or HEAD.
+        const stream = new ReadableStream({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode("ignored"));
+            controller.close();
+          },
+        });
+        return {
+          status,
+          statusText: "",
+          headers: new Headers({
+            "content-encoding": "gzip",
+            "content-length": "7",
+            "transfer-encoding": "chunked",
+            etag: '"v1"',
+          }),
+          body: stream,
+        } as unknown as Response;
+      }) as unknown as typeof fetch;
+
+      const res = await app.request("/codex/items/1", { method });
+
+      expect(res.status).toBe(status);
+      expect(seen.method).toBe(method);
+      if (method === "GET" || method === "HEAD" || method === "DELETE") {
+        expect(seen.body).toBeUndefined();
+        expect(seen.contentLength).toBeNull();
+      } else {
+        expect(seen.contentLength).toBe("0");
+      }
+      expect(res.headers.get("etag")).toBe('"v1"');
+      expect(res.headers.get("content-encoding")).toBeNull();
+      expect(res.headers.get("content-length")).toBeNull();
+      expect(res.headers.get("transfer-encoding")).toBeNull();
+      expect(await res.text()).toBe("");
+    },
+  );
+
+  test("passthrough forwards non-2xx upstream responses verbatim", async () => {
+    globalThis.fetch = (async () =>
+      new Response(JSON.stringify({ error: { message: "rate limited" } }), {
+        status: 429,
+        headers: {
+          "content-type": "application/json",
+          "retry-after": "3",
+          "content-encoding": "br",
+        },
+      })) as unknown as typeof fetch;
+
+    const res = await app.request("/codex/models", { method: "GET" });
+
+    expect(res.status).toBe(429);
+    expect(res.headers.get("retry-after")).toBe("3");
+    expect(res.headers.get("content-encoding")).toBeNull();
+    expect(await res.json()).toEqual({ error: { message: "rate limited" } });
+  });
+
+  test("passthrough returns 502 on transport failure and 504 on upstream timeout", async () => {
+    globalThis.fetch = (async () => {
+      throw new Error("dns lookup failed");
+    }) as unknown as typeof fetch;
+
+    const res502 = await app.request("/codex/models", { method: "GET" });
+    expect(res502.status).toBe(502);
+    expect(await res502.json()).toMatchObject({
+      error: { type: "server_error", code: "upstream_error" },
+    });
+
+    globalThis.fetch = (async () => {
+      const err = new Error("timed out");
+      err.name = "TimeoutError";
+      throw err;
+    }) as unknown as typeof fetch;
+
+    const res504 = await app.request("/codex/models", { method: "GET" });
+    expect(res504.status).toBe(504);
+    expect(await res504.json()).toMatchObject({
+      error: { type: "server_error", code: "upstream_timeout" },
+    });
+  });
+
+  test("passthrough does not mislabel a client abort as 504", async () => {
+    const controller = new AbortController();
+    globalThis.fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+      controller.abort(new DOMException("Client disconnected", "AbortError"));
+      throw init?.signal?.reason ?? new DOMException("Aborted", "AbortError");
+    }) as unknown as typeof fetch;
+
+    const res = await app.request("/codex/models", {
+      method: "GET",
+      signal: controller.signal,
+    });
+    expect(res.status).not.toBe(504);
+    expect(res.status).not.toBe(502);
   });
 });

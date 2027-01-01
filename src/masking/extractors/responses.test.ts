@@ -302,4 +302,321 @@ describe("Responses Text Extractor", () => {
       (numericMeta.client_metadata as Record<string, unknown>)["x-codex-turn-metadata"],
     ).toBeUndefined();
   });
+
+  test("applyMasked writes back to a key containing dots and brackets (#276)", () => {
+    const request: ResponsesRequest = {
+      model: "gpt-5.5",
+      input: [
+        {
+          "service.token": { text: "sk-live-123" },
+          "a[0]": { text: "heidi@example.com" },
+        },
+      ],
+    };
+    const spans = responsesExtractor
+      .extractTexts(request)
+      .map((span) => ({ ...span, maskedText: "[masked]" }));
+    expect(spans.map((span) => span.path)).toEqual([
+      "input[0].service\\.token.text",
+      "input[0].a\\[0\\].text",
+    ]);
+    const masked = responsesExtractor.applyMasked(request, spans);
+    expect(JSON.stringify(masked)).not.toContain("sk-live-123");
+    expect(JSON.stringify(masked)).not.toContain("heidi@example.com");
+    expect(masked.input).toEqual([
+      { "service.token": { text: "[masked]" }, "a[0]": { text: "[masked]" } },
+    ]);
+  });
+
+  test("extracts shell env values and web search url/pattern (#276)", () => {
+    const envApiKeyValue = ["sk-live", "123"].join("-");
+    const request: ResponsesRequest = {
+      model: "gpt-5.5",
+      input: [
+        {
+          type: "local_shell_call",
+          action: {
+            type: "exec",
+            command: ["deploy"],
+            env: { API_KEY: envApiKeyValue, OWNER: "heidi@example.com" },
+          },
+        },
+        {
+          type: "web_search_call",
+          action: {
+            type: "open_page",
+            url: "https://example.com/?token=secret&u=ivan@example.com",
+            pattern: "judy@example.com",
+          },
+        },
+      ],
+    };
+
+    const spans = responsesExtractor.extractTexts(request);
+    expect(spans.map((span) => span.path)).toEqual([
+      "input[0].action.command[0]",
+      "input[0].action.env.API_KEY",
+      "input[0].action.env.OWNER",
+      "input[1].action.url",
+      "input[1].action.pattern",
+    ]);
+
+    const masked = responsesExtractor.applyMasked(
+      request,
+      spans.map((span) => ({ ...span, maskedText: "[masked]" })),
+    );
+    expect(JSON.stringify(masked)).not.toContain("sk-live-123");
+    expect(JSON.stringify(masked)).not.toContain("@example.com");
+  });
+
+  test("masks numeric function_call arguments as a JSON string (#276)", () => {
+    const request: ResponsesRequest = {
+      model: "gpt-5.5",
+      input: [
+        {
+          type: "function_call",
+          name: "pay",
+          arguments: '{"card":4111111111111111,"count":3,"note":"hi"}',
+        },
+      ],
+    };
+
+    const spans = responsesExtractor.extractTexts(request);
+    const masked = responsesExtractor.applyMasked(
+      request,
+      spans.map((span) => ({
+        ...span,
+        maskedText: span.text.replace("4111111111111111", "[[CREDIT_CARD_1]]"),
+      })),
+    );
+    const item = (masked.input as Array<{ arguments: string }>)[0];
+    expect(JSON.parse(item.arguments)).toEqual({
+      card: "[[CREDIT_CARD_1]]",
+      count: 3,
+      note: "hi",
+    });
+  });
+
+  test("targeted url/pattern/env do not match unrelated items (#276)", () => {
+    const request: ResponsesRequest = {
+      model: "gpt-5.5",
+      input: [
+        {
+          type: "message",
+          role: "user",
+          content: [{ type: "input_text", text: "hi" }],
+          url: "https://x/?u=a@example.com",
+          pattern: "b@example.com",
+          env: { K: "c@example.com" },
+        },
+        { type: "web_search_call", action: { type: "search", query: "q" } },
+        { type: "local_shell_call", action: { type: "exec", command: ["ls"], env: { EMPTY: "" } } },
+      ],
+    };
+    const paths = responsesExtractor.extractTexts(request).map((span) => span.path);
+    expect(paths).not.toContain("input[0].url");
+    expect(paths).not.toContain("input[0].pattern");
+    expect(paths).not.toContain("input[0].env.K");
+    expect(paths).toContain("input[1].action.query");
+  });
+
+  test("numeric arguments in arrays/nested quote sequential, stable_hash, and irreversible placeholders (#276)", () => {
+    const request: ResponsesRequest = {
+      model: "gpt-5.5",
+      input: [
+        {
+          type: "function_call",
+          name: "pay",
+          arguments:
+            '{"cards":[4111111111111111,5500005555555559],"note":"[[CREDIT_CARD_9]]","neg":-4111111111111111,"hash":-5500005555555559,"hash10":378282246310005,"redacted":6011000990139424}',
+        },
+      ],
+    };
+    const spans = responsesExtractor.extractTexts(request);
+    const masked = responsesExtractor.applyMasked(
+      request,
+      spans.map((span) => ({
+        ...span,
+        maskedText: span.text
+          .replaceAll("4111111111111111", "[[CREDIT_CARD_1]]")
+          .replaceAll("5500005555555559", "[[CREDIT_CARD_a1b2c3]]")
+          .replaceAll("378282246310005", "[[CREDIT_CARD_a1b2c3d4e5]]")
+          .replaceAll("6011000990139424", "[REDACTED_COMMON_SECRET]"),
+      })),
+    );
+    const item = (masked.input as Array<{ arguments: string }>)[0];
+    expect(JSON.parse(item.arguments)).toEqual({
+      cards: ["[[CREDIT_CARD_1]]", "[[CREDIT_CARD_a1b2c3]]"],
+      note: "[[CREDIT_CARD_9]]",
+      neg: "-[[CREDIT_CARD_1]]",
+      hash: "-[[CREDIT_CARD_a1b2c3]]",
+      hash10: "[[CREDIT_CARD_a1b2c3d4e5]]",
+      redacted: "[REDACTED_COMMON_SECRET]",
+    });
+  });
+
+  test.each(["[[foo_1]]", "[[FOO]]", "[[123]]"])(
+    "bare non-placeholder %s is not quoted (#276)",
+    (token) => {
+      const request: ResponsesRequest = {
+        model: "gpt-5.5",
+        input: [
+          {
+            type: "function_call",
+            name: "pay",
+            arguments: `{"card":4111111111111111,"raw":${token}}`,
+          },
+        ],
+      };
+      const spans = responsesExtractor.extractTexts(request);
+      const masked = responsesExtractor.applyMasked(
+        request,
+        spans.map((span) => ({
+          ...span,
+          maskedText: span.text.replace("4111111111111111", "[[CREDIT_CARD_1]]"),
+        })),
+      );
+      const item = (masked.input as Array<{ arguments: string }>)[0];
+      expect(item.arguments).toBe(`{"card":"[[CREDIT_CARD_1]]","raw":${token}}`);
+    },
+  );
+
+  test("shell_call env and nested web-search sources are targeted, other calls are not (#276)", () => {
+    const envShellValue = ["shell", "secret"].join("-");
+    const request: ResponsesRequest = {
+      model: "gpt-5.5",
+      input: [
+        {
+          type: "shell_call",
+          action: { type: "exec", commands: ["deploy"], env: { TOKEN: envShellValue } },
+        },
+        {
+          type: "web_search_call",
+          action: {
+            type: "search",
+            query: "q",
+            sources: [{ url: "https://example.com/?u=nested@example.com" }],
+          },
+        },
+        {
+          type: "function_call",
+          name: "run",
+          arguments: "{}",
+          env: { TOKEN: "not-env" },
+          url: "https://example.com/?u=other@example.com",
+          pattern: "other@example.com",
+        },
+      ],
+    };
+    const paths = responsesExtractor.extractTexts(request).map((span) => span.path);
+    expect(paths).toContain("input[0].action.env.TOKEN");
+    expect(paths).toContain("input[1].action.sources[0].url");
+    expect(paths).not.toContain("input[2].env.TOKEN");
+    expect(paths).not.toContain("input[2].url");
+    expect(paths).not.toContain("input[2].pattern");
+  });
+
+  test.each([
+    ["4111111111111111", '"[[CREDIT_CARD_1]]"'],
+    ["[4111111111111111, 3]", '["[[CREDIT_CARD_1]]", 3]'],
+    [
+      '{"4111111111111111":4111111111111111,"note":"a \\"[[CREDIT_CARD_9]]\\" b"}',
+      '{"[[CREDIT_CARD_1]]":"[[CREDIT_CARD_1]]","note":"a \\"[[CREDIT_CARD_9]]\\" b"}',
+    ],
+  ])("numeric arguments boundary %s stays valid JSON (#276)", (args, expected) => {
+    const request: ResponsesRequest = {
+      model: "gpt-5.5",
+      input: [{ type: "function_call", name: "pay", arguments: args }],
+    };
+    const spans = responsesExtractor.extractTexts(request);
+    const masked = responsesExtractor.applyMasked(
+      request,
+      spans.map((span) => ({
+        ...span,
+        maskedText: span.text.replaceAll("4111111111111111", "[[CREDIT_CARD_1]]"),
+      })),
+    );
+    const item = (masked.input as Array<{ arguments: string }>)[0];
+    expect(item.arguments).toBe(expected);
+    expect(() => JSON.parse(item.arguments)).not.toThrow();
+  });
+
+  test("unchanged arguments keep their original bytes exactly (#276)", () => {
+    const args = '{ "note" : "\\u0041da", "ratio" : 1.0e+03, "count" : 3.0 }';
+    const request: ResponsesRequest = {
+      model: "gpt-5.5",
+      input: [{ type: "function_call", name: "pay", arguments: args }],
+    };
+    const spans = responsesExtractor.extractTexts(request);
+    const masked = responsesExtractor.applyMasked(
+      request,
+      spans.map((span) => ({ ...span, maskedText: span.text })),
+    );
+    const item = (masked.input as Array<{ arguments: string }>)[0];
+    expect(item.arguments).toBe(args);
+  });
+
+  test("masking one value leaves the other argument bytes untouched (#276)", () => {
+    const args = '{ "card" : 4111111111111111, "note" : "\\u0041da", "ratio" : 1.0e+03 }';
+    const request: ResponsesRequest = {
+      model: "gpt-5.5",
+      input: [{ type: "function_call", name: "pay", arguments: args }],
+    };
+    const spans = responsesExtractor.extractTexts(request);
+    const masked = responsesExtractor.applyMasked(
+      request,
+      spans.map((span) => ({
+        ...span,
+        maskedText: span.text.replace("4111111111111111", "[[CREDIT_CARD_1]]"),
+      })),
+    );
+    const item = (masked.input as Array<{ arguments: string }>)[0];
+    expect(item.arguments).toBe(
+      '{ "card" : "[[CREDIT_CARD_1]]", "note" : "\\u0041da", "ratio" : 1.0e+03 }',
+    );
+  });
+
+  test("invalid JSON arguments: unchanged scan keeps original bytes, escapes included (#276)", () => {
+    const args = '{"note":"\\u0041da",}';
+    const request: ResponsesRequest = {
+      model: "gpt-5.5",
+      input: [{ type: "function_call", name: "pay", arguments: args }],
+    };
+    const spans = responsesExtractor.extractTexts(request);
+    const maskedDecoded = responsesExtractor.applyMasked(
+      request,
+      spans.map((span) => ({ ...span, maskedText: '{"note":"Ada",}' })),
+    );
+    expect((maskedDecoded.input as Array<{ arguments: string }>)[0].arguments).toBe(args);
+
+    const maskedOriginal = responsesExtractor.applyMasked(
+      request,
+      spans.map((span) => ({ ...span, maskedText: args })),
+    );
+    expect((maskedOriginal.input as Array<{ arguments: string }>)[0].arguments).toBe(args);
+  });
+
+  test.each([
+    ['{"card":4111111111111111,}', '{"card":"[[CREDIT_CARD_1]]",}'],
+    ['{"card":4111111111111111', '{"card":"[[CREDIT_CARD_1]]"'],
+    ['{"card":-4111111111111111,}', '{"card":"-[[CREDIT_CARD_1]]",}'],
+  ])(
+    "invalid JSON arguments %s still quote a masked numeric placeholder (#276)",
+    (args, expected) => {
+      const request: ResponsesRequest = {
+        model: "gpt-5.5",
+        input: [{ type: "function_call", name: "pay", arguments: args }],
+      };
+      const spans = responsesExtractor.extractTexts(request);
+      const masked = responsesExtractor.applyMasked(
+        request,
+        spans.map((span) => ({
+          ...span,
+          maskedText: span.text.replace("4111111111111111", "[[CREDIT_CARD_1]]"),
+        })),
+      );
+      const item = (masked.input as Array<{ arguments: string }>)[0];
+      expect(item.arguments).toBe(expected);
+    },
+  );
 });

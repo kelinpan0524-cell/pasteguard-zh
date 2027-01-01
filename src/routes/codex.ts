@@ -1,7 +1,6 @@
 import { zValidator } from "@hono/zod-validator";
 import type { Context } from "hono";
 import { Hono } from "hono";
-import { proxy } from "hono/proxy";
 import { z } from "zod";
 import { getConfig, getEffectiveStrictAllPrices } from "../config";
 import { formatMaskedRequestForLog } from "../logging/log-content";
@@ -124,20 +123,88 @@ codexRoutes.post(
   },
 );
 
-codexRoutes.all("/*", (c) => {
+const NULL_BODY_STATUSES = new Set([204, 205, 304]);
+// Only retry transient pre-response transport errors for safe read-only methods;
+// non-idempotent writes (POST/PUT/PATCH/DELETE) on passthrough routes must not be replayed.
+const SAFE_RETRY_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
+
+codexRoutes.all("/*", async (c) => {
   const config = getConfig();
   const normalizedBaseUrl = config.providers.codex.base_url.replace(/\/$/, "");
   const path = c.req.path.replace(/^\/codex/, "");
-  const query = c.req.url.includes("?") ? c.req.url.slice(c.req.url.indexOf("?")) : "";
+  const query = new URL(c.req.url).search;
   const headers = forwardClientHeaders(c.req.header());
+  headers.delete("content-length");
   const host = c.req.header("host");
   headers.delete("X-Forwarded-Host");
   if (host) headers.set("X-Forwarded-Host", host);
 
-  return proxy(`${normalizedBaseUrl}${path}${query}`, {
-    ...c.req,
-    headers,
-  });
+  const method = c.req.method.toUpperCase();
+  const rawBody =
+    method !== "GET" && method !== "HEAD" ? new Uint8Array(await c.req.arrayBuffer()) : undefined;
+  const body =
+    rawBody &&
+    (rawBody.byteLength > 0 || method === "POST" || method === "PUT" || method === "PATCH")
+      ? rawBody
+      : undefined;
+  if (body !== undefined) {
+    headers.set("content-length", String(body.byteLength));
+  }
+
+  const timeoutMs = config.server.request_timeout * 1000;
+  const timeoutSignal = timeoutMs > 0 ? AbortSignal.timeout(timeoutMs) : undefined;
+  const clientSignal = c.req.raw.signal;
+  const signals = [clientSignal, timeoutSignal].filter((s): s is AbortSignal => Boolean(s));
+  const signal = signals.length > 1 ? AbortSignal.any(signals) : signals[0];
+
+  const targetUrl = `${normalizedBaseUrl}${path}${query}`;
+  try {
+    const upstream = await fetchWithTransientRetry(
+      targetUrl,
+      {
+        method,
+        headers,
+        body,
+        signal,
+      },
+      { maxRetries: SAFE_RETRY_METHODS.has(method) ? undefined : 0 },
+    );
+    const respHeaders = new Headers(upstream.headers);
+    respHeaders.delete("content-encoding");
+    respHeaders.delete("content-length");
+    respHeaders.delete("transfer-encoding");
+
+    const shouldOmitBody = method === "HEAD" || NULL_BODY_STATUSES.has(upstream.status);
+    if (shouldOmitBody && upstream.body) {
+      await upstream.body.cancel().catch(() => {});
+    }
+    return new Response(shouldOmitBody ? null : upstream.body, {
+      status: upstream.status,
+      statusText: upstream.statusText,
+      headers: respHeaders,
+    });
+  } catch (error) {
+    if (clientSignal?.aborted) {
+      throw error;
+    }
+    const isTimeout =
+      Boolean(timeoutSignal?.aborted) || (error instanceof Error && error.name === "TimeoutError");
+    const message = error instanceof Error ? error.message : "Unknown upstream error";
+    if (isTimeout) {
+      return c.json(
+        errorFormats.openai.error(
+          `Upstream timeout: ${message}`,
+          "server_error",
+          "upstream_timeout",
+        ),
+        504,
+      );
+    }
+    return c.json(
+      errorFormats.openai.error(`Provider error: ${message}`, "server_error", "upstream_error"),
+      502,
+    );
+  }
 });
 
 async function callCodex(

@@ -409,6 +409,45 @@ describe("detectSecrets - API Keys", () => {
     const result = detectSecrets(text, apiKeyConfig);
     expect(result.detected).toBe(false);
   });
+
+  test("avoids false positives on identifiers containing sk_, sk-, AKIA, or ghp_ inside larger tokens", () => {
+    const text = [
+      "task_description_field_must_be_non_empty",
+      "Ask_description_field_must_be_non_empty",
+      "kanban_task_status_transition_validator",
+      "mask_tool_descriptions_cache_enabled",
+      "check_disk_space_before_deployment",
+      "big-project-task-orchestration-engine",
+      "my_sk_long_variable_name_in_config",
+      "sk_check_kanban_task_status_flag",
+      "sk-deploy-verification-checklist",
+      `prefix_${awsAccessKey}`,
+      `${awsAccessKey}EXTRA`,
+      `prefix_${githubToken}`,
+    ].join(" ");
+    const result = detectSecrets(text, apiKeyConfig);
+    expect(result.detected).toBe(false);
+    expect(result.matches).toHaveLength(0);
+  });
+
+  test("still detects real sk-, sk_, vendor-prefixed, mixed-separator, uppercase-glued, and unbroken sk keys", () => {
+    const samples = [
+      openaiApiKey,
+      stripeLiveKey,
+      "sk-proj-alpha-beta-gamma-delta",
+      "sk_live_alpha_beta_gamma_delta",
+      "sk-live-alpha-beta-gamma-delta",
+      "sk_alpha-beta_gamma-delta_eps",
+      "sk_abcdefghijklmnopqrstuvwx",
+      "sk_check_task_status_flag1",
+      "sk_check_Task_status_flag",
+      "CTRsk-example-demo000000000000",
+    ];
+    const text = `task_description_field_must_be_non_empty ${samples.map((s, i) => `k${i}=${s}`).join(" ")}`;
+    const result = detectSecrets(text, apiKeyConfig);
+    expect(result.detected).toBe(true);
+    expect(result.matches).toEqual([{ type: "API_KEY_SK", count: samples.length }]);
+  });
 });
 
 describe("detectSecrets - JWT Tokens", () => {
