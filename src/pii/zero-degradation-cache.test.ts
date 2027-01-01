@@ -15,7 +15,6 @@ import {
   sanitizeOutboundToolDescriptions,
 } from "../masking/tools-sanitizer";
 import type { TextSpan } from "../masking/types";
-import { processPrivacyPipeline } from "../privacy/pipeline";
 import type { OpenAIRequest } from "../providers/openai/types";
 import {
   clearSecretsDetectionCache,
@@ -37,6 +36,7 @@ import {
   getRawDenylistCacheStats,
   isBenignCommonSecretCodeIdentifier,
 } from "./filters";
+import { maskPII } from "./request";
 
 const ALL_SIX_SCAN_ROLES = ["user", "tool", "function", "assistant", "system", "developer"];
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
@@ -1271,15 +1271,20 @@ describe("Zero-Degradation Cache & Aho-Corasick Denylist Verification", () => {
         },
       ],
     };
-    const [resAlpha, resBeta] = await Promise.all([
-      processPrivacyPipeline(reqAlpha, cfg, openaiExtractor),
-      processPrivacyPipeline(reqBeta, cfg, openaiExtractor),
+    const detector = new PIIDetector();
+    const [detAlpha, detBeta] = await Promise.all([
+      detector.analyzeRequest(reqAlpha, openaiExtractor),
+      detector.analyzeRequest(reqBeta, openaiExtractor),
     ]);
-    const alphaMapped = Object.values(resAlpha.piiMaskingContext?.mapping ?? {});
-    const betaMapped = Object.values(resBeta.piiMaskingContext?.mapping ?? {});
+    const resAlpha = maskPII(reqAlpha, detAlpha, openaiExtractor);
+    const resBeta = maskPII(reqBeta, detBeta, openaiExtractor);
+    const alphaMapped = Object.values(resAlpha.maskingContext.mapping);
+    const betaMapped = Object.values(resBeta.maskingContext.mapping);
     expect(alphaMapped).toContain("alpha@example.test");
+    expect(alphaMapped).toContain("/Users/dev/.hermes/profiles/alpha");
     expect(alphaMapped).not.toContain("beta@example.test");
     expect(betaMapped).toContain("beta@example.test");
+    expect(betaMapped).toContain("/Users/dev/.hermes/profiles/beta");
     expect(betaMapped).not.toContain("alpha@example.test");
 
     // Verify detectSecretsInSpans honors all 6 scan_roles.
