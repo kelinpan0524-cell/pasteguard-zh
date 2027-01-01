@@ -425,16 +425,15 @@ export function createResponsesUnmaskingStream(
 
   function processLine(line: string): string {
     if (streamTerminated) return "";
-    const cleanLine = line.endsWith("\r") ? line.slice(0, -1) : line;
-    if (cleanLine === "") {
+    if (line === "") {
       dispatchFrame();
       enqueueLine("");
       return drainTimeline();
     }
 
-    frameLines.push(cleanLine);
-    if (isDataLine(cleanLine)) {
-      const data = cleanLine.slice(cleanLine.startsWith("data: ") ? 6 : 5);
+    frameLines.push(line);
+    if (isDataLine(line)) {
+      const data = line.slice(line.startsWith("data: ") ? 6 : 5);
       dataLines.push(data);
       // A terminal sentinel must close even if the upstream never sends another byte.
       if (dataLines.length === 1 && data === "[DONE]") {
@@ -448,14 +447,20 @@ export function createResponsesUnmaskingStream(
   return new ReadableStream({
     async start(controller) {
       const reader = stream.getReader();
+      let previousEndedWithCR = false;
 
       try {
         while (true) {
           const { done, value } = await reader.read();
           if (done) break;
 
-          lineBuffer += decoder.decode(value, { stream: true });
-          const lines = lineBuffer.split("\n");
+          let chunk = decoder.decode(value, { stream: true });
+          if (!chunk) continue;
+          // Dispatch CR immediately; a following LF belongs to the same line ending.
+          if (previousEndedWithCR && chunk.startsWith("\n")) chunk = chunk.slice(1);
+          previousEndedWithCR = chunk.endsWith("\r");
+          lineBuffer += chunk;
+          const lines = lineBuffer.split(/\r\n|[\r\n]/);
           lineBuffer = lines.pop() ?? "";
 
           let output = "";

@@ -307,6 +307,42 @@ describe("createResponsesUnmaskingStream", () => {
     }
   });
 
+  test("dispatches folded item.done on bare CR CR before EOF and counts split CRLF once", async () => {
+    const key = "[[" + "ORG_NAME_abc123]]";
+    const name = "合成星屿机构";
+    const frame = (text: string) =>
+      `event: response.output_item.done\n${dataEvent({
+        type: "response.output_item.done",
+        item: { type: "message", content: [{ type: "output_text", text }] },
+      })}`;
+    const folded = frame(key).replace(",", ",\ndata: ");
+    let upstream!: ReadableStreamDefaultController<Uint8Array>;
+    const source = new ReadableStream<Uint8Array>({
+      start(controller) {
+        upstream = controller;
+      },
+    });
+    const ctx = context({ [key]: name });
+    const reader = createResponsesUnmaskingStream(source, ctx, defaultConfig).getReader();
+    const send = (chunk: string) => upstream.enqueue(new TextEncoder().encode(chunk));
+    try {
+      for (const ending of ["\r\n", "\r"]) {
+        for (const chunk of folded.replaceAll("\n", ending).split(/(?<=\r)/)) send(chunk);
+        let received = "";
+        const decoder = new TextDecoder();
+        while (!received.endsWith("\n\n")) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          received += decoder.decode(value, { stream: true });
+        }
+        expect(received).toBe(frame(name));
+      }
+    } finally {
+      upstream.close();
+    }
+    expect((await reader.read()).done).toBe(true);
+  }, 1000);
+
   test("forwards heartbeat and single-line delta while upstream is open", async () => {
     let upstream!: ReadableStreamDefaultController<Uint8Array>;
     const source = new ReadableStream<Uint8Array>({
