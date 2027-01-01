@@ -55,12 +55,16 @@ export async function inspectText(
   config: Config,
   detector: Pick<ReturnType<typeof getPIIDetector>, "detectPII">,
 ): Promise<z.infer<typeof Inspection>> {
-  const secrets = detectSecrets(text, {
-    ...config.secrets_detection,
-    enabled: true,
-    entities: [...SecretEntityTypes],
-    max_scan_chars: 0,
-  });
+  const secrets = detectSecrets(
+    text,
+    {
+      ...config.secrets_detection,
+      enabled: true,
+      entities: [...SecretEntityTypes],
+      max_scan_chars: 0,
+    },
+    { cache: false },
+  );
   const masked = maskSecrets(text, secrets.locations ?? [], undefined, { irreversibleAll: true });
   const known = [...(masked.context.irreversiblePlaceholders ?? [])];
   const working = masked.masked;
@@ -70,7 +74,7 @@ export async function inspectText(
   const entities = mergeDenylistEntities(
     mergeDenylistEntities(
       subtractPlaceholderOverlaps(working, detected, known),
-      findDenylistedEntities(working, config.masking.denylist, known),
+      findDenylistedEntities(working, config.masking.denylist, known, [], { cache: false }),
     ),
     findLocalProfilePathEntities(working, known),
   );
