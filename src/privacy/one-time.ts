@@ -170,12 +170,16 @@ export async function verifyOrdinaryPrice(
   const content = request.messages[0]?.content;
   if (typeof content !== "string") return false;
   if (
-    detectSecrets(content, {
-      ...config.secrets_detection,
-      entities: [...SecretEntityTypes],
-      max_scan_chars: 0,
-    }).detected ||
-    findDenylistedEntities(content, config.masking.denylist, [], []).length > 0
+    detectSecrets(
+      content,
+      {
+        ...config.secrets_detection,
+        entities: [...SecretEntityTypes],
+        max_scan_chars: 0,
+      },
+      { cache: false },
+    ).detected ||
+    findDenylistedEntities(content, config.masking.denylist, [], [], { cache: false }).length > 0
   )
     return false;
 

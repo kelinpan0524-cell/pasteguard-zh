@@ -10,6 +10,7 @@ import { z } from "zod";
 import {
   type Config,
   getConfig,
+  getConfigRevision,
   getEffectiveStrictAllPrices,
   reloadConfig,
   type SecretsDetectionConfig,
@@ -150,6 +151,7 @@ type DetectorProvider = () => Pick<ReturnType<typeof getPIIDetector>, "detectPII
 
 async function maskHandler(c: Context, getDetector: DetectorProvider) {
   const startTime = Date.now();
+  const requestRevision = getConfigRevision();
   const config = getConfig();
   const userAgent = c.req.header("user-agent") || null;
   const source = normalizeRequestSource("api", c.req.header("x-pasteguard-source"));
@@ -229,7 +231,9 @@ async function maskHandler(c: Context, getDetector: DetectorProvider) {
         scan_roles: config.secrets_detection.scan_roles,
       };
 
-      const secretsResult = detectSecrets(maskedText, secretsConfig);
+      const secretsResult = detectSecrets(maskedText, secretsConfig, {
+        expectedRevision: requestRevision,
+      });
 
       if (secretsResult.locations && secretsResult.locations.length > 0) {
         const secretsMaskResult = maskSecrets(maskedText, secretsResult.locations, context);
@@ -307,6 +311,7 @@ async function maskHandler(c: Context, getDetector: DetectorProvider) {
           config.masking.denylist,
           knownPhs,
           config.masking.allowlist,
+          { expectedRevision: requestRevision },
         ),
         profilePathEntities,
       );

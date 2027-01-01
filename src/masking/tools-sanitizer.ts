@@ -234,6 +234,14 @@ export interface ToolSanitizerOptions {
    */
   cleanCacheScopeKey?: string;
   cleanCacheTtlMs?: number;
+  /**
+   * Config revision captured when the caller started processing the request.
+   * Prevents a request spanning a hot reload from reading or writing stale-revision
+   * entries in `cleanToolDescCache`, `rawDenylistCache`, or `secretsCache`.
+   */
+  expectedRevision?: number;
+  /** Set to `false` to bypass reading and writing all description/filter/secrets caches. */
+  cache?: boolean;
 }
 
 export interface ToolSanitizeResult<T> {
@@ -267,6 +275,7 @@ interface SanitizeState {
   cleanScopeKey?: string;
   cleanCacheTtlMs: number;
   requestRevision: number;
+  cacheAllowed: boolean;
   prepared: PreparedDescription[];
   preparedCursor: number;
   detectedByText: Map<string, PIIEntity[]>;
@@ -283,9 +292,10 @@ function prepareDescription(text: string, state: SanitizeState): void {
     return;
   }
 
-  const cleanKey = state.cleanScopeKey
-    ? buildCleanDescCacheKey(state.cleanScopeKey, text)
-    : undefined;
+  const cleanKey =
+    state.cacheAllowed && state.cleanScopeKey && getConfigRevision() === state.requestRevision
+      ? buildCleanDescCacheKey(state.cleanScopeKey, text)
+      : undefined;
   if (cleanKey && isCleanDescCached(cleanKey)) {
     state.prepared.push({
       raw: text,
@@ -303,7 +313,11 @@ function prepareDescription(text: string, state: SanitizeState): void {
 
   // 2. Run regular secrets detection (hits pure-offset raw secrets cache) & ALWAYS mask per request
   if (state.secretsConfig.enabled) {
-    const sec = detectSecrets(out, { ...state.secretsConfig, action: "mask" });
+    const sec = detectSecrets(
+      out,
+      { ...state.secretsConfig, action: "mask" },
+      { cache: state.cacheAllowed, expectedRevision: state.requestRevision },
+    );
     if (sec.locations && sec.locations.length > 0) {
       hadSecretOrProfile = true;
       const maskedSec = maskSecrets(
@@ -363,7 +377,7 @@ function finalizeNextDescription(state: SanitizeState): string {
     [],
     [],
     undefined,
-    { expectedRevision: state.requestRevision },
+    { cache: state.cacheAllowed, expectedRevision: state.requestRevision },
   );
   const rawDenylisted =
     rawUnfilteredDenylisted.length > 0
@@ -381,7 +395,7 @@ function finalizeNextDescription(state: SanitizeState): string {
     const maskedPII = maskPII(out, entitiesToMask, state.piiContext, state.piiMaskOptions);
     out = maskedPII.masked;
     state.piiEntities.push(...entitiesToMask);
-  } else if (!hadRawHit && entry.cleanKey) {
+  } else if (state.cacheAllowed && !hadRawHit && entry.cleanKey) {
     // Cache ONLY unconditionally clean descriptions (zero raw matches before allowlist,
     // `knownPlaceholders`, or `protectedToolNames` exemptions).
     markCleanDescCached(entry.cleanKey, state.cleanCacheTtlMs, state.requestRevision);
@@ -651,11 +665,14 @@ export function collectToolDescriptionIrreversibleRedactions(
   tools: readonly unknown[],
   secretsConfig: SecretsDetectionConfig,
   secretsMaskOptions?: MaskReplaceOptions,
+  expectedRevision?: number,
 ): Map<string, string> {
   if (!secretsConfig.enabled || tools.length === 0) {
     return new Map();
   }
 
+  const currentRevision = getConfigRevision();
+  const requestRevision = expectedRevision ?? currentRevision;
   const state: SanitizeState = {
     allowlist: [],
     denylist: [],
@@ -667,7 +684,8 @@ export function collectToolDescriptionIrreversibleRedactions(
     piiEntities: [],
     secretTypes: new Set<SecretEntityType>(),
     cleanCacheTtlMs: 0,
-    requestRevision: getConfigRevision(),
+    requestRevision,
+    cacheAllowed: requestRevision === currentRevision,
     prepared: [],
     preparedCursor: 0,
     detectedByText: new Map<string, PIIEntity[]>(),
@@ -684,7 +702,9 @@ export async function sanitizeOutboundToolDescriptions<T extends Record<string, 
   request: T,
   options: ToolSanitizerOptions,
 ): Promise<ToolSanitizeResult<T>> {
-  const requestRevision = syncCleanDescConfigRevision();
+  const currentRevision = syncCleanDescConfigRevision();
+  const requestRevision = options.expectedRevision ?? currentRevision;
+  const cacheAllowed = options.cache !== false && requestRevision === currentRevision;
   const piiContext = options.piiContext ?? createPlaceholderContext();
   const secretsContext = options.secretsContext ?? createPlaceholderContext();
 
@@ -712,15 +732,16 @@ export async function sanitizeOutboundToolDescriptions<T extends Record<string, 
     options.secretsConfig.max_scan_chars,
     [...options.secretsConfig.entities].sort(),
   ]);
-  const cleanScopeKey = options.cleanCacheScopeKey
-    ? JSON.stringify([
-        requestRevision,
-        options.cleanCacheScopeKey,
-        secretsScope,
-        getDenylistFingerprint(denylist),
-        getAllowlistFingerprint(allowlist),
-      ])
-    : undefined;
+  const cleanScopeKey =
+    cacheAllowed && options.cleanCacheScopeKey
+      ? JSON.stringify([
+          requestRevision,
+          options.cleanCacheScopeKey,
+          secretsScope,
+          getDenylistFingerprint(denylist),
+          getAllowlistFingerprint(allowlist),
+        ])
+      : undefined;
 
   const state: SanitizeState = {
     allowlist,
@@ -736,6 +757,7 @@ export async function sanitizeOutboundToolDescriptions<T extends Record<string, 
     cleanScopeKey,
     cleanCacheTtlMs: options.cleanCacheTtlMs ?? DEFAULT_CLEAN_TOOL_DESC_TTL_MS,
     requestRevision,
+    cacheAllowed,
     prepared: [],
     preparedCursor: 0,
     detectedByText: new Map<string, PIIEntity[]>(),

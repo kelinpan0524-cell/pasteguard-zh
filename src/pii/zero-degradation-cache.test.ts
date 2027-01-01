@@ -15,7 +15,10 @@ import {
   sanitizeOutboundToolDescriptions,
 } from "../masking/tools-sanitizer";
 import type { TextSpan } from "../masking/types";
+import { inspectText } from "../privacy/inspect";
+import { processPrivacyPipeline } from "../privacy/pipeline";
 import type { OpenAIRequest } from "../providers/openai/types";
+import { createApiRoutes } from "../routes/api";
 import {
   clearSecretsDetectionCache,
   detectSecrets,
@@ -36,7 +39,6 @@ import {
   getRawDenylistCacheStats,
   isBenignCommonSecretCodeIdentifier,
 } from "./filters";
-import { maskPII } from "./request";
 
 const ALL_SIX_SCAN_ROLES = ["user", "tool", "function", "assistant", "system", "developer"];
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
@@ -1272,14 +1274,12 @@ describe("Zero-Degradation Cache & Aho-Corasick Denylist Verification", () => {
       ],
     };
     const detector = new PIIDetector();
-    const [detAlpha, detBeta] = await Promise.all([
-      detector.analyzeRequest(reqAlpha, openaiExtractor),
-      detector.analyzeRequest(reqBeta, openaiExtractor),
+    const [resAlpha, resBeta] = await Promise.all([
+      processPrivacyPipeline(reqAlpha, cfg, openaiExtractor, { detector }),
+      processPrivacyPipeline(reqBeta, cfg, openaiExtractor, { detector }),
     ]);
-    const resAlpha = maskPII(reqAlpha, detAlpha, openaiExtractor);
-    const resBeta = maskPII(reqBeta, detBeta, openaiExtractor);
-    const alphaMapped = Object.values(resAlpha.maskingContext.mapping);
-    const betaMapped = Object.values(resBeta.maskingContext.mapping);
+    const alphaMapped = Object.values(resAlpha.piiMaskingContext?.mapping ?? {});
+    const betaMapped = Object.values(resBeta.piiMaskingContext?.mapping ?? {});
     expect(alphaMapped).toContain("alpha@example.test");
     expect(alphaMapped).toContain("/Users/dev/.hermes/profiles/alpha");
     expect(alphaMapped).not.toContain("beta@example.test");
@@ -1713,5 +1713,176 @@ describe("Zero-Degradation Cache & Aho-Corasick Denylist Verification", () => {
     ]);
     expect(detector.getCacheStats().inFlight).toBe(0);
     expect(detector.getCacheStats().entries).toBe(2);
+  });
+
+  test("14. P1-02 full caller chain: processPrivacyPipeline mid-detect reload writes 0 stale entries to rawDenylistCache, cleanToolDescCache, secretsCache, or PIIDetector", async () => {
+    const cfgR0 = structuredClone(baselineConfig);
+    cfgR0.mode = "mask";
+    cfgR0.pii_detection.enabled = true;
+    cfgR0.pii_detection.scan_roles = [...ALL_SIX_SCAN_ROLES];
+    cfgR0.pii_detection.cache_max_entries = 64;
+    cfgR0.pii_detection.cache_ttl_seconds = 600;
+    cfgR0.masking.denylist = [
+      ...Array.from({ length: 16 }, (_, i) => ({
+        pattern: `PIPE_R0_PAD_${i}`,
+        type: "ORG_NAME",
+        regex: false,
+      })),
+      { pattern: "PIPE_R0_OLD_CORP", type: "CUSTOMER_NAME", regex: false },
+    ];
+    setConfigForTest(cfgR0);
+
+    let releaseMessageDetect: (() => void) | undefined;
+    let messageDetectStartedResolve!: () => void;
+    const messageDetectStarted = new Promise<void>((resolve) => {
+      messageDetectStartedResolve = resolve;
+    });
+
+    globalThis.fetch = mock(async (url: string | URL | Request, init?: RequestInit) => {
+      const urlStr = url.toString();
+      if (urlStr.endsWith("/analyze/batch") && init?.body) {
+        const body = JSON.parse(init.body as string) as { texts: string[] };
+        return new Response(JSON.stringify(body.texts.map(() => [])), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      const body = JSON.parse(init?.body as string) as { text: string };
+      if (body.text.includes("pipeline-msg-trigger")) {
+        messageDetectStartedResolve();
+        await new Promise<void>((resolve) => {
+          releaseMessageDetect = resolve;
+        });
+      }
+      return new Response(JSON.stringify([]), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }) as unknown as typeof fetch;
+
+    const detector = new PIIDetector();
+    const req = {
+      model: "gpt-4o",
+      messages: [{ role: "user" as const, content: "Check pipeline-msg-trigger now" }],
+      tools: [
+        {
+          type: "function",
+          function: { name: "t_clean", description: "Completely clean tool description." },
+        },
+        {
+          type: "function",
+          function: {
+            name: "t_deny",
+            description: "Handles PIPE_R0_OLD_CORP records safely.",
+          },
+        },
+      ],
+    } as OpenAIRequest;
+
+    const pipelinePromise = processPrivacyPipeline(req, cfgR0, openaiExtractor, { detector });
+    await messageDetectStarted;
+
+    // Hot-reload config to R1 while message detectPII is still in flight.
+    const cfgR1 = structuredClone(cfgR0);
+    cfgR1.masking.denylist = [
+      ...Array.from({ length: 16 }, (_, i) => ({
+        pattern: `PIPE_R1_PAD_${i}`,
+        type: "ORG_NAME",
+        regex: false,
+      })),
+      { pattern: "PIPE_R1_NEW_CORP", type: "CUSTOMER_NAME", regex: false },
+    ];
+    setConfigForTest(cfgR1);
+
+    releaseMessageDetect?.();
+    const result = await pipelinePromise;
+    const outTools = (
+      result.request as unknown as { tools: Array<{ function: { description: string } }> }
+    ).tools;
+    expect(outTools[0].function.description).toBe("Completely clean tool description.");
+    expect(outTools[1].function.description).not.toContain("PIPE_R0_OLD_CORP");
+
+    // ZERO stale R0 entries may be cached under R1 in any cache.
+    expect(detector.getCacheStats().entries).toBe(0);
+    expect(getRawDenylistCacheStats().entries).toBe(0);
+    expect(getCleanToolDescriptionCacheStats().entries).toBe(0);
+    expect(getSecretsCacheStats().entries).toBe(0);
+  });
+
+  test("15. P1-02 full caller chain: inspectText writes 0 entries to rawDenylistCache/secretsCache/PIIDetector and /api/mask blocks stale-revision denylist writes", async () => {
+    const cfg = structuredClone(baselineConfig);
+    cfg.pii_detection.enabled = true;
+    cfg.pii_detection.scan_roles = [...ALL_SIX_SCAN_ROLES];
+    cfg.pii_detection.cache_max_entries = 64;
+    cfg.pii_detection.cache_ttl_seconds = 600;
+    cfg.masking.denylist = [
+      ...Array.from({ length: 16 }, (_, i) => ({
+        pattern: `INSP_PAD_${i}`,
+        type: "ORG_NAME",
+        regex: false,
+      })),
+      { pattern: "INSP_TARGET_CORP", type: "CUSTOMER_NAME", regex: false },
+    ];
+    setConfigForTest(cfg);
+
+    globalThis.fetch = mock(async () => {
+      return new Response(JSON.stringify([]), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }) as unknown as typeof fetch;
+
+    const detector = new PIIDetector();
+    const inspected = await inspectText(
+      "Client INSP_TARGET_CORP key AKIAIOSFODNN7EXAMPLE",
+      cfg,
+      detector,
+    );
+    expect(inspected.counts.API_KEY_AWS).toBe(1);
+    expect(inspected.counts.OTHER_SENSITIVE).toBe(1);
+    expect(detector.getCacheStats().entries).toBe(0);
+    expect(getRawDenylistCacheStats().entries).toBe(0);
+    expect(getSecretsCacheStats().entries).toBe(0);
+
+    // Verify POST /api/mask spanning a config reload writes 0 stale-revision entries to rawDenylistCache.
+    let releaseApiDetect: (() => void) | undefined;
+    let apiDetectStartedResolve!: () => void;
+    const apiDetectStarted = new Promise<void>((resolve) => {
+      apiDetectStartedResolve = resolve;
+    });
+    const apiApp = createApiRoutes(() => ({
+      detectPII: async () => {
+        apiDetectStartedResolve();
+        await new Promise<void>((resolve) => {
+          releaseApiDetect = resolve;
+        });
+        return [];
+      },
+    }));
+
+    const apiReqPromise = apiApp.request("/mask", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text: "Mask INSP_TARGET_CORP in flight", detect: ["pii"] }),
+    });
+    await apiDetectStarted;
+
+    // Reload config while /api/mask is awaiting detectPII.
+    const cfgReloaded = structuredClone(cfg);
+    cfgReloaded.masking.denylist = [
+      ...Array.from({ length: 16 }, (_, i) => ({
+        pattern: `API_NEW_PAD_${i}`,
+        type: "ORG_NAME",
+        regex: false,
+      })),
+    ];
+    setConfigForTest(cfgReloaded);
+
+    releaseApiDetect?.();
+    const apiRes = await apiReqPromise;
+    expect(apiRes.status).toBe(200);
+    const apiBody = (await apiRes.json()) as { masked: string };
+    expect(apiBody.masked).not.toContain("INSP_TARGET_CORP");
+    expect(getRawDenylistCacheStats().entries).toBe(0);
   });
 });

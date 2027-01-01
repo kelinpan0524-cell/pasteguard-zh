@@ -1193,8 +1193,16 @@ export function findDenylistedEntities(
   denylist: DenylistPattern[],
   knownPlaceholders: readonly string[] = [],
   allowlist: AllowlistPattern[] = [],
+  options?: FindDenylistOptions,
 ): PIIEntity[] {
-  return findDenylistedEntitiesWithTextHash(text, denylist, knownPlaceholders, allowlist);
+  return findDenylistedEntitiesWithTextHash(
+    text,
+    denylist,
+    knownPlaceholders,
+    allowlist,
+    undefined,
+    options,
+  );
 }
 
 // Additive merge: a denylist match extends coverage but never shrinks an overlapping detector span; overlaps become their union and the detector type wins.

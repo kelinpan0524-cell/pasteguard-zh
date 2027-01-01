@@ -238,24 +238,43 @@ export function getSecretsCacheSnapshotForTest(): {
   return { keys, values };
 }
 
+export interface DetectSecretsOptions {
+  cache?: boolean;
+  expectedRevision?: number;
+}
+
 // Scans private keys, API keys, tokens, env secrets, and connection strings.
 // Respects max_scan_chars to cap regex work on large prompts.
 export function detectSecrets(
   text: string,
   config: SecretsDetectionConfig,
+  options?: DetectSecretsOptions,
 ): SecretsDetectionResult {
   if (!config.enabled || !text) {
     return { detected: false, matches: [] };
   }
 
-  const revision = syncSecretsConfigRevision();
+  const currentRevision = syncSecretsConfigRevision();
   const enabledTypes = new Set(config.entities);
   if (enabledTypes.size === 0) {
     return { detected: false, matches: [] };
   }
 
   const textToScan = config.max_scan_chars > 0 ? text.slice(0, config.max_scan_chars) : text;
-  const header = buildSecretsConfigHeader(revision, enabledTypes);
+  const useCache =
+    options?.cache !== false &&
+    (options?.expectedRevision === undefined || options.expectedRevision === currentRevision);
+
+  if (!useCache) {
+    const scanned = runRawSecretsScan(textToScan, enabledTypes);
+    return {
+      detected: scanned.matches.length > 0,
+      matches: cloneMatches(scanned.matches),
+      locations: scanned.locations ? cloneLocations(scanned.locations) : undefined,
+    };
+  }
+
+  const header = buildSecretsConfigHeader(currentRevision, enabledTypes);
   const key = buildSecretsCacheKey(header, textToScan);
   const cached = readSecretsCache(key);
   if (cached !== undefined) {
@@ -263,7 +282,12 @@ export function detectSecrets(
   }
 
   const scanned = runRawSecretsScan(textToScan, enabledTypes);
-  writeSecretsCache(key, scanned.matches, scanned.locations, revision);
+  writeSecretsCache(
+    key,
+    scanned.matches,
+    scanned.locations,
+    options?.expectedRevision ?? currentRevision,
+  );
 
   return {
     detected: scanned.matches.length > 0,

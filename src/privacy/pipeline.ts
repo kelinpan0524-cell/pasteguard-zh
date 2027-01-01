@@ -9,6 +9,7 @@ import {
   DEFAULT_CACHE_MAX_ENTRIES,
   DEFAULT_CACHE_TTL_SECONDS,
   getPIIDetector,
+  type PIIDetector,
 } from "../pii/detect";
 import { detectPII, maskPII, type PIIDetectResult } from "../pii/request";
 import {
@@ -22,8 +23,13 @@ export type PrivacyPipelineConfig = Pick<Config, "mode" | "secrets_detection"> &
   pii_detection?: Pick<Config["pii_detection"], "enabled">;
 };
 
+export type PrivacyPipelineDetector = Pick<PIIDetector, "analyzeRequest" | "detectPII"> &
+  Partial<Pick<PIIDetector, "detectPIIMany">>;
+
 export interface PrivacyPipelineOptions {
   strictAllPrices?: boolean;
+  /** Optional detector instance override (defaults to singleton `getPIIDetector()`). */
+  detector?: PrivacyPipelineDetector;
 }
 
 export interface PrivacyPipelineResult<TRequest> {
@@ -61,6 +67,8 @@ export async function processPrivacyPipeline<TRequest, TResponse>(
   extractor: RequestExtractor<TRequest, TResponse>,
   options?: PrivacyPipelineOptions,
 ): Promise<PrivacyPipelineResult<TRequest>> {
+  const requestRevision = getConfigRevision();
+  const fallbackConfig = getFallbackConfig();
   let secretsResult = processSecretsRequest(request, config.secrets_detection, extractor);
   let workingRequest = secretsResult.masked ? secretsResult.request : request;
   const requestAfterSecrets = workingRequest;
@@ -71,9 +79,19 @@ export async function processPrivacyPipeline<TRequest, TResponse>(
 
   let piiResult: PIIDetectResult;
   try {
-    piiResult = await detectPII(workingRequest, extractor, secretPlaceholders(secretsResult), {
-      strictAllPrices: options?.strictAllPrices,
-    });
+    if (options?.detector) {
+      const detection = await options.detector.analyzeRequest(
+        workingRequest,
+        extractor,
+        secretPlaceholders(secretsResult),
+        { strictAllPrices: options.strictAllPrices },
+      );
+      piiResult = { detection, hasPII: detection.hasPII };
+    } else {
+      piiResult = await detectPII(workingRequest, extractor, secretPlaceholders(secretsResult), {
+        strictAllPrices: options?.strictAllPrices,
+      });
+    }
   } catch (error) {
     throw new PrivacyPipelineDetectionError(
       "PII detection service unavailable",
@@ -84,7 +102,6 @@ export async function processPrivacyPipeline<TRequest, TResponse>(
   }
 
   let piiMaskingContext: PlaceholderContext | undefined;
-  const fallbackConfig = getFallbackConfig();
   const maskToolDescriptions = config.masking?.mask_tool_descriptions ?? true;
   const rawTools =
     maskToolDescriptions &&
@@ -106,6 +123,7 @@ export async function processPrivacyPipeline<TRequest, TResponse>(
       rawTools,
       config.secrets_detection,
       secretsMaskOptions,
+      requestRevision,
     )) {
       if (!existingIrreversibleRedactions.has(original)) {
         existingIrreversibleRedactions.set(original, placeholder);
@@ -134,32 +152,52 @@ export async function processPrivacyPipeline<TRequest, TResponse>(
     const allowlist = config.masking?.allowlist ?? fallback?.masking.allowlist ?? [];
     const denylist = config.masking?.denylist ?? fallback?.masking.denylist ?? [];
     const piiEnabled = config.pii_detection?.enabled ?? fallback?.pii_detection.enabled ?? true;
-    const detector = getPIIDetector();
+    const detector = options?.detector ?? getPIIDetector();
     const detectToolPII = piiEnabled
-      ? (text: string) =>
-          options?.strictAllPrices !== undefined
-            ? detector.detectPII(text, { strictAllPrices: options.strictAllPrices })
-            : detector.detectPII(text)
+      ? (text: string) => {
+          const stale = getConfigRevision() !== requestRevision;
+          if (options?.strictAllPrices === undefined && !stale) {
+            return detector.detectPII(text);
+          }
+          return detector.detectPII(text, {
+            ...(options?.strictAllPrices !== undefined
+              ? { strictAllPrices: options.strictAllPrices }
+              : {}),
+            ...(stale ? { cache: false } : {}),
+          });
+        }
       : undefined;
-    const detectToolPIIMany =
+    const rawDetectPIIMany =
       piiEnabled && typeof detector.detectPIIMany === "function"
-        ? (texts: readonly string[]) =>
-            options?.strictAllPrices !== undefined
-              ? detector.detectPIIMany(texts, { strictAllPrices: options.strictAllPrices })
-              : detector.detectPIIMany(texts)
+        ? detector.detectPIIMany.bind(detector)
         : undefined;
+    const detectToolPIIMany = rawDetectPIIMany
+      ? (texts: readonly string[]) => {
+          const stale = getConfigRevision() !== requestRevision;
+          if (options?.strictAllPrices === undefined && !stale) {
+            return rawDetectPIIMany(texts);
+          }
+          return rawDetectPIIMany(texts, {
+            ...(options?.strictAllPrices !== undefined
+              ? { strictAllPrices: options.strictAllPrices }
+              : {}),
+            ...(stale ? { cache: false } : {}),
+          });
+        }
+      : undefined;
     const piiCacheMaxEntries =
       fallback?.pii_detection.cache_max_entries ?? DEFAULT_CACHE_MAX_ENTRIES;
     const piiCacheTtlSeconds =
       fallback?.pii_detection.cache_ttl_seconds ?? DEFAULT_CACHE_TTL_SECONDS;
     const cleanCacheEnabled = piiCacheMaxEntries > 0 && piiCacheTtlSeconds > 0;
-    // Scope clean-description cache only when backed by the real detector, active config
-    // revision, and enabled PII cache limits.
+    const revisionUnchanged = getConfigRevision() === requestRevision;
+    // Scope clean-description cache only when backed by the real detector, unchanged config
+    // revision since request start, and enabled PII cache limits.
     const cleanCacheScopeKey =
-      cleanCacheEnabled && detectToolPIIMany && fallback && config === fallback
+      revisionUnchanged && cleanCacheEnabled && detectToolPIIMany && fallback && config === fallback
         ? JSON.stringify([
             "clean-desc-v2",
-            getConfigRevision(),
+            requestRevision,
             piiEnabled,
             fallback.pii_detection.detector_url,
             fallback.pii_detection.phone_regions,
@@ -192,6 +230,7 @@ export async function processPrivacyPipeline<TRequest, TResponse>(
           detectPIIMany: detectToolPIIMany,
           cleanCacheScopeKey,
           cleanCacheTtlMs,
+          expectedRevision: requestRevision,
         },
       );
 
@@ -270,6 +309,7 @@ export async function processPrivacyPipeline<TRequest, TResponse>(
             denylist: [],
             secretsConfig: config.secrets_detection,
             secretsContext: secretsResult.maskingContext,
+            expectedRevision: requestRevision,
           },
         );
         finalRequestAfterSecrets = secretsOnlyTools.request as TRequest;
