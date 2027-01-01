@@ -390,6 +390,58 @@ describe("Codex proxy", () => {
     expect(mockLogRequest).toHaveBeenCalledTimes(1);
   });
 
+  for (const stream of [false, true]) {
+    test(`restores ORG_NAME from supplied history only (stream=${stream})`, async () => {
+      config.masking.placeholder_mode = "stable_hash";
+      config.masking.show_markers = false;
+      const org = "合成甲社";
+      const entity = { entity_type: "ORG_NAME", start: 0, end: org.length, score: 0.99 };
+      mockAnalyzeRequest.mockResolvedValueOnce({
+        hasPII: true,
+        spanEntities: [[entity], []],
+        allEntities: [entity],
+        scanTimeMs: 1,
+      });
+      let token = "";
+      let outbound = "";
+      globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+        outbound = String(init?.body);
+        token ||= JSON.parse(outbound).input[0].content;
+        const text = `服务${token.slice(1, -1)}运营、${token}`;
+        if (!stream)
+          return Response.json({ output: [{ content: [{ type: "output_text", text }] }] });
+        const events = Array.from(
+          text,
+          (delta) => `data: ${JSON.stringify({ type: "response.output_text.delta", delta })}\n\n`,
+        );
+        return new Response(events.join(""), { headers: { "Content-Type": "text/event-stream" } });
+      }) as unknown as typeof fetch;
+
+      async function reply(input: unknown) {
+        const res = await app.request("/codex/responses", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ model: "gpt-5.5", input, stream }),
+        });
+        expect(res.status).toBe(200);
+        if (!stream) return (await res.json()).output[0].content[0].text;
+        return (await res.text())
+          .split("\n")
+          .filter((line) => line.startsWith("data: "))
+          .map((line) => JSON.parse(line.slice(6)).delta)
+          .join("");
+      }
+      const result = await reply([
+        { role: "user", content: org },
+        { role: "user", content: "继续" },
+      ]);
+      expect(outbound).not.toContain(org);
+      expect(token).toMatch(/^\[\[ORG_NAME_[a-f0-9]{6}\]\]$/);
+      expect(await reply("另一会话")).toBe(`服务${token.slice(1, -1)}运营、${token}`);
+      expect(result).toBe(`服务${org}运营、${org}`);
+    });
+  }
+
   test("unmasks JSON responses when Codex returns non-streaming output", async () => {
     mockAnalyzeRequest.mockResolvedValueOnce({
       hasPII: true,

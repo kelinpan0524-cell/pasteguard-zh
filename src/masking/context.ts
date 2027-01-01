@@ -438,6 +438,16 @@ export function restorePlaceholders(
     }
   }
 
+  // Models sometimes echo just one bracket pair. Match only an exact local
+  // organization token, without adding aliases to outbound or restore maps.
+  for (const match of text.matchAll(/(?<!\[)\[ORG_NAME_[a-z0-9]+\]/g)) {
+    const alias = match[0];
+    const placeholder = `[${alias}]`;
+    if (Object.hasOwn(context.mapping, placeholder) && !Object.hasOwn(context.mapping, alias)) {
+      candidates.push({ start: match.index, end: match.index + alias.length, placeholder });
+    }
+  }
+
   if (candidates.length === 0) return text;
 
   let selected: Array<{ start: number; end: number; placeholder: string }>;
@@ -703,7 +713,22 @@ export function processStreamChunk(
 ): { output: string; remainingBuffer: string } {
   const combined = buffer + newChunk;
 
-  const partialStart = findPartialPlaceholderStart(combined);
+  let partialStart = findPartialPlaceholderStart(combined);
+  // Keep a possible single-bracket echo only while it prefixes a known key.
+  if (partialStart === -1) {
+    const start = combined.lastIndexOf("[");
+    if (start !== -1 && combined.length - start <= 97 && combined[start - 1] !== "[") {
+      const suffix = combined.slice(start);
+      if (
+        !suffix.includes("]") &&
+        Object.keys(context.mapping).some(
+          (key) => key.startsWith("[[ORG_NAME_") && key.startsWith(suffix, 1),
+        )
+      ) {
+        partialStart = start;
+      }
+    }
+  }
 
   if (partialStart === -1) {
     // No partial placeholder, safe to restore everything

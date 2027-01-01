@@ -11,6 +11,25 @@ import {
   restorePlaceholders,
 } from "./context";
 
+test("ORG_NAME single brackets require exact local mappings at every split", () => {
+  const ctx = createPlaceholderContext();
+  const alias = "[ORG_NAME_1]";
+  ctx.mapping[`[${alias}]`] = "甲社";
+  const unchanged = "[ORG_NAME_11][PERSON_1][REDACTED_COMMON_SECRET]";
+  const text = `服务${alias}[${alias}]运营${unchanged}`;
+  for (let i = 0; i <= text.length; i++) {
+    const first = processStreamChunk("", text.slice(0, i), ctx, restorePlaceholders);
+    const last = processStreamChunk(first.remainingBuffer, text.slice(i), ctx, restorePlaceholders);
+    expect(
+      first.output + last.output + flushBuffer(last.remainingBuffer, ctx, restorePlaceholders),
+    ).toBe(`服务甲社甲社运营${unchanged}`);
+  }
+  expect(restorePlaceholders(alias, ctx, (value) => `!${value}`)).toBe("!甲社");
+  expect(restorePlaceholders(`[${alias}`, ctx)).toBe(`[${alias}`);
+  ctx.mapping[alias] = "显式";
+  expect(restorePlaceholders(alias, ctx)).toBe("显式");
+});
+
 /**
  * Simple placeholder format for testing: [[TYPE_N]]
  */
