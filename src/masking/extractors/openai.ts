@@ -17,6 +17,7 @@ import {
 } from "../../masking/context";
 import type { OpenAIRequest, OpenAIResponse } from "../../providers/openai/types";
 import type { OpenAIContentPart } from "../../utils/content";
+import type { Span } from "../conflict-resolver";
 import type { MaskedSpan, RequestExtractor, TextSpan } from "../types";
 
 function unmaskContent(
@@ -226,7 +227,7 @@ interface ArgumentLeaf {
  * document order, or undefined when the arguments are not valid JSON.
  * Object keys are not leaves, matching the Anthropic tool_use walk.
  */
-function argumentLeaves(serialized: string): ArgumentLeaf[] | undefined {
+function argumentLeaves(serialized: string, includeKeys = false): ArgumentLeaf[] | undefined {
   try {
     JSON.parse(serialized);
   } catch {
@@ -242,7 +243,7 @@ function argumentLeaves(serialized: string): ArgumentLeaf[] | undefined {
       if (end === -1) return undefined;
       let next = end + 1;
       while (isJsonWhitespace(serialized[next])) next++;
-      if (serialized[next] !== ":") {
+      if (includeKeys || serialized[next] !== ":") {
         const decoded = decodeJsonStringToken(serialized.slice(index, end + 1));
         if (decoded?.decoded) {
           leaves.push({ start: index, end: end + 1, text: decoded.decoded });
@@ -262,6 +263,68 @@ function argumentLeaves(serialized: string): ArgumentLeaf[] | undefined {
     index++;
   }
   return leaves;
+}
+
+/**
+ * Masks what the findings cover in each string and number of serialized JSON, so that it stays valid.
+ *
+ * @param items - Findings without overlaps
+ * @param mask - Returns the placeholder for a decoded text; `isPart` tells that the finding covers other keys or values too
+ * @returns undefined when the text is not JSON
+ */
+export function maskSerializedJson<T extends Span>(
+  serialized: string,
+  items: T[],
+  mask: (text: string, item: T, isPart: boolean) => string,
+): string | undefined {
+  const tokens = argumentLeaves(serialized, true);
+  if (!tokens) return undefined;
+
+  const sorted = [...items].sort((a, b) => a.start - b.start);
+  let next = 0;
+  let result = "";
+  let copyFrom = 0;
+  for (const { start, end } of tokens) {
+    while (next < sorted.length && sorted[next].end <= start) next++;
+    if (next >= sorted.length || sorted[next].start >= end) continue;
+
+    // A number with a placeholder has to become a string.
+    const isString = serialized[start] === '"';
+    const string = isString ? serialized.slice(start, end) : `"${serialized.slice(start, end)}"`;
+    const offset = isString ? start : start - 1;
+    const decodedToken = decodeJsonStringToken(string);
+    if (!decodedToken) continue;
+    const { decoded, rawBoundaries: boundaries } = decodedToken;
+    let boundary = 0;
+    let masked = "";
+    let maskedTo = 0;
+    for (let i = next; i < sorted.length && sorted[i].start < end; i++) {
+      const item = sorted[i];
+      const lastEnd = boundary;
+      while (boundary < boundaries.length && boundaries[boundary] < item.start - offset) boundary++;
+      if (boundary >= boundaries.length) break;
+      // A letter whose escape is found only in part belongs to the finding, a line break does not.
+      if (item.start > start && boundaries[boundary] > item.start - offset) {
+        const before = decoded.slice(Math.max(lastEnd, boundary - 2), boundary);
+        boundary -= /\p{L}$/u.exec(before)?.[0].length ?? 0;
+      }
+      const first = boundary;
+      while (boundary + 1 < boundaries.length && boundaries[boundary + 1] <= item.end - offset) {
+        boundary++;
+      }
+      if (boundary === first) continue;
+      const beforeOutside = item.start < start ? serialized.slice(item.start, start) : "";
+      const afterOutside = item.end > end ? serialized.slice(end, item.end) : "";
+      const isPart = [beforeOutside, afterOutside].some((outside) => /[^\s[\]{}:,]/.test(outside));
+      const placeholder = mask(decoded.slice(first, boundary), item, isPart);
+      masked += string.slice(maskedTo, boundaries[first]) + placeholder;
+      maskedTo = boundaries[boundary];
+    }
+    if (maskedTo === 0) continue;
+    result += serialized.slice(copyFrom, start) + masked + string.slice(maskedTo);
+    copyFrom = end;
+  }
+  return result + serialized.slice(copyFrom);
 }
 
 /**
@@ -337,6 +400,11 @@ function decodeSafeUnicodeEscapes(serialized: string): string {
   return parts.join("");
 }
 
+// Matches sequential (`[[TYPE_1]]`), stable_hash (`[[TYPE_6hex]]` / `[[TYPE_10hex]]`),
+// and irreversible (`[REDACTED_TYPE]`) placeholders while rejecting lowercase or ID-less brackets.
+const BARE_PLACEHOLDER_RE =
+  /^(?:\[\[[A-Z][A-Z0-9_]*_(?:\d+|[0-9a-f]{6,10})\]\]|\[REDACTED_[A-Z][A-Z0-9_]*\])/;
+
 /** Quotes reversible or irreversible placeholders left bare outside JSON strings. */
 function quoteBarePlaceholders(serialized: string): string {
   const parts: string[] = [];
@@ -349,11 +417,14 @@ function quoteBarePlaceholders(serialized: string): string {
       index = end + 1;
       continue;
     }
-    const match = /^(?:\[\[[A-Za-z0-9_-]+\]\]|\[REDACTED_[A-Za-z0-9_-]+\])/.exec(
-      serialized.slice(index),
-    );
+    const match = BARE_PLACEHOLDER_RE.exec(serialized.slice(index));
     if (match) {
-      parts.push(serialized.slice(copyFrom, index), `"${match[0]}"`);
+      // A masked negative number leaves "-[[X]]"; quoting only the
+      // placeholder would give -"[[X]]", still invalid JSON. Keep the
+      // sign inside the quoted placeholder.
+      const sign =
+        serialized[index - 1] === "-" && /[:[,\s]/.test(serialized[index - 2] ?? ":") ? "-" : "";
+      parts.push(serialized.slice(copyFrom, index - sign.length), `"${sign}${match[0]}"`);
       index += match[0].length;
       copyFrom = index;
       continue;
@@ -365,7 +436,7 @@ function quoteBarePlaceholders(serialized: string): string {
   return parts.join("");
 }
 
-function maskedArguments(
+export function maskedArguments(
   original: string,
   basePath: string,
   maskedByPath: Map<string, string>,
@@ -373,7 +444,13 @@ function maskedArguments(
   const leaves = argumentLeaves(original);
   if (!leaves) {
     const masked = maskedByPath.get(basePath);
-    if (masked === undefined || masked === decodeSafeUnicodeEscapes(original)) return undefined;
+    if (
+      masked === undefined ||
+      masked === original ||
+      masked === decodeSafeUnicodeEscapes(original)
+    ) {
+      return undefined;
+    }
     return quoteBarePlaceholders(masked);
   }
   const parts: string[] = [];
@@ -386,7 +463,14 @@ function maskedArguments(
     copyFrom = leaf.end;
     changed = true;
   });
-  if (!changed) return undefined;
+  if (!changed) {
+    // Responses scans arguments as one raw span (so known values can be
+    // extended across it); quoting bare placeholders keeps a masked
+    // numeric value such as {"card":[[CREDIT_CARD_1]]} valid JSON.
+    const masked = maskedByPath.get(basePath);
+    if (masked === undefined || masked === original) return undefined;
+    return quoteBarePlaceholders(masked);
+  }
   parts.push(original.slice(copyFrom));
   return parts.join("");
 }

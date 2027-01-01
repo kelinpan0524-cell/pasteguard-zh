@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.13.1
+
+- Sync upstream `v0.13.1` serialized JSON function-call argument masking (`#279`): trim findings to JSON string and number boundaries so escaped newlines, partial Unicode escapes, trailing quotes, and multi-token spans keep valid JSON while preserving `stable_hash`, irreversible secret precedence, and restore-only part isolation in outbound remasking.
+- Sync upstream `v0.13.1` earlier tool-call scanning (`#276`): scan `local_shell_call`/`shell_call` `env` values (escaping `.` and brackets in span paths), `web_search_call.action.url`/`pattern`, negative/numeric function-call arguments (quoting sequential, `stable_hash`, and irreversible bare placeholders), and long integer leaves in Anthropic `tool_use` inputs.
+- Sync upstream `v0.13.1` credit-card detection next to adjacent digits (`b1a3a35`) in `detector/detector/deterministic.py` while keeping CJK-adjacent IPv4/IPv6 rules and the `<3` colon digit guard intact.
+- Add `#278` Anthropic placeholder-integrity regression coverage confirming `createOutboundRemasker` keeps `[[TYPE_ID]]` and `stable_hash` placeholders intact when a known value matches a placeholder type name.
+- Backport and harden runtime false-positive & proxy fixes: exempt benign lowercase dotted/snake_case code identifiers and safe lowercase relative source paths from `COMMON_SECRET` only, add identifier boundary guards and benign `sk_`/`sk-` identifier filtering for `API_KEY_SK`/`API_KEY_AWS`/`API_KEY_GITHUB`, and switch `codexRoutes.all("/*")` passthrough to `fetchWithTransientRetry` with compression header stripping, null-body status handling, and 502/504 upstream error responses.
+
 ## 0.13.0
 
 - Sync upstream `v0.13.0` history tool-call scanning (`#260`, `#257`, `#271`): scan replayed OpenAI `tool_calls` / legacy `function_call` arguments, Anthropic `tool_use` inputs, and Responses tool-call payloads (`code`, `command`/`commands`, `diff`, `logs`, `query`/`queries`, `refusal`), decode safe `\uXXXX` escapes in cut-off arguments, and keep the `Bearer ` prefix when redacting `BEARER_TOKEN`.

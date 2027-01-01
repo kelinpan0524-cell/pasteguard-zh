@@ -1,8 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import type { Span } from "./conflict-resolver";
 import {
+  createOutboundRemasker,
   createPlaceholderContext,
   flushBuffer,
+  getOutboundRemaskEntries,
   incrementAndGenerate,
   processStreamChunk,
   replaceWithPlaceholders,
@@ -422,5 +424,125 @@ describe("edge cases", () => {
 
     const result = restorePlaceholders("[[A_1]] and [[B_1]]", ctx);
     expect(result).toBe("known and [[B_1]]");
+  });
+});
+
+describe("restoreOnly placeholders (#279 + stable_hash + irreversible secrets)", () => {
+  test("promotes a stable_hash restoreOnly entry when later masked standalone (isPart -> standalone)", () => {
+    const ctx = createPlaceholderContext();
+    const email = "bob@example.com";
+
+    const partPlaceholder = replaceWithPlaceholders(
+      email,
+      [{ start: 0, end: email.length, type: "EMAIL_ADDRESS" }],
+      ctx,
+      (item) => item.type,
+      (type, c) => incrementAndGenerate(type, c, testPlaceholder),
+      simpleResolveConflicts,
+      { placeholderMode: "stable_hash", restoreOnly: true },
+    );
+
+    expect(partPlaceholder).toMatch(/^\[\[EMAIL_ADDRESS_[0-9a-f]{6}\]\]$/);
+    expect(ctx.mapping[partPlaceholder]).toBe(email);
+    expect(ctx.reverseMapping[email]).toBeUndefined();
+    expect(getOutboundRemaskEntries([ctx])).toEqual([]);
+    expect(restorePlaceholders(`send ${partPlaceholder}`, ctx)).toBe(`send ${email}`);
+
+    const standalonePlaceholder = replaceWithPlaceholders(
+      email,
+      [{ start: 0, end: email.length, type: "EMAIL_ADDRESS" }],
+      ctx,
+      (item) => item.type,
+      (type, c) => incrementAndGenerate(type, c, testPlaceholder),
+      simpleResolveConflicts,
+      { placeholderMode: "stable_hash", restoreOnly: false },
+    );
+
+    expect(standalonePlaceholder).toBe(partPlaceholder);
+    expect(ctx.reverseMapping[email]).toBe(partPlaceholder);
+    expect(getOutboundRemaskEntries([ctx])).toEqual([[partPlaceholder, email]]);
+    expect(createOutboundRemasker([ctx]).remaskText(`echo ${email}`)).toBe(
+      `echo ${partPlaceholder}`,
+    );
+  });
+
+  test("preserves outbound remasking when standalone precedes restoreOnly under stable_hash (standalone -> isPart)", () => {
+    const ctx = createPlaceholderContext();
+    const email = "alice@example.com";
+
+    const standalonePlaceholder = replaceWithPlaceholders(
+      email,
+      [{ start: 0, end: email.length, type: "EMAIL_ADDRESS" }],
+      ctx,
+      (item) => item.type,
+      (type, c) => incrementAndGenerate(type, c, testPlaceholder),
+      simpleResolveConflicts,
+      { placeholderMode: "stable_hash" },
+    );
+
+    const partPlaceholder = replaceWithPlaceholders(
+      email,
+      [{ start: 0, end: email.length, type: "EMAIL_ADDRESS" }],
+      ctx,
+      (item) => item.type,
+      (type, c) => incrementAndGenerate(type, c, testPlaceholder),
+      simpleResolveConflicts,
+      { placeholderMode: "stable_hash", restoreOnly: true },
+    );
+
+    expect(partPlaceholder).toBe(standalonePlaceholder);
+    expect(getOutboundRemaskEntries([ctx])).toEqual([[standalonePlaceholder, email]]);
+    expect(createOutboundRemasker([ctx]).remaskText(`echo ${email}`)).toBe(
+      `echo ${standalonePlaceholder}`,
+    );
+  });
+
+  test("keeps irreversible secrets out of mapping and skips outbound redaction for restoreOnly parts", () => {
+    const ctx = createPlaceholderContext();
+
+    const partRedacted = replaceWithPlaceholders(
+      "user",
+      [{ start: 0, end: 4, type: "CONNECTION_STRING" }],
+      ctx,
+      (item) => item.type,
+      (type, c) => incrementAndGenerate(type, c, testPlaceholder),
+      simpleResolveConflicts,
+      { irreversibleAll: true, restoreOnly: true },
+    );
+
+    expect(partRedacted).toBe("[REDACTED_CONNECTION_STRING]");
+    expect(ctx.mapping).toEqual({});
+    expect(ctx.reverseMapping).toEqual({});
+    expect(getOutboundRemaskEntries([ctx])).toEqual([]);
+
+    const rawConnStr = "postgres://admin:pass@db.example.com/app";
+    const fullRedacted = replaceWithPlaceholders(
+      rawConnStr,
+      [{ start: 0, end: rawConnStr.length, type: "CONNECTION_STRING" }],
+      ctx,
+      (item) => item.type,
+      (type, c) => incrementAndGenerate(type, c, testPlaceholder),
+      simpleResolveConflicts,
+      { irreversibleAll: true, restoreOnly: false },
+    );
+
+    expect(fullRedacted).toBe("[REDACTED_CONNECTION_STRING]");
+    expect(ctx.mapping).toEqual({});
+    expect(getOutboundRemaskEntries([ctx])).toEqual([["[REDACTED_CONNECTION_STRING]", rawConnStr]]);
+    expect(createOutboundRemasker([ctx]).remaskText(`add user ${rawConnStr}`)).toBe(
+      "add user [REDACTED_CONNECTION_STRING]",
+    );
+  });
+
+  test("still includes manually constructed PlaceholderContext entries with empty reverseMapping", () => {
+    const manualCtx = {
+      mapping: { "[[EMAIL_ADDRESS_1]]": "manual@example.com" },
+      reverseMapping: {},
+      counters: { EMAIL_ADDRESS: 1 },
+    };
+
+    expect(getOutboundRemaskEntries([manualCtx])).toEqual([
+      ["[[EMAIL_ADDRESS_1]]", "manual@example.com"],
+    ]);
   });
 });

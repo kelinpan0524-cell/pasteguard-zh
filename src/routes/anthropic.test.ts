@@ -45,6 +45,7 @@ const originalPiiScanRoles = [...config.pii_detection.scan_roles];
 const originalSecretsEnabled = config.secrets_detection.enabled;
 const originalSecretsAction = config.secrets_detection.action;
 const originalSecretsScanRoles = [...config.secrets_detection.scan_roles];
+const originalPlaceholderMode = config.masking.placeholder_mode;
 
 afterEach(() => {
   globalThis.fetch = originalFetch;
@@ -56,6 +57,7 @@ afterEach(() => {
   config.secrets_detection.enabled = originalSecretsEnabled;
   config.secrets_detection.action = originalSecretsAction;
   config.secrets_detection.scan_roles = [...originalSecretsScanRoles];
+  config.masking.placeholder_mode = originalPlaceholderMode;
   mockAnalyzeRequest.mockClear();
   mockAnalyzeRequest.mockResolvedValue(noPII);
   mockLogRequest.mockClear();
@@ -374,6 +376,76 @@ describe("POST /anthropic/v1/messages", () => {
       },
     ]);
   });
+
+  test.each(["sequential", "stable_hash"] as const)(
+    "keeps placeholders intact in %s mode when a known value is part of their name (#278)",
+    async (placeholderMode) => {
+      const address = "Goethestraße 7a, 80336 München";
+      const input = { cmd: `echo ${address}`, note: `LOCATION: ${address}` };
+      const texts = [`Karl, ${address}`, input.cmd, input.note, "LOCATION VARCHAR(80)"];
+      const found = [address, address, address, "LOCATION"];
+      const spanEntities = texts.map((text, i) => {
+        const start = text.indexOf(found[i]);
+        return [{ entity_type: "LOCATION", start, end: start + found[i].length, score: 0.9 }];
+      });
+      mockAnalyzeRequest.mockResolvedValueOnce({
+        hasPII: true,
+        spanEntities,
+        allEntities: spanEntities.flat(),
+        scanTimeMs: 1,
+      });
+
+      let upstreamBody: { messages: Array<{ content: Array<{ input: unknown }> }> } | undefined;
+      globalThis.fetch = (async (_target: string | URL | Request, init?: RequestInit) => {
+        upstreamBody = JSON.parse(String(init?.body));
+        const content = upstreamBody?.messages[1].content;
+        return Response.json({ type: "message", role: "assistant", content });
+      }) as typeof fetch;
+
+      config.mode = "mask";
+      config.masking.placeholder_mode = placeholderMode;
+      const response = await app.request("/anthropic/v1/messages", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model: "claude-test",
+          max_tokens: 128,
+          messages: [
+            { role: "user", content: texts[0] },
+            {
+              role: "assistant",
+              content: [{ type: "tool_use", id: "tool_1", name: "run", input }],
+            },
+            {
+              role: "user",
+              content: [{ type: "tool_result", tool_use_id: "tool_1", content: texts[3] }],
+            },
+          ],
+        }),
+      });
+
+      expect(response.status).toBe(200);
+      const upstreamInput = upstreamBody?.messages[1].content[0].input as {
+        cmd: string;
+        note: string;
+      };
+      if (placeholderMode === "sequential") {
+        expect(upstreamInput).toEqual({
+          cmd: "echo [[LOCATION_1]]",
+          note: "[[LOCATION_2]]: [[LOCATION_1]]",
+        });
+      } else {
+        expect(upstreamInput.cmd).toMatch(/^echo \[\[LOCATION_[0-9a-f]{6}\]\]$/);
+        expect(upstreamInput.note).toMatch(
+          /^\[\[LOCATION_[0-9a-f]{6}\]\]: \[\[LOCATION_[0-9a-f]{6}\]\]$/,
+        );
+        expect(upstreamInput.cmd).not.toContain("[[[[");
+        expect(upstreamInput.note).not.toContain("[[[[");
+      }
+      const body = (await response.json()) as { content: Array<{ input: unknown }> };
+      expect(body.content[0].input).toEqual(input);
+    },
+  );
 
   test("recursively remasks known secrets in assistant tool-use history", async () => {
     const secret = "sk-proj-abc123def456ghi789jkl012mno345pqr678stu901vwx";

@@ -238,3 +238,106 @@ describe("precompiled filters parity & caching", () => {
     expect(actual).toHaveLength(2);
   });
 });
+
+describe("COMMON_SECRET benign code & allowlist filtering", () => {
+  test("filters benign dotted and snake_case code identifiers for COMMON_SECRET only", () => {
+    const text =
+      "const secret = config.secrets_detection.scan_roles; const next = kanban_task_status_transition;";
+    const dottedStart = text.indexOf("config.secrets_detection.scan_roles");
+    const snakeStart = text.indexOf("kanban_task_status_transition");
+    const entities: PIIEntity[] = [
+      {
+        entity_type: "COMMON_SECRET",
+        start: dottedStart,
+        end: dottedStart + "config.secrets_detection.scan_roles".length,
+        score: 0.93,
+      },
+      {
+        entity_type: "COMMON_SECRET",
+        start: snakeStart,
+        end: snakeStart + "kanban_task_status_transition".length,
+        score: 0.94,
+      },
+    ];
+    expect(filterAllowlistedEntities(text, entities, [])).toEqual([]);
+
+    const nonSecretEntities: PIIEntity[] = entities.map((e) => ({
+      ...e,
+      entity_type: "ORG_NAME",
+    }));
+    expect(filterAllowlistedEntities(text, nonSecretEntities, [])).toEqual(nonSecretEntities);
+  });
+
+  test("keeps real secrets, secret-prefixed segments, long unbroken runs, and passphrases flagged", () => {
+    const samples = [
+      "MyRealSecret99!abc",
+      "f4e8d9c0b1a293847566a1b2c3d4e5f6",
+      "correct-horse-battery-staple",
+      "obj.sk_live_alpha",
+      "github_pat_alpha_beta_gamma",
+      "glpat_alpha_beta_gamma",
+      "npm_alpha_beta_gamma",
+      "hf_alpha_beta_gamma",
+      "ns.abcdefghijklmnopqrstuvwxyz",
+    ];
+    const text = samples.map((s, i) => `k${i}=${s}`).join(" ");
+    const entities: PIIEntity[] = samples.map((s) => ({
+      entity_type: "COMMON_SECRET",
+      start: text.indexOf(s),
+      end: text.indexOf(s) + s.length,
+      score: 0.99,
+    }));
+    expect(filterAllowlistedEntities(text, entities, [])).toEqual(entities);
+  });
+
+  test("allowlists task IDs and 40-char git SHAs via anchored regex allowlist", () => {
+    const sha = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+    const text = `token: t_64a59823 commit=${sha} real=f4e8d9c0b1a293847566a1b2c3d4e5f6`;
+    const allowlist: AllowlistPattern[] = [
+      { pattern: "t_[0-9a-f]{8}", regex: true },
+      { pattern: "(?=[0-9a-f]*[a-f])(?=[0-9a-f]*[0-9])[0-9a-f]{40}", regex: true },
+    ];
+    const entities: PIIEntity[] = [
+      {
+        entity_type: "COMMON_SECRET",
+        start: text.indexOf("t_64a59823"),
+        end: text.indexOf("t_64a59823") + "t_64a59823".length,
+        score: 0.99,
+      },
+      {
+        entity_type: "COMMON_SECRET",
+        start: text.indexOf(sha),
+        end: text.indexOf(sha) + sha.length,
+        score: 0.99,
+      },
+      {
+        entity_type: "COMMON_SECRET",
+        start: text.indexOf("f4e8d9c0b1a293847566a1b2c3d4e5f6"),
+        end: text.indexOf("f4e8d9c0b1a293847566a1b2c3d4e5f6") + 32,
+        score: 0.99,
+      },
+    ];
+    expect(filterAllowlistedEntities(text, entities, allowlist)).toEqual([entities[2]]);
+  });
+
+  test("exempts lowercase relative source paths but keeps mixed-case, secret-prefixed, traversal, or token-like paths", () => {
+    const samples = [
+      "src/pii/filters.ts",
+      "app/src/secrets/patterns/api-keys.ts",
+      "src/v2/sha256-utils.ts",
+      "AbCdEf12/GhIjKl34.js",
+      "dir/sk_live_abc123.ts",
+      "src/../secrets/key.ts",
+      "src//pii/filters.ts",
+      "a1b2c3d4e5f6/x9y8z7w6v5u4.c",
+    ];
+    const text = samples.join(" ");
+    const entities: PIIEntity[] = samples.map((s) => ({
+      entity_type: "COMMON_SECRET",
+      start: text.indexOf(s),
+      end: text.indexOf(s) + s.length,
+      score: 0.95,
+    }));
+    expect(filterAllowlistedEntities(text, entities, [])).toEqual(entities.slice(3));
+  });
+});

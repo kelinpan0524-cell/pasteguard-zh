@@ -638,6 +638,66 @@ describe("POST /openai/v1/responses", () => {
     const forwardedMeta = seenBody?.client_metadata as Record<string, string>;
     expect(JSON.parse(forwardedMeta["x-codex-turn-metadata"])).toEqual({ turn_id: "t2" });
   });
+
+  test("masks serialized JSON arguments (#279) and dotted shell env keys (#276) on /openai/v1/responses", async () => {
+    const email = "owner@example.com";
+    const argsText =
+      '{"db":"postgres://localhost/app","constructor":false,"user":"bob@example.com"}';
+    let upstreamBody:
+      | {
+          input: Array<{
+            arguments?: string;
+            input?: string;
+            action?: { env?: Record<string, string> };
+          }>;
+        }
+      | undefined;
+    mockAnalyzeRequest.mockResolvedValueOnce({
+      hasPII: true,
+      spanEntities: [
+        [],
+        [],
+        [{ entity_type: "EMAIL_ADDRESS", start: 0, end: email.length, score: 0.99 }],
+      ],
+      allEntities: [{ entity_type: "EMAIL_ADDRESS", start: 0, end: email.length, score: 0.99 }],
+      scanTimeMs: 1,
+    });
+    globalThis.fetch = (async (_target: string | URL | Request, init?: RequestInit) => {
+      upstreamBody = JSON.parse(String(init?.body));
+      return Response.json({ id: "resp_279_276", output: upstreamBody?.input });
+    }) as unknown as typeof fetch;
+
+    const response = await app.request("/openai/v1/responses", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: "openai/gpt-test",
+        input: [
+          { type: "function_call", call_id: "c1", name: "run", arguments: argsText },
+          { type: "custom_tool_call", call_id: "c2", name: "exec", input: "add user" },
+          {
+            type: "local_shell_call",
+            action: { type: "exec", env: { "service.owner[0]": email } },
+          },
+        ],
+      }),
+    });
+
+    expect(response.status).toBe(200);
+    expect(() => JSON.parse(upstreamBody?.input[0].arguments ?? "")).not.toThrow();
+    expect(upstreamBody?.input[0].arguments).toBe(
+      '{"db":"[REDACTED_CONNECTION_STRING]","[REDACTED_CONNECTION_STRING]":false,"[REDACTED_CONNECTION_STRING]":"[REDACTED_CONNECTION_STRING]"}',
+    );
+    expect(upstreamBody?.input[1].input).toBe("add user");
+    expect(upstreamBody?.input[2].action?.env).toEqual({
+      "service.owner[0]": "[[EMAIL_ADDRESS_1]]",
+    });
+
+    const body = (await response.json()) as {
+      output: Array<{ action?: { env?: Record<string, string> } }>;
+    };
+    expect(body.output[2].action?.env).toEqual({ "service.owner[0]": email });
+  });
 });
 
 describe("OpenAI passthrough boundary", () => {
