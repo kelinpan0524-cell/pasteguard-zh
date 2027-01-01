@@ -54,7 +54,8 @@ export function createResponsesUnmaskingStream(
   const encoder = new TextEncoder();
   let lineBuffer = "";
   let streamTerminated = false;
-  let frameHeaderLines: string[] = [];
+  let frameLines: string[] = [];
+  const dataLines: string[] = [];
   const textStreams = new Map<string, TextStreamState>();
   const pendingArguments = new Map<string, ArgumentStreamState>();
   const timeline: TimelineFrame[] = [];
@@ -338,14 +339,6 @@ export function createResponsesUnmaskingStream(
     }
   }
 
-  function flushFrameHeaders(): void {
-    if (frameHeaderLines.length === 0) return;
-    for (const headerLine of frameHeaderLines) {
-      enqueueLine(headerLine);
-    }
-    frameHeaderLines = [];
-  }
-
   function unmaskPayload(
     payload: Record<string, unknown>,
     sawEventHeader: boolean,
@@ -380,26 +373,25 @@ export function createResponsesUnmaskingStream(
     );
   }
 
-  function processLine(line: string): string {
-    if (streamTerminated) return "";
+  function isDataLine(line: string): boolean {
+    return line === "data" || line.startsWith("data:");
+  }
 
-    const cleanLine = line.endsWith("\r") ? line.slice(0, -1) : line;
-    const data = cleanLine.startsWith("data: ")
-      ? cleanLine.slice(6)
-      : cleanLine.startsWith("data:")
-        ? cleanLine.slice(5)
-        : undefined;
+  function dispatchFrame(): void {
+    // Keep the original lines for malformed frames. Emit headers only after any
+    // synthetic text flush, so it cannot steal the following event's type.
+    const lines = frameLines;
+    frameLines = [];
+    if (!dataLines.length) {
+      for (const line of lines) enqueueLine(line);
+      return;
+    }
 
-    if (data === undefined) {
-      if (cleanLine === "") {
-        flushFrameHeaders();
-        enqueueLine(cleanLine);
-      } else {
-        // Hold SSE frame header lines (e.g. `event:`) until the paired `data:` line
-        // arrives so any synthetic flush emitted before `.done` never steals `event:`.
-        frameHeaderLines.push(cleanLine);
-      }
-      return drainTimeline();
+    const data = dataLines.join("\n");
+    dataLines.length = 0;
+    const headers = lines.filter((line) => !isDataLine(line));
+    function flushFrameHeaders(): void {
+      for (const line of headers) enqueueLine(line);
     }
 
     if (data === "[DONE]") {
@@ -409,12 +401,12 @@ export function createResponsesUnmaskingStream(
       flushFrameHeaders();
       enqueueLine("data: [DONE]");
       enqueueLine("");
-      return drainTimeline();
+      return;
     }
 
     try {
       const payload = JSON.parse(data) as unknown;
-      const sawEventHeader = frameHeaderLines.some((header) => header.startsWith("event:"));
+      const sawEventHeader = headers.some((header) => header.startsWith("event:"));
       if (!isRecord(payload)) {
         flushFrameHeaders();
         enqueueEvent(payload as Record<string, unknown>);
@@ -427,11 +419,30 @@ export function createResponsesUnmaskingStream(
         enqueueEvent(unmasked);
       }
     } catch {
-      flushFrameHeaders();
-      enqueueLine(cleanLine);
+      for (const line of lines) enqueueLine(line);
+    }
+  }
+
+  function processLine(line: string): string {
+    if (streamTerminated) return "";
+    const cleanLine = line.endsWith("\r") ? line.slice(0, -1) : line;
+    if (cleanLine === "") {
+      dispatchFrame();
+      enqueueLine("");
+      return drainTimeline();
     }
 
-    return drainTimeline();
+    frameLines.push(cleanLine);
+    if (isDataLine(cleanLine)) {
+      const data = cleanLine.slice(cleanLine.startsWith("data: ") ? 6 : 5);
+      dataLines.push(data);
+      // A terminal sentinel must close even if the upstream never sends another byte.
+      if (dataLines.length === 1 && data === "[DONE]") {
+        dispatchFrame();
+        return drainTimeline();
+      }
+    }
+    return "";
   }
 
   return new ReadableStream({
@@ -471,9 +482,9 @@ export function createResponsesUnmaskingStream(
         let finalOutput = lineBuffer ? processLine(lineBuffer) : "";
         lineBuffer = "";
 
+        if (frameLines.length) dispatchFrame();
         releaseAllArgumentFrames();
         enqueueTextFlush();
-        flushFrameHeaders();
         finalOutput += drainTimeline();
 
         if (finalOutput) {

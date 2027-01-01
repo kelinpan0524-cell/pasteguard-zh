@@ -291,6 +291,48 @@ describe("createResponsesUnmaskingStream", () => {
     expect(events.map((event) => event.sequence_number)).toEqual([1, 2, 3]);
   });
 
+  test("joins folded tool data across reads without joining separate malformed events", async () => {
+    const key = "[[PERSON_7]]";
+    const args = (name: string) => JSON.stringify({ name, note: "[REDACTED_COMMON_SECRET]" });
+    const frame = (name: string) => functionCallDelta("fc", 0, args(name));
+    const folded = frame(key).replace(",", ",\n: keep\ndata:").replaceAll("\n", "\r\n");
+    const broken = frame(key).replace(",", ",\n\ndata:");
+    const requests: Record<string, string>[] = [{ [key]: 'A"B' }, {}];
+    for (const mapping of requests) {
+      const source = createSSEStream([broken, ...folded, "data: [DONE]\n\n"]);
+      const result = await consumeStream(
+        createResponsesUnmaskingStream(source, context(mapping), defaultConfig),
+      );
+      expect(result).toBe(`${broken}: keep\n${frame(mapping[key] ?? key)}data: [DONE]\n\n`);
+    }
+  });
+
+  test("forwards heartbeat and single-line delta while upstream is open", async () => {
+    let upstream!: ReadableStreamDefaultController<Uint8Array>;
+    const source = new ReadableStream<Uint8Array>({
+      start(controller) {
+        upstream = controller;
+      },
+    });
+    const reader = createResponsesUnmaskingStream(source, context({}), defaultConfig).getReader();
+    try {
+      for (const chunk of [": ping\n\n", codexDelta("ok"), "data: [DONE]\n\n"]) {
+        upstream.enqueue(new TextEncoder().encode(chunk));
+        const decoder = new TextDecoder();
+        let received = "";
+        while (!received.endsWith("\n\n")) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          received += decoder.decode(value, { stream: true });
+        }
+        expect(received).toBe(chunk);
+      }
+      expect((await reader.read()).done).toBe(true);
+    } finally {
+      if (upstream.desiredSize) upstream.close();
+    }
+  });
+
   test("passes malformed JSON and done events through", async () => {
     const source = createSSEStream(["data: not-json\n\n", "data: [DONE]\n\n"]);
 
