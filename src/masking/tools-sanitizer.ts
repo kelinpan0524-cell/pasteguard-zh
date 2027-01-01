@@ -85,11 +85,12 @@ function deleteCleanDescCacheEntry(key: string): void {
 }
 
 function buildCleanDescCacheKey(scopeKey: string, text: string): string {
+  // Hash raw UTF-16LE code units so unpaired surrogates never collide with U+FFFD.
   return createHash("sha256")
     .update("clean-tool-desc-v2\0")
     .update(scopeKey)
     .update(`\0${text.length}\0`)
-    .update(text)
+    .update(Buffer.from(text, "utf16le"))
     .digest("hex");
 }
 
@@ -356,7 +357,14 @@ function finalizeNextDescription(state: SanitizeState): string {
   // Track pre-allowlist raw denylist hits (backed by pure-offset raw denylist cache) BEFORE
   // applying exact allowlist, placeholder, and tool-name exemptions so cleanToolDescCache
   // strictly caches descriptions with zero raw hits.
-  const rawUnfilteredDenylisted = findDenylistedEntitiesWithTextHash(out, state.denylist, [], []);
+  const rawUnfilteredDenylisted = findDenylistedEntitiesWithTextHash(
+    out,
+    state.denylist,
+    [],
+    [],
+    undefined,
+    { expectedRevision: state.requestRevision },
+  );
   const rawDenylisted =
     rawUnfilteredDenylisted.length > 0
       ? filterExactAllowlistedEntities(out, rawUnfilteredDenylisted, state.allowlist)
@@ -705,7 +713,13 @@ export async function sanitizeOutboundToolDescriptions<T extends Record<string, 
     [...options.secretsConfig.entities].sort(),
   ]);
   const cleanScopeKey = options.cleanCacheScopeKey
-    ? `${requestRevision}\0${options.cleanCacheScopeKey}\0${secretsScope}\0${getDenylistFingerprint(denylist)}\0${getAllowlistFingerprint(allowlist)}`
+    ? JSON.stringify([
+        requestRevision,
+        options.cleanCacheScopeKey,
+        secretsScope,
+        getDenylistFingerprint(denylist),
+        getAllowlistFingerprint(allowlist),
+      ])
     : undefined;
 
   const state: SanitizeState = {

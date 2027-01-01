@@ -169,10 +169,11 @@ function buildSecretsConfigHeader(revision: number, enabledTypes: ReadonlySet<st
 }
 
 function buildSecretsCacheKey(header: string, textToScan: string): string {
+  // Hash raw UTF-16LE code units so unpaired surrogates never collide with U+FFFD.
   return createHmac("sha256", EPHEMERAL_SECRETS_CACHE_KEY)
     .update(header)
     .update(`\0${textToScan.length}\0`)
-    .update(textToScan)
+    .update(Buffer.from(textToScan, "utf16le"))
     .digest("hex");
 }
 

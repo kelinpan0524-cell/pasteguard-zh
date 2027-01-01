@@ -31,6 +31,8 @@ import {
   clearCompiledFilterCaches,
   extractRequiredLiteralAnchor,
   findDenylistedEntities,
+  getAllowlistFingerprint,
+  getDenylistFingerprint,
   getRawDenylistCacheSnapshotForTest,
   getRawDenylistCacheStats,
   isBenignCommonSecretCodeIdentifier,
@@ -1376,5 +1378,335 @@ describe("Zero-Degradation Cache & Aho-Corasick Denylist Verification", () => {
     // lru-2 MUST have been evicted (triggers a live fetch!).
     await detector.detectPII("lru-2");
     expect(dispatchedTexts).toEqual(["lru-1", "lru-2", "lru-3", "lru-4", "lru-2"]);
+  });
+
+  test("9. P1-01: batch 404/405 sequential fallback isolates item A failure from independent concurrent detectPII(B)", async () => {
+    const cfg = structuredClone(baselineConfig);
+    cfg.pii_detection.enabled = true;
+    cfg.pii_detection.scan_roles = [...ALL_SIX_SCAN_ROLES];
+    cfg.pii_detection.batch_size = 2;
+    cfg.pii_detection.cache_max_entries = 64;
+    cfg.pii_detection.cache_ttl_seconds = 600;
+    setConfigForTest(cfg);
+
+    // (a) 404 fallback: caller B arrives while item A is executing sequentially and then fails with 500.
+    const detector404 = new PIIDetector();
+    let releaseA404: (() => void) | undefined;
+    let aStartedResolve!: () => void;
+    const aStarted = new Promise<void>((resolve) => {
+      aStartedResolve = resolve;
+    });
+
+    globalThis.fetch = mock(async (url: string | URL | Request, init?: RequestInit) => {
+      const urlStr = url.toString();
+      if (urlStr.endsWith("/analyze/batch")) {
+        return new Response("not found", { status: 404, statusText: "Not Found" });
+      }
+      const body = JSON.parse(init?.body as string) as { text: string };
+      if (body.text === "fb404-A") {
+        aStartedResolve();
+        await new Promise<void>((resolve) => {
+          releaseA404 = resolve;
+        });
+        return new Response("boom A", { status: 500, statusText: "Internal Server Error" });
+      }
+      return new Response(
+        JSON.stringify([{ entity_type: "PERSON", start: 0, end: body.text.length, score: 0.96 }]),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }) as unknown as typeof fetch;
+
+    const batch404Promise = detector404.detectPIIMany(["fb404-A", "fb404-B"]);
+    await aStarted;
+    const independentB404 = await detector404.detectPII("fb404-B");
+    expect(independentB404).toEqual([{ entity_type: "PERSON", start: 0, end: 7, score: 0.96 }]);
+    releaseA404?.();
+    await expect(batch404Promise).rejects.toThrow(/500/);
+    expect(detector404.getCacheStats().inFlight).toBe(0);
+
+    // (b) 405 fallback: caller B attaches BEFORE 405 returns; item A later returns 500,
+    // yet pre-attached caller B STILL settles with B's own live result.
+    const detector405 = new PIIDetector();
+    let releaseBatch405: (() => void) | undefined;
+    let batchStartedResolve!: () => void;
+    const batchStarted = new Promise<void>((resolve) => {
+      batchStartedResolve = resolve;
+    });
+
+    globalThis.fetch = mock(async (url: string | URL | Request, init?: RequestInit) => {
+      const urlStr = url.toString();
+      if (urlStr.endsWith("/analyze/batch")) {
+        batchStartedResolve();
+        await new Promise<void>((resolve) => {
+          releaseBatch405 = resolve;
+        });
+        return new Response("method not allowed", {
+          status: 405,
+          statusText: "Method Not Allowed",
+        });
+      }
+      const body = JSON.parse(init?.body as string) as { text: string };
+      if (body.text === "fb405-A") {
+        return new Response("boom A", { status: 500, statusText: "Internal Server Error" });
+      }
+      return new Response(
+        JSON.stringify([{ entity_type: "ORG", start: 0, end: body.text.length, score: 0.94 }]),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }) as unknown as typeof fetch;
+
+    const batch405Promise = detector405.detectPIIMany(["fb405-A", "fb405-B"]);
+    await batchStarted;
+    const preAttachedB405Promise = detector405.detectPII("fb405-B");
+    await Promise.resolve();
+    releaseBatch405?.();
+
+    const preAttachedB405 = await preAttachedB405Promise;
+    expect(preAttachedB405).toEqual([{ entity_type: "ORG", start: 0, end: 7, score: 0.94 }]);
+    await expect(batch405Promise).rejects.toThrow(/500/);
+    expect(detector405.getCacheStats().inFlight).toBe(0);
+  });
+
+  test("10. P1-02: rawDenylistCache honors {cache:false} and blocks stale-revision writes after config reload", async () => {
+    const cfg = structuredClone(baselineConfig);
+    cfg.pii_detection.enabled = true;
+    cfg.pii_detection.scan_roles = [...ALL_SIX_SCAN_ROLES];
+    cfg.pii_detection.cache_max_entries = 64;
+    cfg.pii_detection.cache_ttl_seconds = 600;
+    cfg.masking.denylist = [
+      ...Array.from({ length: 16 }, (_, i) => ({
+        pattern: `P102_PAD_${i}`,
+        type: "ORG_NAME",
+        regex: false,
+      })),
+      { pattern: "P102_OLD_TERM", type: "CUSTOMER_NAME", regex: false },
+    ];
+    setConfigForTest(cfg);
+
+    globalThis.fetch = mock(async () => {
+      return new Response(JSON.stringify([]), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }) as unknown as typeof fetch;
+
+    const detector = new PIIDetector();
+    // (a) Three analyzeRequest(..., { cache: false }) calls must NEVER populate rawDenylistCache or PII cache.
+    for (const content of ["Hit P102_OLD_TERM A", "Hit P102_OLD_TERM B", "Hit P102_OLD_TERM A"]) {
+      const res = await detector.analyzeRequest(
+        { model: "gpt-4o", messages: [{ role: "user", content }] } as OpenAIRequest,
+        openaiExtractor,
+        [],
+        { cache: false },
+      );
+      expect(res.hasPII).toBe(true);
+    }
+    expect(detector.getCacheStats().entries).toBe(0);
+    expect(getRawDenylistCacheStats().entries).toBe(0);
+
+    // (b) Config reload while analyzeRequest is awaiting detector must prevent stale-revision denylist caching.
+    let releaseOldDetector: (() => void) | undefined;
+    let oldDetectorStartedResolve!: () => void;
+    const oldDetectorStarted = new Promise<void>((resolve) => {
+      oldDetectorStartedResolve = resolve;
+    });
+    globalThis.fetch = mock(async () => {
+      oldDetectorStartedResolve();
+      await new Promise<void>((resolve) => {
+        releaseOldDetector = resolve;
+      });
+      return new Response(JSON.stringify([]), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }) as unknown as typeof fetch;
+
+    const staleReqPromise = detector.analyzeRequest(
+      { model: "gpt-4o", messages: [{ role: "user", content: "In-flight P102_OLD_TERM span" }] },
+      openaiExtractor,
+    );
+    await oldDetectorStarted;
+
+    // Reload config with a brand-new denylist before the in-flight request completes.
+    const reloadedCfg = structuredClone(cfg);
+    reloadedCfg.masking.denylist = [
+      ...Array.from({ length: 16 }, (_, i) => ({
+        pattern: `P102_NEW_PAD_${i}`,
+        type: "ORG_NAME",
+        regex: false,
+      })),
+      { pattern: "P102_NEW_TERM", type: "CUSTOMER_NAME", regex: false },
+    ];
+    setConfigForTest(reloadedCfg);
+    expect(detector.getCacheStats().entries).toBe(0);
+    expect(getRawDenylistCacheStats().entries).toBe(0);
+
+    releaseOldDetector?.();
+    const staleRes = await staleReqPromise;
+    expect(staleRes.hasPII).toBe(true);
+    // Neither cache may contain stale-revision entries written under the new revision.
+    expect(detector.getCacheStats().entries).toBe(0);
+    expect(getRawDenylistCacheStats().entries).toBe(0);
+  });
+
+  test("11. P1-03: UTF-16LE cache hashing prevents U+FFFD vs unpaired surrogate (\\uD83D) collisions", async () => {
+    const cfg = structuredClone(baselineConfig);
+    cfg.pii_detection.enabled = true;
+    cfg.pii_detection.scan_roles = [...ALL_SIX_SCAN_ROLES];
+    cfg.masking.denylist = [
+      ...Array.from({ length: 15 }, (_, i) => ({
+        pattern: `P103_PAD_${i}`,
+        type: "ORG_NAME",
+        regex: false,
+      })),
+      { pattern: "\uFFFD", type: "CUSTOM_MARKER", regex: false },
+    ];
+    setConfigForTest(cfg);
+
+    globalThis.fetch = mock(async () => {
+      return new Response(JSON.stringify([]), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }) as unknown as typeof fetch;
+
+    const detector = new PIIDetector();
+    const replacementRes = await detector.analyzeRequest(
+      { model: "gpt-4o", messages: [{ role: "user", content: "\uFFFD" }] },
+      openaiExtractor,
+    );
+    expect(replacementRes.allEntities).toHaveLength(1);
+
+    // Unpaired surrogate \uD83D shares UTF-8 representation with U+FFFD, so UTF-16LE hashing MUST miss cache.
+    const surrogateRes = await detector.analyzeRequest(
+      { model: "gpt-4o", messages: [{ role: "user", content: "\uD83D" }] },
+      openaiExtractor,
+    );
+    expect(surrogateRes.allEntities).toHaveLength(0);
+
+    // Direct findDenylistedEntities, detectSecrets, and tool sanitizer clean cache also separate U+FFFD vs \uD83D.
+    clearCompiledFilterCaches();
+    expect(findDenylistedEntities("\uFFFD", cfg.masking.denylist)).toHaveLength(1);
+    expect(findDenylistedEntities("\uD83D", cfg.masking.denylist)).toHaveLength(0);
+
+    clearSecretsDetectionCache();
+    detectSecrets("\uFFFD", cfg.secrets_detection);
+    detectSecrets("\uD83D", cfg.secrets_detection);
+    expect(getSecretsCacheStats().entries).toBe(2);
+
+    clearCleanToolDescriptionCache();
+    await sanitizeOutboundToolDescriptions(
+      {
+        tools: [
+          { type: "function", function: { name: "t_fffd", description: "clean \uFFFD" } },
+          { type: "function", function: { name: "t_surr", description: "clean \uD83D" } },
+        ],
+      },
+      {
+        denylist: [],
+        secretsConfig: cfg.secrets_detection,
+        cleanCacheScopeKey: "p103-utf16-scope",
+        detectPIIMany: async (texts) => new Map(texts.map((t) => [t, []])),
+      },
+    );
+    expect(getCleanToolDescriptionCacheStats().entries).toBe(2);
+  });
+
+  test("12. P1-04: embedded NUL bytes in pattern/type cannot collide denylist or allowlist fingerprints", () => {
+    const padding: DenylistPattern[] = Array.from({ length: 15 }, (_, i) => ({
+      pattern: `P104_PAD_${i}`,
+      type: "ORG_NAME",
+      regex: false,
+    }));
+    const list: DenylistPattern[] = [
+      ...padding,
+      { pattern: "X", type: "T", regex: false },
+      { pattern: "Y", type: "T", regex: false },
+    ];
+    const sample = "X\0L0\0T\0Y";
+
+    const beforeFp = getDenylistFingerprint(list);
+    const beforeHits = findDenylistedEntities(sample, list);
+    expect(beforeHits.map((e) => [e.start, e.end])).toEqual([
+      [0, 1],
+      [7, 8],
+    ]);
+
+    // Mutate in place to a single rule whose pattern embeds the old NUL delimiter format.
+    list.splice(15, 2, { pattern: "X\0L0\0T\0Y", type: "T", regex: false });
+    const afterFp = getDenylistFingerprint(list);
+    expect(afterFp).not.toBe(beforeFp);
+
+    const afterHits = findDenylistedEntities(sample, list);
+    expect(afterHits.map((e) => [e.start, e.end])).toEqual([[0, 8]]);
+
+    // Same unambiguous boundary guarantee for allowlist fingerprints.
+    const allowA: AllowlistPattern[] = [
+      { pattern: "A", regex: false },
+      { pattern: "B", regex: false },
+    ];
+    const allowB: AllowlistPattern[] = [{ pattern: "A\0L\0B", regex: false }];
+    expect(getAllowlistFingerprint(allowA)).not.toBe(getAllowlistFingerprint(allowB));
+  });
+
+  test("13. P1-05: single-item detectPII coalescing onto an in-flight batch enforces its own detector_timeout without cancelling the batch", async () => {
+    const cfg = structuredClone(baselineConfig);
+    cfg.pii_detection.enabled = true;
+    cfg.pii_detection.scan_roles = [...ALL_SIX_SCAN_ROLES];
+    cfg.pii_detection.batch_size = 2;
+    cfg.pii_detection.detector_timeout = 0.15; // 150ms single timeout, 300ms for 2-item batch
+    cfg.pii_detection.cache_max_entries = 64;
+    cfg.pii_detection.cache_ttl_seconds = 600;
+    setConfigForTest(cfg);
+
+    let batchStartedResolve!: () => void;
+    const batchStarted = new Promise<void>((resolve) => {
+      batchStartedResolve = resolve;
+    });
+
+    globalThis.fetch = mock(async (url: string | URL | Request, init?: RequestInit) => {
+      const urlStr = url.toString();
+      if (urlStr.endsWith("/analyze/batch")) {
+        batchStartedResolve();
+        await new Promise<void>((resolve, reject) => {
+          const timer = setTimeout(resolve, 220);
+          init?.signal?.addEventListener("abort", () => {
+            clearTimeout(timer);
+            reject(init.signal?.reason ?? new DOMException("aborted", "TimeoutError"));
+          });
+        });
+        const body = JSON.parse(init?.body as string) as { texts: string[] };
+        return new Response(
+          JSON.stringify(
+            body.texts.map((t) => [{ entity_type: "PERSON", start: 0, end: t.length, score: 0.9 }]),
+          ),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return originalFetch(url, init);
+    }) as unknown as typeof fetch;
+
+    const detector = new PIIDetector();
+    const batchPromise = detector.detectPIIMany(["slow-batch-A", "slow-batch-B"]);
+    await batchStarted;
+
+    const t0 = Date.now();
+    await expect(detector.detectPII("slow-batch-B")).rejects.toMatchObject({
+      name: "TimeoutError",
+    });
+    const waiterElapsedMs = Date.now() - t0;
+    expect(waiterElapsedMs).toBeGreaterThanOrEqual(120);
+    expect(waiterElapsedMs).toBeLessThan(215);
+
+    // Original 2-item batch (300ms budget) MUST NOT have been cancelled by the single waiter's timeout.
+    const batchResult = await batchPromise;
+    expect(batchResult.get("slow-batch-A")).toEqual([
+      { entity_type: "PERSON", start: 0, end: 12, score: 0.9 },
+    ]);
+    expect(batchResult.get("slow-batch-B")).toEqual([
+      { entity_type: "PERSON", start: 0, end: 12, score: 0.9 },
+    ]);
+    expect(detector.getCacheStats().inFlight).toBe(0);
+    expect(detector.getCacheStats().entries).toBe(2);
   });
 });

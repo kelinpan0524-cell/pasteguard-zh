@@ -134,11 +134,24 @@ const allowlistFingerprintCache = new WeakMap<
   AllowlistFingerprintEntry
 >();
 
-// Pure-offset, zero-raw-text LRU cache: sha256(version, denylistDigest, textLen, textHash) -> PIIEntity[]
+// Pure-offset, zero-raw-text LRU cache: sha256(JSON([version, denylistDigest, textLen, utf16Hash])) -> PIIEntity[]
 // Stores ONLY pre-allowlist, pre-placeholder `{ entity_type, start, end, score }` offsets.
 const rawDenylistCache = new Map<string, RawDenylistCacheEntry>();
 let rawDenylistCacheBytes = 0;
 let lastFilterConfigRevision = getConfigRevision();
+
+export interface FindDenylistOptions {
+  cache?: boolean;
+  expectedRevision?: number;
+}
+
+/**
+ * Computes a lossless SHA-256 hex digest over raw UTF-16LE code units so unpaired
+ * surrogates (e.g. `\uD83D`) NEVER collide with `U+FFFD` (as UTF-8 encoding does).
+ */
+export function computeUtf16TextHash(text: string): string {
+  return createHash("sha256").update(Buffer.from(text, "utf16le")).digest("hex");
+}
 
 function setBoundedCache<K, V>(cache: Map<K, V>, key: K, value: V): void {
   if (cache.size >= MAX_COMPILED_REGEX_CACHE) {
@@ -178,7 +191,11 @@ function isValidCachedEntity(value: unknown): value is PIIEntity {
 }
 
 function estimateRawDenylistBytes(key: string, entities: readonly PIIEntity[]): number {
-  return key.length * 2 + 64 + entities.length * 96;
+  let bytes = key.length * 2 + 64;
+  for (let i = 0; i < entities.length; i++) {
+    bytes += 96 + entities[i].entity_type.length * 2;
+  }
+  return bytes;
 }
 
 function deleteRawDenylistCacheEntry(key: string): void {
@@ -655,7 +672,9 @@ function getCompiledDenylistIndex(denylist: readonly DenylistPattern[]): Compile
   const ciPatterns: Array<{ pat: string; ruleIdx: number }> = [];
   const unanchoredIndices: number[] = [];
 
-  const hasher = createHash("sha256").update("denylist-idx-v1\0");
+  // Use line-delimited JSON tuples (JSON escapes `\n`, `\0`, quotes, and unpaired surrogates)
+  // so embedded NUL/control characters in `pattern` or `type` can NEVER collide across rule lists.
+  const hasher = createHash("sha256").update(`${JSON.stringify(["denylist-idx-v2", n])}\n`);
   const useAutomaton = n >= MIN_DENYLIST_AUTOMATON_SIZE;
 
   for (let i = 0; i < n; i++) {
@@ -667,14 +686,7 @@ function getCompiledDenylistIndex(denylist: readonly DenylistPattern[]): Compile
     snapRegex[i] = isRegex;
     snapCi[i] = isCi;
 
-    hasher
-      .update(isRegex ? "R" : "L")
-      .update(isCi ? "1" : "0")
-      .update("\0")
-      .update(type)
-      .update("\0")
-      .update(pattern)
-      .update("\0");
+    hasher.update(`${JSON.stringify([isRegex, isCi, type, pattern])}\n`);
 
     if (!isRegex) {
       rules[i] = { pattern, type, regex: false, caseInsensitive: false, compiledRegex: null };
@@ -751,17 +763,13 @@ export function getAllowlistFingerprint(allowlist: readonly AllowlistPattern[]):
 
   const snapPatterns = new Array<string>(n);
   const snapRegex = new Array<boolean>(n);
-  const hasher = createHash("sha256").update("allowlist-idx-v1\0");
+  const hasher = createHash("sha256").update(`${JSON.stringify(["allowlist-idx-v2", n])}\n`);
   for (let i = 0; i < n; i++) {
     const { pattern, regex } = allowlist[i];
     const isRegex = Boolean(regex);
     snapPatterns[i] = pattern;
     snapRegex[i] = isRegex;
-    hasher
-      .update(isRegex ? "R" : "L")
-      .update("\0")
-      .update(pattern)
-      .update("\0");
+    hasher.update(`${JSON.stringify([isRegex, pattern])}\n`);
   }
   const digest = hasher.digest("hex");
   allowlistFingerprintCache.set(allowlist, { length: n, snapPatterns, snapRegex, digest });
@@ -1139,7 +1147,7 @@ export function subtractPlaceholderOverlaps(
 }
 
 /**
- * Internal helper accepting a precomputed SHA-256 hex digest of `text` so callers
+ * Internal helper accepting a precomputed UTF-16LE SHA-256 hex digest of `text` so callers
  * that already hashed `text` (e.g. `PIIDetector.analyzeRequest`) avoid hashing large
  * spans twice. Always recomputes allowlist and request-scoped `knownPlaceholders`.
  */
@@ -1149,25 +1157,27 @@ export function findDenylistedEntitiesWithTextHash(
   knownPlaceholders: readonly string[] = [],
   allowlist: AllowlistPattern[] = [],
   textHash?: string,
+  options?: FindDenylistOptions,
 ): PIIEntity[] {
   if (denylist.length === 0 || !text) return [];
 
-  const revision = syncFilterConfigRevision();
+  const currentRevision = syncFilterConfigRevision();
   const index = getCompiledDenylistIndex(denylist);
+  const useCache =
+    index.useAutomaton &&
+    options?.cache !== false &&
+    (options?.expectedRevision === undefined || options.expectedRevision === currentRevision);
 
   let rawMatches: PIIEntity[] | undefined;
-  if (index.useAutomaton) {
-    const resolvedTextHash = textHash ?? createHash("sha256").update(text).digest("hex");
+  if (useCache) {
+    const resolvedTextHash = textHash ?? computeUtf16TextHash(text);
     const cacheKey = createHash("sha256")
-      .update("denylist-raw-v1\0")
-      .update(index.digest)
-      .update(`\0${text.length}\0`)
-      .update(resolvedTextHash)
+      .update(JSON.stringify(["denylist-raw-v2", index.digest, text.length, resolvedTextHash]))
       .digest("hex");
     rawMatches = readRawDenylistCache(cacheKey);
     if (rawMatches === undefined) {
       rawMatches = scanRawDenylist(text, index);
-      writeRawDenylistCache(cacheKey, rawMatches, revision);
+      writeRawDenylistCache(cacheKey, rawMatches, options?.expectedRevision ?? currentRevision);
     }
   } else {
     rawMatches = scanRawDenylist(text, index);

@@ -3,6 +3,7 @@ import { type Config, getConfig, getConfigRevision } from "../config";
 import { HEALTH_CHECK_TIMEOUT_MS } from "../constants/timeouts";
 import type { RequestExtractor } from "../masking/types";
 import {
+  computeUtf16TextHash,
   filterAllowlistedEntities,
   findDenylistedEntitiesWithTextHash,
   findLocalProfilePathEntities,
@@ -64,6 +65,11 @@ interface Deferred<T> {
   resolve: (value: T) => void;
   reject: (error: unknown) => void;
   settled: boolean;
+}
+
+interface InFlightEntry {
+  promise: Promise<PIIEntity[]>;
+  waiters: number;
 }
 
 type PIIDetectionConfig = Config["pii_detection"];
@@ -142,12 +148,38 @@ function isValidEntityList(value: unknown): value is PIIEntity[] {
   return Array.isArray(value) && value.every(isValidEntity);
 }
 
+function awaitWithTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+  if (!(timeoutMs > 0)) {
+    return promise;
+  }
+  const boundedMs = Math.min(timeoutMs, MAX_ABORT_TIMEOUT_MS);
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new DOMException("The operation was aborted due to timeout", "TimeoutError"));
+    }, boundedMs);
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (error) => {
+        clearTimeout(timer);
+        reject(error);
+      },
+    );
+  });
+}
+
 function estimateCacheEntryBytes(key: string, entities: readonly PIIEntity[]): number {
-  return key.length * 2 + 64 + entities.length * 96;
+  let bytes = key.length * 2 + 64;
+  for (let i = 0; i < entities.length; i++) {
+    bytes += 96 + entities[i].entity_type.length * 2;
+  }
+  return bytes;
 }
 
 function computeTextHash(text: string): string {
-  return createHash("sha256").update(text).digest("hex");
+  return computeUtf16TextHash(text);
 }
 
 function buildCacheKeyFromTextHash(
@@ -222,7 +254,7 @@ function chunkTextsForBatch<T extends { text: string }>(
 
 export class PIIDetector {
   private readonly cache = new Map<string, CacheEntry>();
-  private readonly inFlight = new Map<string, Promise<PIIEntity[]>>();
+  private readonly inFlight = new Map<string, InFlightEntry>();
   private readonly batchUnsupportedUrls = new Set<string>();
   private cacheBytes = 0;
   private lastConfigRevision = getConfigRevision();
@@ -498,6 +530,15 @@ export class PIIDetector {
     }
   }
 
+  private async awaitInFlight(entry: InFlightEntry, timeoutMs: number): Promise<PIIEntity[]> {
+    entry.waiters += 1;
+    try {
+      return cloneEntities(await awaitWithTimeout(entry.promise, timeoutMs));
+    } finally {
+      entry.waiters = Math.max(0, entry.waiters - 1);
+    }
+  }
+
   async detectPII(text: string, options?: DetectPIIOptions): Promise<PIIEntity[]> {
     this.syncConfigRevision();
     const requestRevision = getConfigRevision();
@@ -514,7 +555,7 @@ export class PIIDetector {
     if (canCoalesce) {
       const existing = this.inFlight.get(key);
       if (existing) {
-        return cloneEntities(await existing);
+        return this.awaitInFlight(existing, piiConfig.detector_timeout * 1000);
       }
     }
 
@@ -523,16 +564,17 @@ export class PIIDetector {
       this.writeCache(key, detected, piiConfig, requestRevision, options);
       return detected;
     })();
+    const inFlightEntry: InFlightEntry = { promise: pending, waiters: 0 };
 
     if (canCoalesce) {
       pending.catch(() => {});
-      this.inFlight.set(key, pending);
+      this.inFlight.set(key, inFlightEntry);
     }
 
     try {
       return cloneEntities(await pending);
     } finally {
-      if (canCoalesce && this.inFlight.get(key) === pending) {
+      if (canCoalesce && this.inFlight.get(key) === inFlightEntry) {
         this.inFlight.delete(key);
       }
     }
@@ -566,7 +608,7 @@ export class PIIDetector {
     const textToKey = new Map<string, string>();
     const misses: Array<{ text: string; key: string }> = [];
     const queuedKeys = new Set<string>();
-    const awaitedInFlight = new Map<string, Promise<PIIEntity[]>>();
+    const awaitedInFlight = new Map<string, InFlightEntry>();
 
     for (const text of texts) {
       if (!text || textToKey.has(text)) continue;
@@ -587,6 +629,14 @@ export class PIIDetector {
     if (misses.length > 0 || awaitedInFlight.size > 0) {
       const fetchedByKey = new Map<string, PIIEntity[]>();
       const tasks: Promise<void>[] = [];
+      const singleTimeoutMs = piiConfig.detector_timeout * 1000;
+      const waitTimeoutMs =
+        singleTimeoutMs > 0
+          ? Math.min(
+              singleTimeoutMs * Math.max(1, misses.length + awaitedInFlight.size),
+              MAX_ABORT_TIMEOUT_MS,
+            )
+          : 0;
 
       if (misses.length > 0) {
         tasks.push(
@@ -601,8 +651,8 @@ export class PIIDetector {
       if (awaitedInFlight.size > 0) {
         tasks.push(
           Promise.all(
-            [...awaitedInFlight.entries()].map(async ([key, promise]) => {
-              fetchedByKey.set(key, cloneEntities(await promise));
+            [...awaitedInFlight.entries()].map(async ([key, entry]) => {
+              fetchedByKey.set(key, await this.awaitInFlight(entry, waitTimeoutMs));
             }),
           ).then(() => {}),
         );
@@ -633,6 +683,7 @@ export class PIIDetector {
 
     const detectorUrl = piiConfig.detector_url;
     const batchSize = piiConfig.batch_size ?? DEFAULT_BATCH_SIZE;
+    const singleTimeoutMs = piiConfig.detector_timeout * 1000;
     const hasCustomDetectPII = this.detectPII !== PIIDetector.prototype.detectPII;
     const cacheEnabled = this.isCacheEnabled(piiConfig, options);
     const canCoalesce = !hasCustomDetectPII && cacheEnabled;
@@ -669,13 +720,14 @@ export class PIIDetector {
       if (canCoalesce) {
         const existing = this.inFlight.get(item.key);
         if (existing) {
-          resolved.set(item.key, cloneEntities(await existing));
+          resolved.set(item.key, await this.awaitInFlight(existing, singleTimeoutMs));
           return;
         }
       }
       const deferred = canCoalesce ? createDeferred<PIIEntity[]>() : undefined;
-      if (deferred) {
-        this.inFlight.set(item.key, deferred.promise);
+      const entry = deferred ? { promise: deferred.promise, waiters: 0 } : undefined;
+      if (entry) {
+        this.inFlight.set(item.key, entry);
       }
       try {
         const entities = await scanOneDirect(item);
@@ -686,7 +738,7 @@ export class PIIDetector {
         deferred?.reject(error);
         throw error;
       } finally {
-        if (deferred && this.inFlight.get(item.key) === deferred.promise) {
+        if (entry && this.inFlight.get(item.key) === entry) {
           this.inFlight.delete(item.key);
         }
       }
@@ -709,7 +761,7 @@ export class PIIDetector {
       }
 
       const toDispatch: Array<{ text: string; key: string }> = [];
-      const chunkAwaited = new Map<string, Promise<PIIEntity[]>>();
+      const chunkAwaited = new Map<string, InFlightEntry>();
       for (const item of chunk) {
         if (resolved.has(item.key)) continue;
         if (cacheEnabled) {
@@ -736,20 +788,31 @@ export class PIIDetector {
         chunkTasks.push(
           (async () => {
             // Register singleflight strictly for THIS dispatched batch chunk.
-            const chunkDeferreds = new Map<string, Deferred<PIIEntity[]>>();
+            const chunkRecords = new Map<
+              string,
+              { deferred: Deferred<PIIEntity[]>; entry: InFlightEntry }
+            >();
             if (canCoalesce) {
               for (const item of toDispatch) {
                 if (!this.inFlight.has(item.key)) {
                   const deferred = createDeferred<PIIEntity[]>();
-                  this.inFlight.set(item.key, deferred.promise);
-                  chunkDeferreds.set(item.key, deferred);
+                  const entry: InFlightEntry = { promise: deferred.promise, waiters: 0 };
+                  this.inFlight.set(item.key, entry);
+                  chunkRecords.set(item.key, { deferred, entry });
                 }
               }
             }
+            const clearChunkInFlight = () => {
+              for (const [key, rec] of chunkRecords) {
+                if (this.inFlight.get(key) === rec.entry) {
+                  this.inFlight.delete(key);
+                }
+              }
+            };
             const settleChunkKey = (key: string, entities: PIIEntity[]) => {
               const sanitized = cloneEntities(entities);
               resolved.set(key, sanitized);
-              chunkDeferreds.get(key)?.resolve(sanitized);
+              chunkRecords.get(key)?.deferred.resolve(sanitized);
             };
             try {
               try {
@@ -768,37 +831,57 @@ export class PIIDetector {
                 if (error instanceof BatchEndpointUnsupportedError) {
                   this.markBatchUnsupported(detectorUrl, requestRevision);
                   useBatch = false;
+                  // Unregister whole-chunk in-flight entries immediately so concurrent callers
+                  // arriving during sequential fallback run independently per item.
+                  clearChunkInFlight();
+                  let firstError: unknown;
+                  let hasFirstError = false;
                   for (const item of toDispatch) {
-                    const entities = await scanOneDirect(item);
-                    settleChunkKey(item.key, entities);
+                    const rec = chunkRecords.get(item.key);
+                    if (hasFirstError && (!rec || rec.entry.waiters === 0)) {
+                      continue;
+                    }
+                    try {
+                      await resolveSingleItem(item);
+                      rec?.deferred.resolve(resolved.get(item.key) ?? []);
+                    } catch (itemError) {
+                      rec?.deferred.reject(itemError);
+                      if (!hasFirstError) {
+                        hasFirstError = true;
+                        firstError = itemError;
+                      }
+                    }
+                  }
+                  if (hasFirstError) {
+                    throw firstError;
                   }
                 } else {
                   throw error;
                 }
               }
             } catch (error) {
-              for (const deferred of chunkDeferreds.values()) {
+              for (const { deferred } of chunkRecords.values()) {
                 if (!deferred.settled) {
                   deferred.reject(error);
                 }
               }
               throw error;
             } finally {
-              for (const [key, deferred] of chunkDeferreds) {
-                if (this.inFlight.get(key) === deferred.promise) {
-                  this.inFlight.delete(key);
-                }
-              }
+              clearChunkInFlight();
             }
           })(),
         );
       }
 
       if (chunkAwaited.size > 0) {
+        const chunkWaitTimeoutMs =
+          singleTimeoutMs > 0
+            ? Math.min(singleTimeoutMs * Math.max(1, chunk.length), MAX_ABORT_TIMEOUT_MS)
+            : 0;
         chunkTasks.push(
           Promise.all(
-            [...chunkAwaited.entries()].map(async ([key, promise]) => {
-              resolved.set(key, cloneEntities(await promise));
+            [...chunkAwaited.entries()].map(async ([key, entry]) => {
+              resolved.set(key, await this.awaitInFlight(entry, chunkWaitTimeoutMs));
             }),
           ).then(() => {}),
         );
@@ -847,16 +930,21 @@ export class PIIDetector {
     const allowlist = config.masking.allowlist;
     const denylist = config.masking.denylist;
 
-    // Precompute per-span SHA-256 once so both detector cache and raw denylist cache reuse it.
+    // Precompute per-span UTF-16LE SHA-256 once so both detector cache and raw denylist cache reuse it.
     const spanTextHashes: Array<string | undefined> = new Array(spans.length).fill(undefined);
     const spanKeys: Array<string | null> = new Array(spans.length).fill(null);
     const detectedByKey = new Map<string, PIIEntity[]>();
     const misses: Array<{ text: string; key: string }> = [];
     const queuedMissKeys = new Set<string>();
-    const awaitedInFlight = new Map<string, Promise<PIIEntity[]>>();
+    const awaitedInFlight = new Map<string, InFlightEntry>();
 
     const hasCustomDetectPII = this.detectPII !== PIIDetector.prototype.detectPII;
-    const canCoalesce = !hasCustomDetectPII && this.isCacheEnabled(piiConfig, options);
+    const cacheEnabled = this.isCacheEnabled(piiConfig, options);
+    const canCoalesce = !hasCustomDetectPII && cacheEnabled;
+    const denylistCacheOptions = {
+      cache: cacheEnabled,
+      expectedRevision: requestRevision,
+    };
 
     if (piiConfig.enabled) {
       for (let i = 0; i < spans.length; i++) {
@@ -899,6 +987,14 @@ export class PIIDetector {
 
       if (misses.length > 0 || awaitedInFlight.size > 0) {
         const tasks: Promise<void>[] = [];
+        const singleTimeoutMs = piiConfig.detector_timeout * 1000;
+        const waitTimeoutMs =
+          singleTimeoutMs > 0
+            ? Math.min(
+                singleTimeoutMs * Math.max(1, misses.length + awaitedInFlight.size),
+                MAX_ABORT_TIMEOUT_MS,
+              )
+            : 0;
         if (misses.length > 0) {
           tasks.push(
             this.detectManyUnique(misses, piiConfig, requestRevision, options).then((fetched) => {
@@ -911,8 +1007,8 @@ export class PIIDetector {
         if (awaitedInFlight.size > 0) {
           tasks.push(
             Promise.all(
-              [...awaitedInFlight.entries()].map(async ([key, promise]) => {
-                detectedByKey.set(key, cloneEntities(await promise));
+              [...awaitedInFlight.entries()].map(async ([key, entry]) => {
+                detectedByKey.set(key, await this.awaitInFlight(entry, waitTimeoutMs));
               }),
             ).then(() => {}),
           );
@@ -949,6 +1045,7 @@ export class PIIDetector {
               knownPlaceholders,
               allowlist,
               spanTextHashes[i],
+              denylistCacheOptions,
             )
           : [];
         spanEntities.push(mergeDenylistEntities(nonScannedStrict, denylistedEntities));
@@ -964,6 +1061,7 @@ export class PIIDetector {
               knownPlaceholders,
               allowlist,
               spanTextHashes[i],
+              denylistCacheOptions,
             ),
             profilePathEntities,
           )
