@@ -3,15 +3,22 @@ title: GLiNER
 description: Configure GLiNER models, checkpoints, confidence floors, and offline operation
 ---
 
-[GLiNER](https://github.com/urchade/GLiNER) is PasteGuard's default and currently
-only semantic backend. It detects `PERSON` and `LOCATION`; street addresses are
-also returned as `LOCATION`.
+[GLiNER](https://github.com/urchade/GLiNER) is an **optional** semantic backend
+in PasteGuard-ZH (the default backend is the 35MB `AstrLink Guard` int8 ONNX
+model; see [Semantic Backends](/configuration/semantic-backends)). When enabled,
+GLiNER detects `PERSON` and `LOCATION`; street addresses are also returned as
+`LOCATION`.
 
-The default model is `urchade/gliner_multi_pii-v1`.
+To use GLiNER locally, install the optional `gliner` extra (which pulls CPU-only
+PyTorch from the index configured in `detector/pyproject.toml`) and set
+`DETECTOR_BACKEND=gliner`. The default GLiNER model is
+`urchade/gliner_multi_pii-v1`.
 
 ```bash
-DETECTOR_MODEL=urchade/gliner_small-v2.1 \
-.venv/bin/uvicorn detector.app:app --host 0.0.0.0 --port 5002
+cd detector
+uv sync --locked --extra gliner
+DETECTOR_BACKEND=gliner DETECTOR_MODEL=urchade/gliner_small-v2.1 \
+.venv/bin/uvicorn detector.app:app --host 127.0.0.1 --port 5002
 ```
 
 `DETECTOR_MODEL` accepts a Hugging Face model ID or local directory. Hub models
@@ -86,28 +93,33 @@ way to find the values that suit yours.
 
 ## Docker
 
-The image includes the default model and runs offline. For a custom Hub model,
-enable downloads on first start and persist the cache:
+PasteGuard-ZH's default `docker/Dockerfile` installs only the lightweight
+AstrLink Guard ONNX runtime (zero PyTorch, without `--extra gliner`). To run
+GLiNER inside Docker, build a custom image from `docker/Dockerfile` adding
+`--extra gliner` to `uv sync` (or run the upstream `sgasser/pasteguard` image
+which ships GLiNER by default), then pass `DETECTOR_BACKEND=gliner`:
 
 ```bash
 docker volume create pasteguard-models
 
-docker run --rm -p 3000:3000 \
+docker run --rm -p 127.0.0.1:3000:3000 \
+  -e DETECTOR_BACKEND=gliner \
   -e DETECTOR_MODEL=urchade/gliner_small-v2.1 \
   -e HF_HUB_OFFLINE=0 \
   -e TRANSFORMERS_OFFLINE=0 \
   -e PASTEGUARD_STARTUP_TIMEOUT=600 \
   -v pasteguard-models:/opt/models \
-  ghcr.io/sgasser/pasteguard:latest
+  pasteguard-zh-gliner:latest
 ```
 
-For a local model, mount the directory and use its container path:
+For a local GLiNER model, mount the directory and use its container path:
 
 ```bash
-docker run --rm -p 3000:3000 \
+docker run --rm -p 127.0.0.1:3000:3000 \
+  -e DETECTOR_BACKEND=gliner \
   -e DETECTOR_MODEL=/models/custom-gliner \
   -v /absolute/path/to/custom-gliner:/models/custom-gliner:ro \
-  ghcr.io/sgasser/pasteguard:latest
+  pasteguard-zh-gliner:latest
 ```
 
 ## Settings

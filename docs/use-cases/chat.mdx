@@ -39,13 +39,16 @@ Browser Chat is useful for teams that want AI help with real work but cannot pas
 
 ## Requirements
 
-The extension needs PasteGuard running locally:
+The extension needs PasteGuard-ZH running locally (build `pasteguard-zh:latest` from `docker/Dockerfile`):
 
 ```bash
-docker run --rm -p 3000:3000 ghcr.io/sgasser/pasteguard:latest
+docker build -f docker/Dockerfile -t pasteguard-zh:latest .
+docker run --rm -p 127.0.0.1:3000:3000 \
+  -v "$(pwd)/config.example.yaml:/pasteguard/config.yaml:ro" \
+  pasteguard-zh:latest
 ```
 
-See [Quickstart](/quickstart) for setup details.
+See [Quickstart](/quickstart) and [Installation](/installation) for setup details.
 
 ## Browser extension
 

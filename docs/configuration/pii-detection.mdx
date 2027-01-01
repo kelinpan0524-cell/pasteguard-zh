@@ -19,23 +19,40 @@ pii_detection:
     - IP_ADDRESS
     - VAT_CODE
     - CN_RESIDENT_ID
+    - CN_USCC
+    - BANK_ACCOUNT
+    - COST_FLOOR
+    - SALARY
+    - COMMON_SECRET
+    - UNLISTED_ORG
+    - STORE_NAME
+    - CN_LANDLINE
+    - CN_ADDRESS
 ```
 
 ## Options
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `detector_url` | `http://localhost:5002` | Detector `/analyze` URL |
-| `detector_timeout` | `30` | Timeout in seconds for each detector `/analyze` request. Increase for very large messages; set to `0` to disable |
-| `phone_regions` | `[]` | Optional regions for national-format phone numbers |
-| `score_threshold` | `0.7` | Minimum confidence floor for the semantic labels PERSON and LOCATION (0.0-1.0). Checksum-validated identifiers always score `1.0` and are unaffected |
-| `entities` | See below | Entity types to return |
+| `enabled` | `true` | Enable PII and business-entity detection |
+| `detector_url` | `http://localhost:5002` | Detector `/analyze` base URL |
+| `detector_timeout` | `30` | Timeout in seconds for each detector request. Increase for very large messages; set to `0` to disable |
+| `phone_regions` | `[]` | Optional ISO 3166-1 alpha-2 regions for national-format phone numbers (e.g. `["CN", "US"]`) |
+| `score_threshold` | `0.7` | Minimum confidence floor for semantic detections (0.0–1.0). Deterministic/checksum identifiers score `1.0` and are unaffected |
+| `strict_all_prices` | `false` | When `true`, also detects `STRICT_PRICE` (public sale prices/quotes/contract amounts) and `STRICT_PROFIT` (margins/ACOS) |
+| `cache_max_entries` | `2048` (example configs) | In-memory hash-only LRU cache size for raw detector outputs (set `0` to disable) |
+| `cache_ttl_seconds` | `600` (example configs) | Cache TTL in seconds (set `0` to disable) |
+| `batch_size` | `32` (example configs) | Max unique spans sent per `/analyze/batch` call (1–128) |
+| `entities` | 18 default entities (see below) | Entity types to return |
 
 ## Detector Backend
 
-The detector combines deterministic checks with a semantic backend. GLiNER is
-currently the only backend. See [Semantic Backends](/configuration/semantic-backends)
-and [GLiNER](/configuration/gliner).
+The detector combines deterministic checksum/business rules (`detector/detector/cn_enterprise.py`)
+with a semantic backend. The default backend is the 35MB `AstrLink Guard` int8
+ONNX model (`DETECTOR_BACKEND=astrlink`, zero PyTorch); optional `gliner` and
+deterministic-only `none` are also supported. See
+[Semantic Backends](/configuration/semantic-backends) and
+[GLiNER](/configuration/gliner).
 
 ## Phone Regions
 
@@ -57,19 +74,32 @@ Keep the list focused. More regions can mean more false positives on IDs and tic
 
 ## Entities
 
-| Entity | Examples |
-|--------|----------|
-| `PERSON` | Dr. Sarah Chen, John Smith |
+PasteGuard-ZH ships with **18 default entities** enabled (plus 2 strict-only commercial entities when `strict_all_prices: true`):
+
+| Entity | Examples / Scope |
+|--------|------------------|
+| `PERSON` | Dr. Sarah Chen, 张伟 |
 | `LOCATION` | New York, München |
 | `EMAIL_ADDRESS` | sarah.chen@hospital.org |
 | `PHONE_NUMBER` | +49 171 1234567 |
 | `CREDIT_CARD` | 4111 1111 1111 1111 |
 | `IBAN_CODE` | DE89 3704 0044 0532 0130 00 |
-| `IP_ADDRESS` | 192.168.1.1 |
+| `IP_ADDRESS` | 192.168.1.1 (including CJK-adjacent IPv4/IPv6) |
 | `VAT_CODE` | EU VAT number, e.g. `DE136695976`, `IT00743110157`, `FR40303265045` |
-| `CN_RESIDENT_ID` | Chinese Resident Identity Card number, e.g. `360426199101010071`, `11010519900101007X` |
+| `CN_RESIDENT_ID` | Chinese Resident Identity Card number (18 chars, GB 11643) |
+| `CN_USCC` | Chinese Unified Social Credit Code (18 chars, GB 32100) |
+| `BANK_ACCOUNT` | Context-anchored bank account numbers |
+| `COST_FLOOR` | Factory BOM cost, purchase price, floor price |
+| `SALARY` | Employee salary and bonus figures |
+| `COMMON_SECRET` | Unanchored secrets detected by semantic model (irreversible `[REDACTED_COMMON_SECRET]`) |
+| `UNLISTED_ORG` | Chinese and English company full names |
+| `STORE_NAME` | E-commerce store names |
+| `CN_LANDLINE` | Chinese area-code landline and fax numbers |
+| `CN_ADDRESS` | Chinese detailed street addresses |
+| `STRICT_PRICE` | Public sale prices, quotes, contract amounts (requires `strict_all_prices: true`) |
+| `STRICT_PROFIT` | Gross/net margins, negative margins, ACOS (requires `strict_all_prices: true`) |
 
-Names and locations are multilingual. IBAN, credit card, email, IP, and `+` phone numbers work internationally. `VAT_CODE` requires a country prefix and `CN_RESIDENT_ID` requires all 18 characters; both are validated with `python-stdnum`.
+Names and locations are multilingual. IBAN, credit card, email, IP, and `+` phone numbers work internationally. `VAT_CODE` requires a country prefix and `CN_RESIDENT_ID` requires all 18 characters; both are validated with `python-stdnum`. `CN_USCC` is validated against GB 32100.
 
 ## Score Threshold
 
@@ -105,7 +135,7 @@ masking:
       regex: true
 ```
 
-A literal entry is matched as a substring: a detected value is left unmasked if it contains the entry, or the entry contains it. Set `regex: true` for JavaScript regex syntax — a regex entry must match the **entire** detected value, so `\d{4}` won't unmask a longer number that merely contains four digits.
+A literal allowlist entry exempts a detected value only on exact match or when the detected value appears as a token-bounded literal inside the allowlist pattern (a short allowlist token never unmasks a longer entity containing it, and strict commercial entities `STRICT_PRICE`/`STRICT_PROFIT` are never allowlisted). Against `denylist`, allowlist overrides exact matches (or anchored full-value regex matches). Set `regex: true` for JavaScript regex syntax — a regex entry must match the **entire** detected value, so `\d{4}` won't unmask a longer number that merely contains four digits.
 
 ## Denylist
 
@@ -119,9 +149,11 @@ masking:
     - pattern: 'CUST-\d{6}'
       type: CUSTOMER_ID
       regex: true
+  # Optional: scan additional roles with denylist rules without running the semantic detector on them
+  # denylist_scan_roles: [user, tool, function, mcp, system]
 ```
 
-Patterns are matched literally by default. Set `regex: true` for JavaScript regex syntax — use single quotes in YAML when the pattern contains backslashes. A regex pattern must not match the empty string (use `\d+`, not `\d*`); empty-matching patterns are rejected at startup because they would mask nothing.
+Patterns are matched literally by default. Set `regex: true` for JavaScript regex syntax — use single quotes in YAML when the pattern contains backslashes. A regex pattern must not match the empty string (use `\d+`, not `\d*`); empty-matching patterns are rejected at startup because they would mask nothing. When `denylist_scan_roles` is unset or empty, the denylist follows `pii_detection.scan_roles` (see [Mask Mode](/concepts/mask-mode)).
 
 ## Scan Roles
 
@@ -143,7 +175,7 @@ pii_detection:
 | `assistant` | Assistant responses |
 | `system` | System prompts |
 | `developer` | Developer prompts |
-| `tool` | Tool results, including file reads and shell output |
+| `tool` | Tool results, including file reads and shell output, and the arguments of earlier Chat Completions and Anthropic tool calls |
 | `function` | Legacy OpenAI function results |
 | `mcp` | PasteGuard internal label for MCP tool items, such as Codex `mcp_tool_call` output |
 

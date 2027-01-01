@@ -147,7 +147,9 @@ local:
 
 ## Client Headers
 
-OpenAI, Anthropic, and Codex exclude `x-pasteguard-*`, Open WebUI identity headers (`x-openwebui-user-*`, `x-openwebui-chat-id`), and original host/connection headers. Other headers pass through unmasked.
+OpenAI, Anthropic, and Codex exclude `x-pasteguard-*`, Open WebUI identity headers (`x-openwebui-user-*`, `x-openwebui-chat-id`), the Codex `x-codex-turn-metadata` header, and original host/connection headers. Other headers pass through unmasked.
+
+For OpenAI Responses and Codex requests, PasteGuard also strips `workspaces` (local project folder paths and git remotes) from `client_metadata["x-codex-turn-metadata"]` in the request body while preserving other turn metadata fields.
 
 JSON calls rebuild body headers; passthrough preserves content type, encoding, and length.
 

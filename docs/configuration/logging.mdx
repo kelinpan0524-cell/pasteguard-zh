@@ -101,4 +101,4 @@ Only metadata is logged.
 - The dashboard preview stores only scanned spans (`scan_roles`) after masking; other roles never appear.
 - With `secrets_detection.action: route_local`, content is not logged when secrets are detected.
 - Secret logs store secret types only, never the raw secret value.
-- Placeholders look like `[[EMAIL_ADDRESS_1]]` or `[[API_KEY_SK_1]]`.
+- Placeholders look like `[[EMAIL_ADDRESS_1]]` (or `[[EMAIL_ADDRESS_a1b2c3]]` in `stable_hash` mode) for reversible entities, and `[REDACTED_API_KEY_SK]` for irreversible secrets.

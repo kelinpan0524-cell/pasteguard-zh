@@ -40,6 +40,7 @@ X-PasteGuard-Source: browser-extension
 | `startFrom` | object | No | Counter values to continue numbering from previous calls |
 | `conversation_id` | string | No | Optional conversation ID (1–256 chars) for server-side placeholder persistence when `conversation_persistence.enabled` is `true` |
 | `detect` | array | No | What to detect: `["pii"]`, `["secrets"]`, or `["pii", "secrets"]` (default: both) |
+| `strict_all_prices` | boolean | No | Escalate this request to strict price/margin masking (`STRICT_PRICE` / `STRICT_PROFIT`). Can also be escalated via `X-PasteGuard-Strict-Prices: 1`; cannot downgrade an administrator-enabled strict policy |
 
 ## Response
 
@@ -64,7 +65,7 @@ X-PasteGuard-Source: browser-extension
 | Field | Description |
 |-------|-------------|
 | `masked` | Text with PII/secrets replaced by placeholders |
-| `context` | Mapping of placeholder to original value (for client-side unmasking) |
+| `context` | Mapping of reversible placeholder to original value (for client-side unmasking). Irreversible secret placeholders (`[REDACTED_<TYPE>]`) are never stored in `context` |
 | `counters` | Final counter values per entity type |
 | `entities` | List of detected entities with their placeholders |
 

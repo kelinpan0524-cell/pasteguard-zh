@@ -3,17 +3,22 @@ title: Quickstart
 description: Run PasteGuard locally and connect Browser Chat, Apps & APIs, or Coding Agents
 ---
 
-## 1. Start PasteGuard
+## 1. Start PasteGuard-ZH
+
+Build and run the local all-in-one image (Bun proxy + 35MB AstrLink Guard ONNX detector, zero PyTorch):
 
 ```bash
-docker run --rm -p 3000:3000 ghcr.io/sgasser/pasteguard:latest
+docker build -f docker/Dockerfile -t pasteguard-zh:latest .
+docker run --rm -p 127.0.0.1:3000:3000 \
+  -v "$(pwd)/config.example.yaml:/pasteguard/config.yaml:ro" \
+  pasteguard-zh:latest
 ```
 
-PasteGuard runs on `http://localhost:3000`. Open `http://localhost:3000/health` to
+PasteGuard-ZH runs on `http://127.0.0.1:3000`. Open `http://127.0.0.1:3000/health` to
 check the service. The dashboard is disabled by default.
 
 <Note>
-For custom configuration, Docker Compose, or persistent logs, see [Installation](/installation).
+For custom configuration (`config.zh-enterprise.example.yaml`), native Bun + `uv` setup, Docker Compose, or persistent logs, see [Installation](/installation). PasteGuard-ZH is derived from upstream [sgasser/pasteguard](https://github.com/sgasser/pasteguard) (Apache-2.0).
 </Note>
 
 ## 2. Choose Your Path

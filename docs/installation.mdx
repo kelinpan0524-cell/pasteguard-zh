@@ -3,107 +3,96 @@ title: Installation
 description: Docker image and deployment options
 ---
 
-PasteGuard ships as a single all-in-one Docker image — the Bun proxy and the PII
-detector (deterministic checks plus a semantic backend) run together in one
-container. GLiNER is included as the default backend. No build step required.
+PasteGuard-ZH ships an all-in-one `docker/Dockerfile` that bundles the Bun proxy
+and the PII/business detector (deterministic checks, Chinese 3-tier business
+rules, and the 35MB `AstrLink Guard` int8 ONNX backend — zero PyTorch) in a
+single nonroot container.
 
-## Docker Image
+<Note>
+PasteGuard-ZH is derived from upstream [sgasser/pasteguard](https://github.com/sgasser/pasteguard) (Apache-2.0). Build `pasteguard-zh:latest` locally from `docker/Dockerfile` rather than pulling the upstream GLiNER image (`ghcr.io/sgasser/pasteguard`).
+</Note>
 
+## Build the Docker Image
+
+```bash
+docker build -f docker/Dockerfile -t pasteguard-zh:latest .
 ```
-ghcr.io/sgasser/pasteguard
-```
 
-| Tag | Description |
-|-----|-------------|
-| `latest` | Latest release |
-| `X.Y.Z` | Pinned release version |
-
-Detection is multilingual and language-agnostic — one model finds entities
-regardless of the language the text is written in, so there are no per-language
-image variants.
+The build fetches and SHA-256 verifies all 4 `QuantumNous/astrlink-guard` ONNX
+model files into `/opt/models`, sets `ORT_DISABLE_TELEMETRY=1`, and runs an
+offline startup/inference smoke test as nonroot UID `65532`.
 
 ## Quick Start
 
 ```bash
-docker run --rm -p 3000:3000 ghcr.io/sgasser/pasteguard:latest
+docker run --rm -p 127.0.0.1:3000:3000 \
+  -v "$(pwd)/config.example.yaml:/pasteguard/config.yaml:ro" \
+  pasteguard-zh:latest
 ```
 
-PasteGuard runs on `http://localhost:3000`. Open
-[http://localhost:3000/health](http://localhost:3000/health) to check the service.
+PasteGuard-ZH runs on `http://127.0.0.1:3000`. Open
+[http://127.0.0.1:3000/health](http://127.0.0.1:3000/health) to check the service.
 The dashboard is disabled by default. Enable it with `dashboard.enabled: true`
 in a mounted `config.yaml`; see [dashboard configuration](/configuration/overview#dashboard).
 
 <Note>
-The first start loads the detection model and can take a little longer; the
-container reports healthy once both the proxy and the detector are ready.
+The container reports healthy once both the Bun proxy and the AstrLink ONNX
+detector are ready.
 </Note>
-
-## Detector startup crash in 0.9.3
-
-The 0.9.3 image can terminate the detector with `SIGSEGV` while importing ONNX
-Runtime 1.29.0. Its telemetry initialization fails in the runtime image, which
-has no shell. The proxy then reports HTTP 503 from `/health`.
-
-For an existing 0.9.3 deployment, disable ONNX Runtime telemetry:
-
-```bash
-docker run --rm -p 3000:3000 -e ORT_DISABLE_TELEMETRY=1 \
-  ghcr.io/sgasser/pasteguard:0.9.3
-```
-
-With Docker Compose, add this to the `pasteguard` service and recreate the
-container with `docker compose up -d --force-recreate pasteguard`:
-
-```yaml
-environment:
-  ORT_DISABLE_TELEMETRY: "1"
-```
-
-Images built from the current Dockerfile set this automatically. GLiNER
-detection remains enabled. The build also checks real detector startup and
-inference in the offline runtime as the same nonroot user that runs the service.
 
 ## Production Setup
 
-For persistent logs and custom configuration:
+For persistent logs, custom configuration, and Chinese enterprise defaults (from a cloned repo root so `docker/Dockerfile` can copy `config.example.yaml` during the build):
 
 ```bash
-# Download config
-curl -O https://raw.githubusercontent.com/sgasser/pasteguard/main/config.example.yaml
-mv config.example.yaml config.yaml
+# Copy a config template if not already present (keep real configs/wordlists outside Git; preserve config.example.yaml for docker build)
+# For container use, ensure server.host is 0.0.0.0 and server.port is 3000
+if [ ! -e config.yaml ]; then cp config.example.yaml config.yaml; fi
 
-# Create data directory
+# Create data directory (container runs as nonroot UID 65532)
 mkdir -p data
+# On Linux hosts, grant UID 65532 read access to config.yaml and write access to data/:
+#   sudo chown 65532:65532 config.yaml data && sudo chmod 600 config.yaml && sudo chmod 700 data
 
-# Run with persistence
-docker run -d --name pasteguard --restart unless-stopped -p 3000:3000 \
-  -v ./config.yaml:/pasteguard/config.yaml:ro \
-  -v ./data:/pasteguard/data \
-  ghcr.io/sgasser/pasteguard:latest
+# Build and run with persistence (bound to loopback on the host;
+# export PASTEGUARD_HASH_SALT and PASTEGUARD_POLICY_TOKEN in your shell first)
+docker build -f docker/Dockerfile -t pasteguard-zh:latest .
+docker run -d --name pasteguard-zh --restart unless-stopped \
+  -p 127.0.0.1:3000:3000 \
+  -v "$(pwd)/config.yaml:/pasteguard/config.yaml:ro" \
+  -v "$(pwd)/data:/pasteguard/data" \
+  -e PASTEGUARD_HASH_SALT \
+  -e PASTEGUARD_POLICY_FILE=/pasteguard/data/config.yaml.privacy-policy \
+  -e PASTEGUARD_POLICY_TOKEN \
+  pasteguard-zh:latest
 ```
 
 This gives you:
-- **Custom config** — edit `config.yaml` to change detection settings
-- **Persistent logs** — request history in `data/pasteguard.db` survives restarts
+- **Custom config** — edit `config.yaml` (or `config.zh-enterprise.example.yaml`) to tune detection and masking rules
+- **Persistent logs & policy** — request history in `data/pasteguard.db` and saved privacy policies survive restarts
 - **Auto-restart** — the container restarts automatically
 
-Or with Docker Compose:
+Or with Docker Compose (prepare `config.yaml` and `data/` above first so Docker does not mount `./config.yaml` as an empty directory, then build `pasteguard-zh:latest` locally from `docker/Dockerfile`):
 
 ```bash
-curl -O https://raw.githubusercontent.com/sgasser/pasteguard/main/docker-compose.yml
-docker compose up -d
+if [ ! -e config.yaml ]; then cp config.example.yaml config.yaml; fi
+mkdir -p data
+docker compose up -d --build
 ```
 
 ## Languages and phone numbers
 
 Detection is multilingual and needs no per-language configuration. Configure
 `phone_regions` only if you need national-format phone numbers without a `+`
-country prefix — see [PII Detection Config](/configuration/pii-detection).
+country prefix (for example `["CN", "US"]`) — see
+[PII Detection Config](/configuration/pii-detection).
 
 ## Detector Models
 
-The image includes `urchade/gliner_multi_pii-v1` and loads it offline by
-default. Custom Hugging Face and local models are documented under
+The default image bundles the 35MB `QuantumNous/astrlink-guard` int8 ONNX model
+in `/opt/models` and loads it offline without PyTorch. Optional GLiNER and
+deterministic-only (`none`) modes are documented under
+[Semantic Backends](/configuration/semantic-backends) and
 [GLiNER](/configuration/gliner).
 
 ## Environment Variables
@@ -112,10 +101,14 @@ default. Custom Hugging Face and local models are documented under
 |----------|---------|-------------|
 | `DETECTOR_URL` | `http://localhost:5002` | Where the proxy reaches the detector. In the all-in-one image this is in-container and rarely changed; override it to point at an external detector. |
 | `DETECTOR_TIMEOUT` | `30` | Seconds to wait for each detector `/analyze` request when using the example config. Increase for very large messages; set to `0` to disable. |
-| `DETECTOR_BACKEND` | `gliner` | Semantic detector backend. GLiNER is currently the only supported value. |
-| `DETECTOR_MODEL` | `urchade/gliner_multi_pii-v1` | Hugging Face model ID or local model directory used by the detector. |
-| `ORT_DISABLE_TELEMETRY` | `1` (Docker) | Disables ONNX Runtime telemetry before import; required by ONNX Runtime 1.29.0 in the shell-free runtime. |
-| `PASTEGUARD_STARTUP_TIMEOUT` | `180` | Seconds to wait for the detector to become ready at startup |
+| `DETECTOR_BACKEND` | `astrlink` | Semantic detector backend (`astrlink`, `gliner`, or `none`). |
+| `DETECTOR_MODEL` | `QuantumNous/astrlink-guard` (`/opt/models` in Docker) | Model ID or local model directory used by the active backend. |
+| `ASTRLINK_CACHE_DIR` | `/opt/models` (Docker) | Local cache directory for SHA-256 verified AstrLink Guard ONNX files. |
+| `PASTEGUARD_HASH_SALT` | Random per process | Fixed secret salt required for `masking.placeholder_mode: stable_hash` so placeholders stay restorable across restarts. |
+| `PASTEGUARD_POLICY_TOKEN` | — | Bearer token for `POST /api/policy` and `POST /api/policy/reload` (falls back to `dashboard.auth`; fail-closed `403` when neither is set). |
+| `PASTEGUARD_POLICY_FILE` | `<config>.privacy-policy` | Persisted path for runtime balanced/strict policy selection. |
+| `ORT_DISABLE_TELEMETRY` | `1` (Docker) | Disables ONNX Runtime telemetry before import in the shell-free nonroot runtime. |
+| `PASTEGUARD_STARTUP_TIMEOUT` | `180` | Seconds to wait for the detector to become ready at startup. |
 
 ## Next Steps
 

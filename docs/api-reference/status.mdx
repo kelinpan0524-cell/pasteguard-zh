@@ -66,7 +66,7 @@ curl http://localhost:3000/info
 ```json
 {
   "name": "PasteGuard",
-  "version": "0.8.0",
+  "version": "0.13.1",
   "description": "Privacy proxy for LLMs",
   "mode": "mask",
   "providers": {
@@ -84,7 +84,26 @@ curl http://localhost:3000/info
     "phone_regions": [],
     "detector_timeout": 30,
     "score_threshold": 0.7,
-    "entities": ["PERSON", "EMAIL_ADDRESS", "PHONE_NUMBER"]
+    "entities": [
+      "PERSON",
+      "LOCATION",
+      "EMAIL_ADDRESS",
+      "PHONE_NUMBER",
+      "CREDIT_CARD",
+      "IBAN_CODE",
+      "IP_ADDRESS",
+      "VAT_CODE",
+      "CN_RESIDENT_ID",
+      "CN_USCC",
+      "BANK_ACCOUNT",
+      "COST_FLOOR",
+      "SALARY",
+      "COMMON_SECRET",
+      "UNLISTED_ORG",
+      "STORE_NAME",
+      "CN_LANDLINE",
+      "CN_ADDRESS"
+    ]
   },
   "secrets_detection": {
     "enabled": true,

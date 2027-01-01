@@ -55,6 +55,8 @@ Examples:
 
 `POST /codex/responses` is inspected and logged. Other Codex endpoints are direct pass-through.
 
-## Authentication
+## Authentication & Metadata Privacy
 
 PasteGuard forwards the Codex CLI authorization header. This is different from `/openai/v1`, which is for OpenAI API-key traffic against `https://api.openai.com/v1`.
+
+To protect local repository metadata, PasteGuard drops the `x-codex-turn-metadata` header and strips `workspaces` (local project paths and git remotes) from `client_metadata["x-codex-turn-metadata"]` in the request body while preserving other turn metadata fields.

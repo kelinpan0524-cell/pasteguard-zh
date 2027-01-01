@@ -12,30 +12,42 @@ or checksum, not by language.
 
 ## How it works
 
-- **Deterministic layer** — regex candidates validated by checksum/format (`python-stdnum`, `phonenumbers`). Owns the structured identifiers; every match is validated, not guessed, and scores `1.0`.
-- **Semantic layer** — a loaded backend for names, locations, and street
-  addresses. GLiNER is currently the only enabled backend.
+- **Deterministic & Chinese enterprise layer** — regex candidates validated by checksum/format (`python-stdnum`, `phonenumbers`) plus Chinese 3-tier business rules (`detector/detector/cn_enterprise.py`). Owns structured identifiers and business entities; every deterministic match scores `1.0`.
+- **Semantic layer** — defaults to the 35MB `AstrLink Guard` int8 ONNX backend (`DETECTOR_BACKEND=astrlink`, zero PyTorch), with optional `gliner` (`uv sync --extra gliner`) or deterministic-only `none`.
 
-The detector speaks the `/analyze` HTTP contract, is configured through the
+The detector speaks the `/analyze` and `/analyze/batch` HTTP contract, is configured through the
 `detector_url` setting, and runs as a separate service (see
-[`detector/`](https://github.com/sgasser/pasteguard/tree/main/detector)).
+[`detector/`](https://github.com/kelinpan0524-cell/pasteguard-zh/tree/main/detector), derived from upstream `sgasser/pasteguard`).
 Backend selection does not change the deterministic layer or response contract.
 
 ## Supported Entities
 
-| Entity | Examples |
-|--------|----------|
-| `PERSON` | Dr. Sarah Chen, John Smith |
+PasteGuard-ZH enables **18 default entities** out of the box (plus 2 optional strict-only commercial entities when `strict_all_prices: true`):
+
+| Entity | Examples / Scope |
+|--------|------------------|
+| `PERSON` | Dr. Sarah Chen, 张伟 |
 | `LOCATION` | New York, München, Milano |
 | `EMAIL_ADDRESS` | sarah.chen@hospital.org |
 | `PHONE_NUMBER` | +49 171 1234567 |
 | `IBAN_CODE` | DE89 3704 0044 0532 0130 00 |
 | `CREDIT_CARD` | 4111 1111 1111 1111 |
-| `IP_ADDRESS` | 192.168.1.1 |
+| `IP_ADDRESS` | 192.168.1.1 (including CJK-adjacent IPv4/IPv6) |
 | `VAT_CODE` | EU VAT number, e.g. `DE136695976`, `IT00743110157`, `FR40303265045` |
-| `CN_RESIDENT_ID` | Chinese Resident Identity Card number, e.g. `360426199101010071`, `11010519900101007X` |
+| `CN_RESIDENT_ID` | Chinese Resident Identity Card number (18 chars, GB 11643) |
+| `CN_USCC` | Chinese Unified Social Credit Code (18 chars, GB 32100) |
+| `BANK_ACCOUNT` | Context-anchored bank account numbers |
+| `COST_FLOOR` | Factory BOM cost, purchase price, floor price |
+| `SALARY` | Employee salary and bonus figures |
+| `COMMON_SECRET` | Unanchored secret tokens detected by semantic model (irreversible `[REDACTED_COMMON_SECRET]`) |
+| `UNLISTED_ORG` | Chinese and English company full names |
+| `STORE_NAME` | E-commerce store names |
+| `CN_LANDLINE` | Chinese area-code landline and fax numbers |
+| `CN_ADDRESS` | Chinese detailed street addresses |
+| `STRICT_PRICE` | Public sale prices, quotes, contract amounts (strict mode only) |
+| `STRICT_PROFIT` | Gross/net margins, negative margins, ACOS (strict mode only) |
 
-Names and locations use the multilingual model. IBAN, credit card, email, and IP work internationally. Phone numbers are `+` international-only by default; set `phone_regions` for local formats. `VAT_CODE` requires a country prefix and `CN_RESIDENT_ID` requires all 18 characters; both are validated with `python-stdnum`.
+Names and locations use the semantic model. IBAN, credit card, email, and IP work internationally. Phone numbers are `+` international-only by default; set `phone_regions` for local formats (e.g. `["CN", "US"]`). `VAT_CODE` requires a country prefix and `CN_RESIDENT_ID` requires all 18 characters; both are validated with `python-stdnum`. `CN_USCC` is validated against the GB 32100 checksum.
 
 ## Languages and phone regions
 
