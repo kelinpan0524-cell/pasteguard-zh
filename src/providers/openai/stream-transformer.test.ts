@@ -963,4 +963,143 @@ describe("createUnmaskingStream", () => {
       .join("");
     expect(JSON.parse(fnArgs)).toEqual({ user: "Jane" });
   });
+
+  test("restores placeholders in multiline folded SSE data events across CRLF and bare CR", async () => {
+    const context = createMaskingContext();
+    context.mapping["[[ORG_NAME_1]]"] = "合成星屿机构";
+
+    const contentPayload = JSON.stringify({
+      id: "chatcmpl-folded-1",
+      object: "chat.completion.chunk",
+      choices: [{ index: 0, delta: { content: "Hi [[ORG_NAME_1]]" }, finish_reason: null }],
+    });
+    const toolPayload = JSON.stringify({
+      id: "chatcmpl-folded-2",
+      object: "chat.completion.chunk",
+      choices: [
+        {
+          index: 0,
+          delta: {
+            tool_calls: [{ index: 0, function: { arguments: '{"org":"[[ORG_NAME_1]]"}' } }],
+          },
+          finish_reason: "tool_calls",
+        },
+      ],
+    });
+    const foldedContent = `data: ${contentPayload.replace(",", ",\r\ndata: ")}\r\n\r\n`;
+    const foldedTool = `data: ${toolPayload.replace(",", ",\rdata:")}\r\r`;
+
+    // Split every CRLF between CR and LF to verify split-CRLF counting.
+    const splitChunks = [...foldedContent.split(/(?<=\r)/), foldedTool, "data: [DONE]\r"];
+    const output = await consumeStream(
+      createUnmaskingStream(createSSEStream(splitChunks), context, defaultConfig),
+    );
+    const events = parseJsonEvents(output);
+
+    expect(events[0].choices[0].delta.content).toBe("Hi 合成星屿机构");
+    expect(JSON.parse(collectToolArguments(events, 0, 0))).toEqual({ org: "合成星屿机构" });
+    expect(output).not.toContain("[[ORG_NAME_1]]");
+    expect(parseDataPayloads(output).at(-1)).toBe("[DONE]");
+  });
+
+  test("keeps dangling EOF headers after synthetic flush in chat completions stream", async () => {
+    const context = createMaskingContext();
+    context.mapping["[[PERSON_1]]"] = "Jane";
+
+    const source = createSSEStream([
+      createSSEEvent({
+        choices: [{ index: 0, delta: { content: "Hi [" }, finish_reason: null }],
+      }),
+      "event: custom\n",
+    ]);
+    const output = await consumeStream(createUnmaskingStream(source, context, defaultConfig));
+    const events = parseJsonEvents(output);
+
+    expect(events.map((event) => event.choices[0].delta.content).join("")).toBe("Hi [");
+    expect(output.trimEnd().endsWith("event: custom")).toBe(true);
+  });
+
+  test("handles single-LF data followed immediately by [DONE] without hanging, preserves metadata headers and untouched big integers", async () => {
+    const context = createMaskingContext();
+    context.mapping["[[ORG_NAME_1]]"] = "合成星屿机构";
+
+    // Case 1: legacy single-LF upstream without blank lines between consecutive deltas & [DONE]
+    let upstreamCancelled = false;
+    const enc = new TextEncoder();
+    const openSource = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(
+          enc.encode(
+            'data: {"choices":[{"delta":{"content":"Hi [[ORG_NAME_1]]"}}]}\n' +
+              'data: {"choices":[{"delta":{"content":" B"}}]}\n' +
+              "data: [DONE]\n",
+          ),
+        );
+      },
+      cancel() {
+        upstreamCancelled = true;
+      },
+    });
+    const openOutput = await consumeStream(
+      createUnmaskingStream(openSource, context, defaultConfig),
+    );
+    expect(upstreamCancelled).toBe(true);
+    expect(
+      parseJsonEvents(openOutput)
+        .map((event) => event.choices[0].delta.content)
+        .join(""),
+    ).toBe("Hi 合成星屿机构 B");
+    expect(parseDataPayloads(openOutput).at(-1)).toBe("[DONE]");
+
+    // Case 2: preserve id/retry headers when text is buffered + preserve untouched big integers
+    const metaOutput = await consumeStream(
+      createUnmaskingStream(
+        createSSEStream([
+          'id: 7\nretry: 5000\ndata: {"choices":[{"delta":{"content":"["}}]}\n\n',
+          'data: {"choices":[{"delta":{"content":"x"}}]}\n\n',
+          'data: {"choices":[],\ndata: "big":9007199254740993}\n\n',
+          'data: {"choices":[{"delta":{"content":"Hi"}}],\ndata: "big":9007199254740993}\n\n',
+        ]),
+        context,
+        defaultConfig,
+      ),
+    );
+    expect(metaOutput).toContain("id: 7\nretry: 5000\n");
+    expect(metaOutput).toContain('"content":"[x"');
+    expect(metaOutput.match(/9007199254740993/g)).toHaveLength(2);
+
+    // Case 3: single-LF incremental streaming before [DONE], separate event headers, and empty data line
+    let liveController!: ReadableStreamDefaultController<Uint8Array>;
+    const liveStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        liveController = controller;
+      },
+    });
+    const liveReader = createUnmaskingStream(liveStream, context, defaultConfig).getReader();
+    const decoder = new TextDecoder();
+    liveController.enqueue(
+      enc.encode(
+        'event: first\ndata: {"choices":[{"index":0,"delta":{"content":"[[ORG_NAME_1]]"}}]}\n',
+      ),
+    );
+    const firstChunk = decoder.decode((await liveReader.read()).value);
+    expect(firstChunk).toBe(
+      'event: first\ndata: {"choices":[{"index":0,"delta":{"content":"合成星屿机构"}}]}\n\n',
+    );
+    liveController.enqueue(
+      enc.encode(
+        'data: "ping"\nevent: second\ndata:\ndata: {"choices":[{"index":0,"delta":{"content":"Bye"}}]}\ndata: [DONE]\n',
+      ),
+    );
+    let rest = "";
+    while (true) {
+      const { done, value } = await liveReader.read();
+      if (done) break;
+      rest += decoder.decode(value, { stream: true });
+    }
+    expect(rest).toContain('data: "ping"\n\n');
+    expect(rest).toContain("event: second\n");
+    expect(rest).toContain('"content":"Bye"');
+    expect(rest.trimEnd().endsWith("data: [DONE]")).toBe(true);
+  });
 });

@@ -8,6 +8,7 @@ import {
 } from "../../masking/extractors/responses";
 import { createRestoreFormatter } from "../../masking/restore-policy";
 import { StreamRestorer } from "../../masking/stream-restorer";
+import { type SSEFrame, SSEFrameParser } from "../sse/frame-parser";
 
 interface ArgumentStreamState {
   restorer: StreamRestorer;
@@ -52,10 +53,9 @@ export function createResponsesUnmaskingStream(
 ): ReadableStream<Uint8Array> {
   const decoder = new TextDecoder();
   const encoder = new TextEncoder();
-  let lineBuffer = "";
   let streamTerminated = false;
-  let frameLines: string[] = [];
-  const dataLines: string[] = [];
+  let needsBlankLineBeforeTextFlush = false;
+  const parser = new SSEFrameParser({ earlyDoneSentinel: true });
   const textStreams = new Map<string, TextStreamState>();
   const pendingArguments = new Map<string, ArgumentStreamState>();
   const timeline: TimelineFrame[] = [];
@@ -169,6 +169,11 @@ export function createResponsesUnmaskingStream(
     textStreams.delete(key);
     const delta = state.restorer.flush();
     if (!delta) return;
+
+    if (needsBlankLineBeforeTextFlush) {
+      enqueueLine("");
+      needsBlankLineBeforeTextFlush = false;
+    }
 
     if (state.sawEventHeader) {
       enqueueLine(`event: ${state.deltaType}`);
@@ -373,31 +378,26 @@ export function createResponsesUnmaskingStream(
     );
   }
 
-  function isDataLine(line: string): boolean {
-    return line === "data" || line.startsWith("data:");
-  }
-
-  function dispatchFrame(): void {
+  function dispatchFrame(frame: SSEFrame): void {
     // Keep the original lines for malformed frames. Emit headers only after any
     // synthetic text flush, so it cannot steal the following event's type.
-    const lines = frameLines;
-    frameLines = [];
-    if (!dataLines.length) {
-      for (const line of lines) enqueueLine(line);
+    if (frame.data === undefined) {
+      for (const line of frame.lines) enqueueLine(line);
       return;
     }
 
-    const data = dataLines.join("\n");
-    dataLines.length = 0;
-    const headers = lines.filter((line) => !isDataLine(line));
     function flushFrameHeaders(): void {
-      for (const line of headers) enqueueLine(line);
+      for (const line of frame.headers) enqueueLine(line);
     }
 
-    if (data === "[DONE]") {
+    if (frame.isDoneSentinel || frame.data === "[DONE]") {
       streamTerminated = true;
       releaseAllArgumentFrames();
       enqueueTextFlush();
+      if (needsBlankLineBeforeTextFlush) {
+        enqueueLine("");
+        needsBlankLineBeforeTextFlush = false;
+      }
       flushFrameHeaders();
       enqueueLine("data: [DONE]");
       enqueueLine("");
@@ -405,8 +405,8 @@ export function createResponsesUnmaskingStream(
     }
 
     try {
-      const payload = JSON.parse(data) as unknown;
-      const sawEventHeader = headers.some((header) => header.startsWith("event:"));
+      const payload = JSON.parse(frame.data) as unknown;
+      const sawEventHeader = frame.headers.some((header) => header.startsWith("event:"));
       if (!isRecord(payload)) {
         flushFrameHeaders();
         enqueueEvent(payload as Record<string, unknown>);
@@ -419,55 +419,37 @@ export function createResponsesUnmaskingStream(
         enqueueEvent(unmasked);
       }
     } catch {
-      for (const line of lines) enqueueLine(line);
+      for (const line of frame.lines) enqueueLine(line);
     }
-  }
-
-  function processLine(line: string): string {
-    if (streamTerminated) return "";
-    if (line === "") {
-      dispatchFrame();
-      enqueueLine("");
-      return drainTimeline();
-    }
-
-    frameLines.push(line);
-    if (isDataLine(line)) {
-      const data = line.slice(line.startsWith("data: ") ? 6 : 5);
-      dataLines.push(data);
-      // A terminal sentinel must close even if the upstream never sends another byte.
-      if (dataLines.length === 1 && data === "[DONE]") {
-        dispatchFrame();
-        return drainTimeline();
-      }
-    }
-    return "";
   }
 
   return new ReadableStream({
     async start(controller) {
       const reader = stream.getReader();
-      let previousEndedWithCR = false;
 
       try {
         while (true) {
           const { done, value } = await reader.read();
           if (done) break;
 
-          let chunk = decoder.decode(value, { stream: true });
+          const chunk = decoder.decode(value, { stream: true });
           if (!chunk) continue;
-          // Dispatch CR immediately; a following LF belongs to the same line ending.
-          if (previousEndedWithCR && chunk.startsWith("\n")) chunk = chunk.slice(1);
-          previousEndedWithCR = chunk.endsWith("\r");
-          lineBuffer += chunk;
-          const lines = lineBuffer.split(/\r\n|[\r\n]/);
-          lineBuffer = lines.pop() ?? "";
 
           let output = "";
-          for (const line of lines) {
-            output += processLine(line);
-            if (streamTerminated) break;
-          }
+          parser.push(chunk, (frame) => {
+            if (streamTerminated) return;
+            dispatchFrame(frame);
+            if (frame.terminatedByBlankLine && !streamTerminated) {
+              enqueueLine("");
+              needsBlankLineBeforeTextFlush = false;
+            } else if (!streamTerminated && frame.data !== undefined) {
+              needsBlankLineBeforeTextFlush = true;
+            }
+            output += drainTimeline();
+            if (streamTerminated) {
+              parser.stop();
+            }
+          });
 
           if (output) {
             controller.enqueue(encoder.encode(output));
@@ -483,13 +465,37 @@ export function createResponsesUnmaskingStream(
           }
         }
 
-        lineBuffer += decoder.decode();
-        let finalOutput = lineBuffer ? processLine(lineBuffer) : "";
-        lineBuffer = "";
+        const tail = decoder.decode();
+        let finalOutput = "";
+        const danglingHeaderLines: string[] = [];
 
-        if (frameLines.length) dispatchFrame();
+        const handleEofFrame = (frame: SSEFrame) => {
+          if (streamTerminated) return;
+          if (!frame.terminatedByBlankLine && frame.data === undefined && frame.lines.length > 0) {
+            // Do not emit an incomplete trailing header block before synthetic text flushes,
+            // otherwise a flushed delta would inherit the dangling `event:` line.
+            danglingHeaderLines.push(...frame.lines);
+            return;
+          }
+          dispatchFrame(frame);
+          if (frame.terminatedByBlankLine && !streamTerminated) {
+            enqueueLine("");
+          } else if (!streamTerminated && frame.data !== undefined) {
+            needsBlankLineBeforeTextFlush = true;
+          }
+          if (streamTerminated) {
+            parser.stop();
+          }
+        };
+
+        if (tail) {
+          parser.push(tail, handleEofFrame);
+        }
+        parser.finish(handleEofFrame);
+
         releaseAllArgumentFrames();
         enqueueTextFlush();
+        for (const line of danglingHeaderLines) enqueueLine(line);
         finalOutput += drainTimeline();
 
         if (finalOutput) {
