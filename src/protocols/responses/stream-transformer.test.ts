@@ -291,6 +291,84 @@ describe("createResponsesUnmaskingStream", () => {
     expect(events.map((event) => event.sequence_number)).toEqual([1, 2, 3]);
   });
 
+  test("joins folded tool data across reads without joining separate malformed events", async () => {
+    const key = "[[PERSON_7]]";
+    const args = (name: string) => JSON.stringify({ name, note: "[REDACTED_COMMON_SECRET]" });
+    const frame = (name: string) => functionCallDelta("fc", 0, args(name));
+    const folded = frame(key).replace(",", ",\n: keep\ndata:").replaceAll("\n", "\r\n");
+    const broken = frame(key).replace(",", ",\n\ndata:");
+    const requests: Record<string, string>[] = [{ [key]: 'A"B' }, {}];
+    for (const mapping of requests) {
+      const source = createSSEStream([broken, ...folded, "data: [DONE]\n\n"]);
+      const result = await consumeStream(
+        createResponsesUnmaskingStream(source, context(mapping), defaultConfig),
+      );
+      expect(result).toBe(`${broken}: keep\n${frame(mapping[key] ?? key)}data: [DONE]\n\n`);
+    }
+  });
+
+  test("dispatches folded item.done on bare CR CR before EOF and counts split CRLF once", async () => {
+    const key = "[[" + "ORG_NAME_abc123]]";
+    const name = "合成星屿机构";
+    const frame = (text: string) =>
+      `event: response.output_item.done\n${dataEvent({
+        type: "response.output_item.done",
+        item: { type: "message", content: [{ type: "output_text", text }] },
+      })}`;
+    const folded = frame(key).replace(",", ",\ndata: ");
+    let upstream!: ReadableStreamDefaultController<Uint8Array>;
+    const source = new ReadableStream<Uint8Array>({
+      start(controller) {
+        upstream = controller;
+      },
+    });
+    const ctx = context({ [key]: name });
+    const reader = createResponsesUnmaskingStream(source, ctx, defaultConfig).getReader();
+    const send = (chunk: string) => upstream.enqueue(new TextEncoder().encode(chunk));
+    try {
+      for (const ending of ["\r\n", "\r"]) {
+        for (const chunk of folded.replaceAll("\n", ending).split(/(?<=\r)/)) send(chunk);
+        let received = "";
+        const decoder = new TextDecoder();
+        while (!received.endsWith("\n\n")) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          received += decoder.decode(value, { stream: true });
+        }
+        expect(received).toBe(frame(name));
+      }
+    } finally {
+      upstream.close();
+    }
+    expect((await reader.read()).done).toBe(true);
+  }, 1000);
+
+  test("forwards heartbeat and single-line delta while upstream is open", async () => {
+    let upstream!: ReadableStreamDefaultController<Uint8Array>;
+    const source = new ReadableStream<Uint8Array>({
+      start(controller) {
+        upstream = controller;
+      },
+    });
+    const reader = createResponsesUnmaskingStream(source, context({}), defaultConfig).getReader();
+    try {
+      for (const chunk of [": ping\n\n", codexDelta("ok"), "data: [DONE]\n\n"]) {
+        upstream.enqueue(new TextEncoder().encode(chunk));
+        const decoder = new TextDecoder();
+        let received = "";
+        while (!received.endsWith("\n\n")) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          received += decoder.decode(value, { stream: true });
+        }
+        expect(received).toBe(chunk);
+      }
+      expect((await reader.read()).done).toBe(true);
+    } finally {
+      if (upstream.desiredSize) upstream.close();
+    }
+  });
+
   test("passes malformed JSON and done events through", async () => {
     const source = createSSEStream(["data: not-json\n\n", "data: [DONE]\n\n"]);
 

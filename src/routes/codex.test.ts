@@ -72,6 +72,60 @@ afterEach(() => {
 });
 
 describe("Codex proxy", () => {
+  test.each(["single", "item", "all"])("restores Responses SSE by event (%s)", async (fold) => {
+    config.masking.placeholder_mode = "stable_hash";
+    config.masking.show_markers = false;
+    const input = "合成星云零号机构";
+    const org = { entity_type: "ORG_NAME", start: 0, end: input.length, score: 0.99 };
+    mockAnalyzeRequest.mockResolvedValueOnce({
+      hasPII: true,
+      spanEntities: [[org]],
+      allEntities: [org],
+      scanTimeMs: 0,
+    });
+    const events = (text: string) => {
+      const item = { type: "message", role: "assistant", content: [{ type: "output_text", text }] };
+      return [
+        { type: "response.output_text.delta", delta: text },
+        { type: "response.output_item.done", item },
+        { type: "response.completed", response: { output: [item] } },
+      ];
+    };
+    let outbound = "";
+    globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+      outbound = String(init?.body);
+      const wire = events(JSON.parse(outbound).input)
+        .map((event) => {
+          const json = JSON.stringify(event);
+          const split = fold === "all" || (fold === "item" && event.item);
+          return `event: ${event.type}\ndata: ${split ? json.replace(",", ",\ndata: ") : json}\n\n`;
+        })
+        .join("");
+      return new Response(wire, { headers: { "Content-Type": "text/event-stream" } });
+    }) as typeof fetch;
+    const res = await app.request("/codex/responses", {
+      method: "POST",
+      body: JSON.stringify({ model: "gpt-5.5", input, stream: true }),
+      headers: { Authorization: "Bearer synthetic", "Content-Type": "application/json" },
+    });
+    expect(res.status).toBe(200);
+    expect(outbound).not.toContain(input);
+    expect(JSON.parse(outbound).input).toMatch(/^\[\[ORG_NAME_[0-9a-f]{6}\]\]$/);
+    const frames = (await res.text()).replaceAll("\r\n", "\n").split("\n\n");
+    expect(frames.pop()).toBe("");
+    const parsed = frames.map((frame) => {
+      const lines = frame.split("\n");
+      const data = lines
+        .filter((line) => line.startsWith("data:"))
+        .map((line) => line.replace(/^data: ?/, ""))
+        .join("\n");
+      const payload = JSON.parse(data);
+      expect(lines[0]).toBe(`event: ${payload.type}`);
+      return payload;
+    });
+    expect(parsed).toEqual(events(input));
+  });
+
   test("inspects and forwards POST /codex/responses to the configured Codex upstream", async () => {
     const calls: CapturedRequest[] = [];
     globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
