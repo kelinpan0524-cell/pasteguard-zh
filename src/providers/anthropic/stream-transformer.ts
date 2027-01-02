@@ -5,6 +5,12 @@ import type { MaskingConfig } from "../../config";
 import type { PlaceholderContext } from "../../masking/context";
 import { createRestoreFormatter } from "../../masking/restore-policy";
 import { StreamRestorer } from "../../masking/stream-restorer";
+import {
+  formatRawSSEFrame,
+  replaceSSEFrameData,
+  type SSEFrame,
+  SSEFrameParser,
+} from "../../protocols/sse/frame-parser";
 
 interface ParsedEvent {
   type?: unknown;
@@ -18,20 +24,13 @@ interface ParsedEvent {
   [key: string]: unknown;
 }
 
-interface DataLine {
-  data: string;
-  start: number;
-  end: number;
-  newline: string;
-}
-
 interface PendingFrame {
   output: string | undefined;
 }
 
 interface PendingToolFrame extends PendingFrame {
-  frame: string;
-  dataLine: DataLine;
+  frame: SSEFrame;
+  data: string;
   event: ParsedEvent;
   fragmentLength: number;
 }
@@ -39,22 +38,6 @@ interface PendingToolFrame extends PendingFrame {
 interface ToolBlockState {
   json: string;
   frames: PendingToolFrame[];
-}
-
-function findDataLine(frame: string): DataLine | undefined {
-  const match = /^data: ?(.*)(\r?\n|$)/m.exec(frame);
-  if (!match) return undefined;
-
-  return {
-    data: match[1],
-    start: match.index,
-    end: match.index + match[0].length,
-    newline: match[2],
-  };
-}
-
-function replaceDataLine(frame: string, dataLine: DataLine, data: string): string {
-  return `${frame.slice(0, dataLine.start)}data: ${data}${dataLine.newline}${frame.slice(dataLine.end)}`;
 }
 
 function replacePartialJsonValue(
@@ -382,11 +365,13 @@ export function createAnthropicUnmaskingStream(
 ): ReadableStream<Uint8Array> {
   const decoder = new TextDecoder();
   const encoder = new TextEncoder();
-  let sseBuffer = "";
   const textRestorers = new Map<number, StreamRestorer>();
   const formatValue = createRestoreFormatter(config);
   const toolBlocks = new Map<number, ToolBlockState>();
   const pendingFrames: PendingFrame[] = [];
+  let lastPendingFrame: PendingFrame | undefined;
+  let lastFrameDropped = false;
+  let lastEmittedOutput = "";
 
   function getTextRestorer(index: number): StreamRestorer {
     let restorer = textRestorers.get(index);
@@ -407,11 +392,36 @@ export function createAnthropicUnmaskingStream(
   return new ReadableStream({
     async start(controller) {
       const reader = source.getReader();
+      const parser = new SSEFrameParser({
+        onSeparatorLF: () => {
+          if (lastFrameDropped) return;
+          if (lastPendingFrame && pendingFrames.includes(lastPendingFrame)) {
+            if (
+              typeof lastPendingFrame.output === "string" &&
+              lastPendingFrame.output.endsWith("\r")
+            ) {
+              lastPendingFrame.output += "\n";
+            }
+            return;
+          }
+          if (lastEmittedOutput.endsWith("\r")) {
+            lastEmittedOutput += "\n";
+            controller.enqueue(encoder.encode("\n"));
+          }
+        },
+      });
+
+      function pushPendingFrame(frame: PendingFrame, dropped = false) {
+        lastPendingFrame = frame;
+        lastFrameDropped = dropped;
+        pendingFrames.push(frame);
+      }
 
       function flushReadyFrames() {
         while (pendingFrames[0]?.output !== undefined) {
           const pending = pendingFrames.shift();
           if (pending?.output) {
+            lastEmittedOutput = pending.output;
             controller.enqueue(encoder.encode(pending.output));
           }
         }
@@ -428,13 +438,13 @@ export function createAnthropicUnmaskingStream(
         const restoredJson = restoreChangedToolJson(state.json);
         if (restoredJson === undefined) {
           for (const pending of state.frames) {
-            pending.output = pending.frame;
+            pending.output = formatRawSSEFrame(pending.frame);
           }
         } else {
           const fragments = distributeJson(restoredJson, state.frames);
           const restoredData = state.frames.map((pending, frameIndex) =>
             replacePartialJsonValue(
-              pending.dataLine.data,
+              pending.data,
               pending.event.delta?.partial_json as string,
               fragments[frameIndex],
             ),
@@ -442,7 +452,7 @@ export function createAnthropicUnmaskingStream(
 
           if (restoredData.some((data) => data === undefined)) {
             for (const pending of state.frames) {
-              pending.output = pending.frame;
+              pending.output = formatRawSSEFrame(pending.frame);
             }
             toolBlocks.delete(index);
             return;
@@ -450,30 +460,25 @@ export function createAnthropicUnmaskingStream(
 
           for (let frameIndex = 0; frameIndex < state.frames.length; frameIndex++) {
             const pending = state.frames[frameIndex];
-            pending.output = replaceDataLine(
-              pending.frame,
-              pending.dataLine,
-              restoredData[frameIndex] as string,
-            );
+            pending.output = replaceSSEFrameData(pending.frame, restoredData[frameIndex] as string);
           }
         }
 
         toolBlocks.delete(index);
       }
 
-      function processFrame(frame: string) {
-        const dataLine = findDataLine(frame);
-        if (!dataLine) {
-          pendingFrames.push({ output: frame });
+      function processFrame(frame: SSEFrame) {
+        if (frame.data === undefined) {
+          pushPendingFrame({ output: formatRawSSEFrame(frame) });
           flushReadyFrames();
           return;
         }
 
         let parsed: ParsedEvent;
         try {
-          parsed = JSON.parse(dataLine.data) as ParsedEvent;
+          parsed = JSON.parse(frame.data) as ParsedEvent;
         } catch {
-          pendingFrames.push({ output: frame });
+          pushPendingFrame({ output: formatRawSSEFrame(frame) });
           flushReadyFrames();
           return;
         }
@@ -487,7 +492,7 @@ export function createAnthropicUnmaskingStream(
           const pending: PendingToolFrame = {
             output: undefined,
             frame,
-            dataLine,
+            data: frame.data,
             event: parsed,
             fragmentLength: parsed.delta.partial_json.length,
           };
@@ -495,7 +500,7 @@ export function createAnthropicUnmaskingStream(
           state.json += parsed.delta.partial_json;
           state.frames.push(pending);
           toolBlocks.set(parsed.index, state);
-          pendingFrames.push(pending);
+          pushPendingFrame(pending);
           flushReadyFrames();
           return;
         }
@@ -509,7 +514,7 @@ export function createAnthropicUnmaskingStream(
               index: parsed.index,
               delta: { type: "text_delta", text: flushedText },
             };
-            pendingFrames.push({
+            pushPendingFrame({
               output: `event: content_block_delta\ndata: ${JSON.stringify(flushEvent)}\n\n`,
             });
           }
@@ -526,7 +531,7 @@ export function createAnthropicUnmaskingStream(
                 index,
                 delta: { type: "text_delta", text: flushedText },
               };
-              pendingFrames.push({
+              pushPendingFrame({
                 output: `event: content_block_delta\ndata: ${JSON.stringify(flushEvent)}\n\n`,
               });
             }
@@ -541,11 +546,12 @@ export function createAnthropicUnmaskingStream(
           const blockIndex = typeof parsed.index === "number" ? parsed.index : 0;
           const processedText = getTextRestorer(blockIndex).restoreChunk(parsed.delta.text);
 
-          if (processedText) {
-            pendingFrames.push({
-              output: replaceDataLine(
+          if (processedText === parsed.delta.text) {
+            pushPendingFrame({ output: formatRawSSEFrame(frame) });
+          } else if (processedText) {
+            pushPendingFrame({
+              output: replaceSSEFrameData(
                 frame,
-                dataLine,
                 JSON.stringify({
                   ...parsed,
                   delta: { ...parsed.delta, text: processedText },
@@ -555,24 +561,13 @@ export function createAnthropicUnmaskingStream(
           } else {
             // Text is buffered for a possible partial placeholder: drop the whole frame.
             // An event line without data is not valid for SSE clients.
-            pendingFrames.push({ output: "" });
+            pushPendingFrame({ output: "" }, true);
           }
         } else {
-          pendingFrames.push({ output: frame });
+          pushPendingFrame({ output: formatRawSSEFrame(frame) });
         }
 
         flushReadyFrames();
-      }
-
-      function processCompleteFrames() {
-        while (true) {
-          const separator = /\r?\n\r?\n/.exec(sseBuffer);
-          if (!separator) return;
-
-          const frameEnd = separator.index + separator[0].length;
-          processFrame(sseBuffer.slice(0, frameEnd));
-          sseBuffer = sseBuffer.slice(frameEnd);
-        }
       }
 
       try {
@@ -580,16 +575,26 @@ export function createAnthropicUnmaskingStream(
           const { done, value } = await reader.read();
           if (done) break;
 
-          sseBuffer += decoder.decode(value, { stream: true });
-          processCompleteFrames();
+          const chunk = decoder.decode(value, { stream: true });
+          if (chunk) {
+            parser.push(chunk, processFrame);
+          }
         }
 
-        sseBuffer += decoder.decode();
-        processCompleteFrames();
-        if (sseBuffer) {
-          processFrame(sseBuffer);
-          sseBuffer = "";
+        const tail = decoder.decode();
+        let danglingHeaderFrame: SSEFrame | undefined;
+        const handleEofFrame = (frame: SSEFrame) => {
+          if (!frame.terminatedByBlankLine && frame.data === undefined && frame.lines.length > 0) {
+            danglingHeaderFrame = frame;
+            return;
+          }
+          processFrame(frame);
+        };
+
+        if (tail) {
+          parser.push(tail, handleEofFrame);
         }
+        parser.finish(handleEofFrame);
 
         for (const index of [...toolBlocks.keys()]) {
           finalizeToolBlock(index);
@@ -604,10 +609,28 @@ export function createAnthropicUnmaskingStream(
               index,
               delta: { type: "text_delta", text: flushed },
             };
-            controller.enqueue(
-              encoder.encode(`event: content_block_delta\ndata: ${JSON.stringify(finalEvent)}\n\n`),
-            );
+            const hasBlankLine =
+              !lastEmittedOutput ||
+              lastEmittedOutput.endsWith("\r\n\r\n") ||
+              lastEmittedOutput.endsWith("\n\n") ||
+              lastEmittedOutput.endsWith("\r\r") ||
+              lastEmittedOutput.endsWith("\r\n\n") ||
+              lastEmittedOutput.endsWith("\n\r\n") ||
+              lastEmittedOutput.endsWith("\r\n\r") ||
+              lastEmittedOutput.endsWith("\n\r");
+            const boundaryPrefix = hasBlankLine
+              ? ""
+              : lastEmittedOutput.endsWith("\n")
+                ? "\n"
+                : "\n\n";
+            const serialized = `${boundaryPrefix}event: content_block_delta\ndata: ${JSON.stringify(finalEvent)}\n\n`;
+            lastEmittedOutput = serialized;
+            controller.enqueue(encoder.encode(serialized));
           }
+        }
+
+        if (danglingHeaderFrame) {
+          controller.enqueue(encoder.encode(formatRawSSEFrame(danglingHeaderFrame)));
         }
 
         controller.close();

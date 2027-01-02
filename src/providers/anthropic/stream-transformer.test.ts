@@ -753,4 +753,136 @@ describe("createAnthropicUnmaskingStream", () => {
     expect(lastTextPos).toBeGreaterThanOrEqual(0);
     expect(lastTextPos).toBeLessThan(messageDeltaPos);
   });
+
+  test("restores placeholders in multiline folded text_delta and input_json_delta SSE events", async () => {
+    const context = createMaskingContext();
+    context.mapping["[[ORG_NAME_1]]"] = "合成星屿机构";
+
+    const textPayload = JSON.stringify({
+      type: "content_block_delta",
+      index: 0,
+      delta: { type: "text_delta", text: "Hi [[ORG_NAME_1]]" },
+    });
+    const toolPayload =
+      '{"type":"content_block_delta","index":1,"big":9007199254740993,"delta":{"type":"input_json_delta","partial_json":"{\\"org\\":\\"[[ORG_NAME_1]]\\"}"}}';
+    const foldedText = `event: content_block_delta\r\ndata: ${textPayload.replace(",", ",\r\ndata: ")}\r\n\r\n`;
+    const foldedTool = `event: content_block_delta\r\ndata: ${toolPayload.replace(",", ",\r\ndata: ")}\r\n\r\n`;
+    const stopTool = createBlockStop(1).replaceAll("\n", "\r");
+
+    const chunks = [...foldedText.split(/(?<=\r)/), ...foldedTool.split(/(?<=\r)/), stopTool];
+    const result = await consumeStream(
+      createAnthropicUnmaskingStream(createSSEStream(chunks), context, defaultConfig),
+    );
+
+    const parsedFrames = result
+      .replaceAll("\r\n", "\n")
+      .replaceAll("\r", "\n")
+      .split("\n\n")
+      .filter(Boolean)
+      .map((frame) => {
+        const data = frame
+          .split("\n")
+          .filter((line) => line.startsWith("data:"))
+          .map((line) => line.replace(/^data: ?/, ""))
+          .join("\n");
+        return JSON.parse(data) as {
+          type: string;
+          index?: number;
+          delta?: { type?: string; text?: string; partial_json?: string };
+        };
+      });
+
+    expect(parsedFrames[0].delta?.text).toBe("Hi 合成星屿机构");
+    expect(JSON.parse(parsedFrames[1].delta?.partial_json ?? "")).toEqual({
+      org: "合成星屿机构",
+    });
+    expect(result).toContain('"big":9007199254740993');
+    expect(result).not.toContain("[[ORG_NAME_1]]");
+  });
+
+  test("separates EOF synthetic text flush from unterminated text_delta and dangling headers", async () => {
+    const context = createMaskingContext();
+    context.mapping["[[ORG_NAME_1]]"] = "合成星屿机构";
+
+    const unterminated = `event: content_block_delta\ndata: ${JSON.stringify({
+      type: "content_block_delta",
+      index: 0,
+      delta: { type: "text_delta", text: "Hello [[ORG" },
+    })}\n`;
+    const out1 = await consumeStream(
+      createAnthropicUnmaskingStream(createSSEStream([unterminated]), context, defaultConfig),
+    );
+    const frames1 = out1.split("\n\n").filter(Boolean);
+    expect(frames1).toHaveLength(2);
+    expect(
+      frames1
+        .map((frame) => {
+          const data = frame
+            .split("\n")
+            .filter((line) => line.startsWith("data:"))
+            .map((line) => line.replace(/^data: ?/, ""))
+            .join("\n");
+          return (JSON.parse(data) as { delta: { text: string } }).delta.text;
+        })
+        .join(""),
+    ).toBe("Hello [[ORG");
+
+    const dangling = `${createTextDelta("Hi [", 0)}event: message_stop\n`;
+    const out2 = await consumeStream(
+      createAnthropicUnmaskingStream(createSSEStream([dangling]), context, defaultConfig),
+    );
+    expect(out2.trimEnd().endsWith("event: message_stop")).toBe(true);
+    expect(
+      parseDataEvents(out2)
+        .map((event) => event.delta?.text ?? "")
+        .join(""),
+    ).toBe("Hi [");
+
+    // Bare CR and single CRLF at EOF before synthetic flush must both produce a blank-line boundary
+    for (const ending of ["\r", "\r\n"]) {
+      const payload = JSON.stringify({
+        type: "content_block_delta",
+        index: 0,
+        delta: { type: "text_delta", text: "Hi [" },
+      }).replace(',"index"', `,${ending}data: "index"`);
+      const out = await consumeStream(
+        createAnthropicUnmaskingStream(
+          createSSEStream([`data: ${payload}${ending}`]),
+          context,
+          defaultConfig,
+        ),
+      );
+      const events = out
+        .replaceAll("\r\n", "\n")
+        .replaceAll("\r", "\n")
+        .split("\n\n")
+        .filter(Boolean)
+        .map((frame) => {
+          const data = frame
+            .split("\n")
+            .filter((line) => line.startsWith("data:"))
+            .map((line) => line.replace(/^data: ?/, ""))
+            .join("\n");
+          return (JSON.parse(data) as { delta: { text: string } }).delta.text;
+        });
+      expect(events).toEqual(["Hi ", "["]);
+    }
+
+    // Split CRLF blank-line separator preserves exact bytes; untouched multiline text preserves big ints
+    const splitPing = await consumeStream(
+      createAnthropicUnmaskingStream(
+        createSSEStream(['event: ping\r\ndata: {"type":"ping"}\r\n\r', "\n"]),
+        context,
+        defaultConfig,
+      ),
+    );
+    expect(splitPing).toBe('event: ping\r\ndata: {"type":"ping"}\r\n\r\n');
+
+    const bigIntText =
+      'data: {"type":"content_block_delta",\ndata: "big":9007199254740993,"index":0,"delta":{"type":"text_delta","text":"Hi"}}\n\n';
+    const bigIntOut = await consumeStream(
+      createAnthropicUnmaskingStream(createSSEStream([bigIntText]), context, defaultConfig),
+    );
+    expect(bigIntOut).toBe(bigIntText);
+  });
 });

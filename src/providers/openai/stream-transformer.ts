@@ -2,6 +2,7 @@ import type { MaskingConfig } from "../../config";
 import type { PlaceholderContext } from "../../masking/context";
 import { createRestoreFormatter } from "../../masking/restore-policy";
 import { StreamRestorer } from "../../masking/stream-restorer";
+import { type SSEFrame, SSEFrameParser } from "../../protocols/sse/frame-parser";
 import type { OpenAIContentPart } from "../../utils/content";
 
 type EventMetadata = Record<string, unknown>;
@@ -60,7 +61,7 @@ export function createUnmaskingStream(
 ): ReadableStream<Uint8Array> {
   const decoder = new TextDecoder();
   const encoder = new TextEncoder();
-  let lineBuffer = "";
+  const parser = new SSEFrameParser({ earlyDoneSentinel: true, flushCompleteJson: true });
   const contentRestorers = new Map<number, StreamRestorer>();
   const reasoningRestorers = new Map<number, StreamRestorer>();
   const argumentChannelsByPosition = new Map<string, ToolArgumentChannel>();
@@ -249,25 +250,42 @@ export function createUnmaskingStream(
     async start(controller) {
       const reader = source.getReader();
       let terminated = false;
+      let needsBlankLineBeforeSyntheticFlush = false;
 
-      function enqueueEvent(event: Record<string, unknown>) {
-        controller.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
+      function enqueueRaw(text: string) {
+        if (!text) return;
+        controller.enqueue(encoder.encode(text));
+        needsBlankLineBeforeSyntheticFlush = !text.endsWith("\n\n");
+      }
+
+      function enqueueEvent(
+        event: Record<string, unknown>,
+        headers: string[] = [],
+        isSynthetic = false,
+      ) {
+        const prefix = isSynthetic && needsBlankLineBeforeSyntheticFlush ? "\n" : "";
+        const headerBlock = headers.length > 0 ? `${headers.join("\n")}\n` : "";
+        enqueueRaw(`${prefix}${headerBlock}data: ${JSON.stringify(event)}\n\n`);
       }
 
       function flushArgumentChannels() {
         for (const { channel, text } of takeFlushedArgumentChannels()) {
-          enqueueEvent({
-            ...channel.metadata,
-            choices: [
-              {
-                index: channel.choiceIndex,
-                delta: toCallFields([
-                  { index: channel.toolCallIndex, function: { arguments: text } },
-                ]),
-                finish_reason: null,
-              },
-            ],
-          });
+          enqueueEvent(
+            {
+              ...channel.metadata,
+              choices: [
+                {
+                  index: channel.choiceIndex,
+                  delta: toCallFields([
+                    { index: channel.toolCallIndex, function: { arguments: text } },
+                  ]),
+                  finish_reason: null,
+                },
+              ],
+            },
+            [],
+            true,
+          );
         }
       }
 
@@ -276,18 +294,22 @@ export function createUnmaskingStream(
           const flushed = reasoningRestorer.flush();
 
           if (flushed) {
-            enqueueEvent({
-              id: `flush-reasoning-${Date.now()}`,
-              object: "chat.completion.chunk",
-              created: Math.floor(Date.now() / 1000),
-              choices: [
-                {
-                  index: choiceIndex,
-                  delta: { reasoning_content: flushed },
-                  finish_reason: null,
-                },
-              ],
-            });
+            enqueueEvent(
+              {
+                id: `flush-reasoning-${Date.now()}`,
+                object: "chat.completion.chunk",
+                created: Math.floor(Date.now() / 1000),
+                choices: [
+                  {
+                    index: choiceIndex,
+                    delta: { reasoning_content: flushed },
+                    finish_reason: null,
+                  },
+                ],
+              },
+              [],
+              true,
+            );
           }
         }
       }
@@ -297,147 +319,174 @@ export function createUnmaskingStream(
           const flushed = contentRestorer.flush();
 
           if (flushed) {
-            enqueueEvent({
-              id: `flush-${Date.now()}`,
-              object: "chat.completion.chunk",
-              created: Math.floor(Date.now() / 1000),
-              choices: [
-                {
-                  index: choiceIndex,
-                  delta: { content: flushed },
-                  finish_reason: null,
-                },
-              ],
-            });
+            enqueueEvent(
+              {
+                id: `flush-${Date.now()}`,
+                object: "chat.completion.chunk",
+                created: Math.floor(Date.now() / 1000),
+                choices: [
+                  {
+                    index: choiceIndex,
+                    delta: { content: flushed },
+                    finish_reason: null,
+                  },
+                ],
+              },
+              [],
+              true,
+            );
           }
         }
       }
 
-      function processLine(line: string) {
+      function processFrame(frame: SSEFrame) {
         if (terminated) return;
 
-        const dataLine = line.endsWith("\r") ? line.slice(0, -1) : line;
-        const data = dataLine.startsWith("data: ")
-          ? dataLine.slice(6)
-          : dataLine.startsWith("data:")
-            ? dataLine.slice(5)
-            : undefined;
-        if (data !== undefined) {
-          if (data === "[DONE]") {
-            flushArgumentChannels();
-            flushReasoning();
-            flushContent();
-            terminated = true;
-            controller.enqueue(encoder.encode("data: [DONE]\n\n"));
-            return;
+        if (frame.data === undefined) {
+          if (frame.lines.length > 0) {
+            enqueueRaw(`${frame.lines.join("\n")}\n${frame.terminatedByBlankLine ? "\n" : ""}`);
           }
+          return;
+        }
 
-          try {
-            const parsed = JSON.parse(data);
-            const hasRestoredToolArguments = isRecord(parsed) && restoreToolArguments(parsed);
+        if (frame.isDoneSentinel || frame.data === "[DONE]") {
+          flushArgumentChannels();
+          flushReasoning();
+          flushContent();
+          terminated = true;
+          parser.stop();
+          const prefix = needsBlankLineBeforeSyntheticFlush ? "\n" : "";
+          const headerBlock = frame.headers.length > 0 ? `${frame.headers.join("\n")}\n` : "";
+          enqueueRaw(`${prefix}${headerBlock}data: [DONE]\n\n`);
+          return;
+        }
 
-            let touchedTextDelta = false;
-            let hasVisibleTextDelta = false;
-            let hasFinishingChoice = false;
-            let hasOtherPayload =
-              isRecord(parsed) && isRecord(parsed.usage) && Object.keys(parsed.usage).length > 0;
+        try {
+          const parsed = JSON.parse(frame.data);
+          const hasRestoredToolArguments = isRecord(parsed) && restoreToolArguments(parsed);
 
-            if (isRecord(parsed) && Array.isArray(parsed.choices)) {
-              for (let idx = 0; idx < parsed.choices.length; idx++) {
-                const choiceValue = parsed.choices[idx];
-                if (!isRecord(choiceValue)) continue;
-                if (choiceValue.logprobs !== null && choiceValue.logprobs !== undefined) {
-                  hasOtherPayload = true;
+          let touchedTextDelta = false;
+          let modifiedTextDelta = false;
+          let hasVisibleTextDelta = false;
+          let hasFinishingChoice = false;
+          let hasOtherPayload =
+            isRecord(parsed) && isRecord(parsed.usage) && Object.keys(parsed.usage).length > 0;
+
+          if (isRecord(parsed) && Array.isArray(parsed.choices)) {
+            for (let idx = 0; idx < parsed.choices.length; idx++) {
+              const choiceValue = parsed.choices[idx];
+              if (!isRecord(choiceValue)) continue;
+              if (choiceValue.logprobs !== null && choiceValue.logprobs !== undefined) {
+                hasOtherPayload = true;
+              }
+              if (!isRecord(choiceValue.delta)) continue;
+
+              const choiceIndex = typeof choiceValue.index === "number" ? choiceValue.index : idx;
+              const finishing =
+                choiceValue.finish_reason !== null && choiceValue.finish_reason !== undefined;
+              if (finishing) hasFinishingChoice = true;
+              const delta = choiceValue.delta;
+              if (hasOtherDeltaFields(delta)) hasOtherPayload = true;
+              const reasoning = delta.reasoning_content;
+              const content = delta.content;
+
+              if (typeof reasoning === "string" && reasoning !== "") {
+                touchedTextDelta = true;
+                const reasoningRestorer = getReasoningRestorer(choiceIndex);
+                let restoredReasoning = reasoningRestorer.restoreChunk(reasoning);
+                if (finishing) restoredReasoning += reasoningRestorer.flush();
+                if (restoredReasoning !== reasoning) modifiedTextDelta = true;
+                delta.reasoning_content = restoredReasoning;
+                if (restoredReasoning) hasVisibleTextDelta = true;
+              } else if (finishing) {
+                const flushedReasoning = reasoningRestorers.get(choiceIndex)?.flush();
+                if (flushedReasoning) {
+                  touchedTextDelta = true;
+                  modifiedTextDelta = true;
+                  hasVisibleTextDelta = true;
+                  delta.reasoning_content = flushedReasoning;
                 }
-                if (!isRecord(choiceValue.delta)) continue;
+              }
 
-                const choiceIndex = typeof choiceValue.index === "number" ? choiceValue.index : idx;
-                const finishing =
-                  choiceValue.finish_reason !== null && choiceValue.finish_reason !== undefined;
-                if (finishing) hasFinishingChoice = true;
-                const delta = choiceValue.delta;
-                if (hasOtherDeltaFields(delta)) hasOtherPayload = true;
-                const reasoning = delta.reasoning_content;
-                const content = delta.content;
-
-                if (typeof reasoning === "string" && reasoning !== "") {
-                  touchedTextDelta = true;
-                  const reasoningRestorer = getReasoningRestorer(choiceIndex);
-                  let restoredReasoning = reasoningRestorer.restoreChunk(reasoning);
-                  if (finishing) restoredReasoning += reasoningRestorer.flush();
-                  delta.reasoning_content = restoredReasoning;
-                  if (restoredReasoning) hasVisibleTextDelta = true;
-                } else if (finishing) {
-                  const flushedReasoning = reasoningRestorers.get(choiceIndex)?.flush();
-                  if (flushedReasoning) {
-                    touchedTextDelta = true;
-                    hasVisibleTextDelta = true;
-                    delta.reasoning_content = flushedReasoning;
-                  }
-                }
-
-                if (typeof content === "string" && content !== "") {
-                  touchedTextDelta = true;
-                  const contentRestorer = getContentRestorer(choiceIndex);
-                  let text = contentRestorer.restoreChunk(content);
-                  if (finishing) text += contentRestorer.flush();
-                  delta.content = text;
-                  if (text) hasVisibleTextDelta = true;
-                } else if (Array.isArray(content)) {
-                  touchedTextDelta = true;
-                  const contentRestorer = getContentRestorer(choiceIndex);
-                  const processedContent = content.flatMap((part: OpenAIContentPart) => {
-                    if (part.type !== "text" || typeof part.text !== "string") {
-                      return [part];
-                    }
-
-                    const text = contentRestorer.restoreChunk(part.text);
-
-                    if (!text) {
-                      return [];
-                    }
-
-                    return [{ ...part, text }];
-                  });
-                  if (finishing) {
-                    const flushedContent = contentRestorer.flush();
-                    if (flushedContent) {
-                      processedContent.push({ type: "text", text: flushedContent });
-                    }
+              if (typeof content === "string" && content !== "") {
+                touchedTextDelta = true;
+                const contentRestorer = getContentRestorer(choiceIndex);
+                let text = contentRestorer.restoreChunk(content);
+                if (finishing) text += contentRestorer.flush();
+                if (text !== content) modifiedTextDelta = true;
+                delta.content = text;
+                if (text) hasVisibleTextDelta = true;
+              } else if (Array.isArray(content)) {
+                touchedTextDelta = true;
+                const contentRestorer = getContentRestorer(choiceIndex);
+                let arrayChanged = false;
+                const processedContent = content.flatMap((part: OpenAIContentPart) => {
+                  if (part.type !== "text" || typeof part.text !== "string") {
+                    return [part];
                   }
 
-                  delta.content = processedContent;
-                  if (processedContent.length > 0) hasVisibleTextDelta = true;
-                } else if (finishing) {
-                  const flushedContent = contentRestorers.get(choiceIndex)?.flush();
+                  const text = contentRestorer.restoreChunk(part.text);
+
+                  if (!text) {
+                    arrayChanged = true;
+                    return [];
+                  }
+
+                  if (text !== part.text) arrayChanged = true;
+                  return [{ ...part, text }];
+                });
+                if (finishing) {
+                  const flushedContent = contentRestorer.flush();
                   if (flushedContent) {
-                    touchedTextDelta = true;
-                    hasVisibleTextDelta = true;
-                    delta.content = flushedContent;
+                    arrayChanged = true;
+                    processedContent.push({ type: "text", text: flushedContent });
                   }
+                }
+
+                if (arrayChanged) modifiedTextDelta = true;
+                delta.content = processedContent;
+                if (processedContent.length > 0) hasVisibleTextDelta = true;
+              } else if (finishing) {
+                const flushedContent = contentRestorers.get(choiceIndex)?.flush();
+                if (flushedContent) {
+                  touchedTextDelta = true;
+                  modifiedTextDelta = true;
+                  hasVisibleTextDelta = true;
+                  delta.content = flushedContent;
                 }
               }
             }
-
-            if (touchedTextDelta) {
-              if (
-                hasVisibleTextDelta ||
-                hasRestoredToolArguments ||
-                hasFinishingChoice ||
-                hasOtherPayload
-              ) {
-                enqueueEvent(parsed);
-              }
-            } else if (hasRestoredToolArguments) {
-              enqueueEvent(parsed);
-            } else {
-              controller.enqueue(encoder.encode(`data: ${data}\n\n`));
-            }
-          } catch {
-            controller.enqueue(encoder.encode(`${line}\n`));
           }
-        } else if (line.trim()) {
-          controller.enqueue(encoder.encode(`${line}\n`));
+
+          if (touchedTextDelta) {
+            if (
+              hasVisibleTextDelta ||
+              hasRestoredToolArguments ||
+              hasFinishingChoice ||
+              hasOtherPayload
+            ) {
+              if (!modifiedTextDelta && !hasRestoredToolArguments) {
+                enqueueRaw(`${frame.lines.join("\n")}\n\n`);
+              } else {
+                enqueueEvent(parsed, frame.headers);
+              }
+            } else {
+              // Preserve stream-level metadata (`id:`, `retry:`, comments) when text is buffered,
+              // while avoiding leaking an orphan `event:` line without `data:`.
+              const metadataHeaders = frame.headers.filter(
+                (header) => !header.startsWith("event:"),
+              );
+              if (metadataHeaders.length > 0) {
+                enqueueRaw(`${metadataHeaders.join("\n")}\n`);
+              }
+            }
+          } else if (hasRestoredToolArguments) {
+            enqueueEvent(parsed, frame.headers);
+          } else {
+            enqueueRaw(`${frame.lines.join("\n")}\n\n`);
+          }
+        } catch {
+          enqueueRaw(`${frame.lines.join("\n")}\n${frame.terminatedByBlankLine ? "\n" : ""}`);
         }
       }
 
@@ -446,29 +495,42 @@ export function createUnmaskingStream(
           const { done, value } = await reader.read();
 
           if (done) {
-            lineBuffer += decoder.decode();
+            const tail = decoder.decode();
+            const danglingHeaderLines: string[] = [];
 
-            if (lineBuffer) {
-              processLine(lineBuffer);
-              lineBuffer = "";
+            const handleEofFrame = (frame: SSEFrame) => {
+              if (terminated) return;
+              if (
+                !frame.terminatedByBlankLine &&
+                frame.data === undefined &&
+                frame.lines.length > 0
+              ) {
+                danglingHeaderLines.push(...frame.lines);
+                return;
+              }
+              processFrame(frame);
+            };
+
+            if (tail) {
+              parser.push(tail, handleEofFrame);
             }
+            parser.finish(handleEofFrame);
 
             if (!terminated) {
               flushArgumentChannels();
               flushReasoning();
               flushContent();
             }
+            if (danglingHeaderLines.length > 0) {
+              enqueueRaw(`${danglingHeaderLines.join("\n")}\n`);
+            }
             controller.close();
             break;
           }
 
-          lineBuffer += decoder.decode(value, { stream: true });
-          const lines = lineBuffer.split("\n");
-          lineBuffer = lines.pop() || "";
-
-          for (const line of lines) {
-            processLine(line);
-            if (terminated) break;
+          const chunk = decoder.decode(value, { stream: true });
+          if (chunk) {
+            parser.push(chunk, processFrame);
           }
 
           if (terminated) {

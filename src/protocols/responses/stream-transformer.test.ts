@@ -369,6 +369,52 @@ describe("createResponsesUnmaskingStream", () => {
     }
   });
 
+  test("keeps EOF synthetic text flush separated from unterminated data frame and dangling headers", async () => {
+    const piiContext = context({ "[[ORG_NAME_1]]": "合成星屿机构" });
+
+    // Case 1: EOF without trailing blank line while a partial placeholder is buffered
+    const unterminated = `event: response.output_text.delta\ndata: ${JSON.stringify({
+      type: "response.output_text.delta",
+      delta: "Hello [[ORG",
+    })}\n`;
+    const unterminatedOut = await consumeStream(
+      createResponsesUnmaskingStream(createSSEStream([unterminated]), piiContext, defaultConfig),
+    );
+    const unterminatedFrames = unterminatedOut.split("\n\n").filter(Boolean);
+    expect(unterminatedFrames).toHaveLength(2);
+    for (const frame of unterminatedFrames) {
+      const data = frame
+        .split("\n")
+        .filter((line) => line.startsWith("data:"))
+        .map((line) => line.replace(/^data: ?/, ""))
+        .join("\n");
+      expect(() => JSON.parse(data)).not.toThrow();
+    }
+    expect(
+      dataEvents(unterminatedOut)
+        .map((event) => event.delta)
+        .join(""),
+    ).toBe("Hello [[ORG");
+
+    // Case 2: Trailing dangling event header at EOF must not steal the flushed delta
+    const danglingHeader = `${dataEvent({
+      type: "response.output_text.delta",
+      delta: "[",
+    })}event: response.completed\n`;
+    const danglingOut = await consumeStream(
+      createResponsesUnmaskingStream(createSSEStream([danglingHeader]), piiContext, defaultConfig),
+    );
+    expect(danglingOut).toBe(
+      `${dataEvent({
+        type: "response.output_text.delta",
+        delta: "",
+      })}${dataEvent({
+        type: "response.output_text.delta",
+        delta: "[",
+      })}event: response.completed\n`,
+    );
+  });
+
   test("passes malformed JSON and done events through", async () => {
     const source = createSSEStream(["data: not-json\n\n", "data: [DONE]\n\n"]);
 
