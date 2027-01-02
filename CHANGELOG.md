@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.13.2
+
+- Add Aho-Corasick denylist indexing and zero-degradation pure-offset caching (`#24`): accelerate literal and regex-anchor denylist matching across `src/pii/filters.ts`, `src/pii/detect.ts`, `src/secrets/detect.ts`, and `src/masking/tools-sanitizer.ts` with UTF-16LE text hashing, HMAC-keyed secrets caching, full-span detector deduplication, and `configRevision` / `{cache: false}` propagation across `/api/mask` and privacy inspection routes without altering masking semantics.
+- Fix multiline SSE `data:` placeholder restoration in Responses streams (`#26`): accumulate folded `data:` lines per complete SSE event (handling `LF`, `CRLF`, bare `CR`, and split `CRLF` across reads) before restoring request-local placeholders so finalized message items do not retain unmasked tokens.
+- Unify multiline SSE frame parsing and EOF boundary handling across OpenAI Responses, OpenAI Chat Completions, and Anthropic Messages (`#27`): introduce shared `src/protocols/sse/frame-parser.ts`, bring multiline `data:` restoration to OpenAI Chat and Anthropic streams while keeping unmodified events byte-for-byte intact (preserving large integers and `id:`/`retry:` metadata), and fix EOF flush separation for unterminated frames and dangling headers.
+
 ## 0.13.1
 
 - Sync upstream `v0.13.1` serialized JSON function-call argument masking (`#279`): trim findings to JSON string and number boundaries so escaped newlines, partial Unicode escapes, trailing quotes, and multi-token spans keep valid JSON while preserving `stable_hash`, irreversible secret precedence, and restore-only part isolation in outbound remasking.
